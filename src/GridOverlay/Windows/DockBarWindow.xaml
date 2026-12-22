@@ -32,7 +32,7 @@
                 Visibility="Collapsed">
             <Border x:Name="EdgeIndicatorLine" x:FieldModifier="internal"
                     Background="{DynamicResource Overlay.Accent.Glow}"
-                    Opacity="0.4"
+                    Opacity="0.45"
                     CornerRadius="2"/>
         </Border>
 
@@ -55,65 +55,106 @@
 
             <!-- Left Concave Fillet Ear -->
             <Path x:Name="LeftConcaveEar" x:FieldModifier="internal" Grid.Column="0"
-                  Width="20" Height="20"
+                  Width="22" Height="22"
                   VerticalAlignment="Top"
                   Fill="{DynamicResource Overlay.Surface.Base}"
-                  Data="M 0,0 L 20,0 L 20,20 A 20,20 0 0 0 0,0 Z"/>
+                  Data="M 0,0 L 22,0 L 22,22 A 22,22 0 0 0 0,0 Z"/>
 
-            <!-- Unified Continuous Hub Body (Pill Bar + Expandable Section Drawer fused as ONE solid surface!) -->
+            <!-- Unified Continuous Hub Body (Icon Dock Strip + Expandable Section Drawer fused as ONE solid surface) -->
             <Border x:Name="UnifiedHubShell" x:FieldModifier="internal" Grid.Column="1"
                     Background="{DynamicResource Overlay.Surface.Base}"
                     BorderBrush="{DynamicResource Overlay.Border.Subtle}"
                     BorderThickness="1,0,1,1"
-                    CornerRadius="0,0,22,22"
-                    Padding="12,6,12,8"
+                    CornerRadius="0,0,26,26"
+                    Padding="14,8,14,10"
                     Effect="{DynamicResource Overlay.Shadow.Soft}">
 
                 <StackPanel x:Name="HubOuterStack" x:FieldModifier="internal" Orientation="Vertical">
-                    <!-- Compact Pill Navigation Strip -->
+                    <!-- Clean 3-Zone Icon-First Dock Strip (Context Pill | Navigation Segmented Tray | Primary Actions) -->
                     <StackPanel x:Name="HubPillStack" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
-                        <Border Background="{DynamicResource Overlay.Surface.Header}" CornerRadius="9" Padding="9,4" Margin="0,0,6,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="ActiveBoardPillText" x:FieldModifier="internal" Text="Основная" FontSize="11.5" FontWeight="SemiBold"
-                                       Foreground="{DynamicResource Overlay.Text.Primary}" VerticalAlignment="Center"/>
+                        <!-- Zone 1: Active Board Context Pill -->
+                        <Border x:Name="ActiveBoardPillBorder" x:FieldModifier="internal"
+                                Background="{DynamicResource Overlay.Surface.Header}"
+                                BorderBrush="{DynamicResource Overlay.Border.Subtle}"
+                                BorderThickness="1"
+                                CornerRadius="12"
+                                Height="38"
+                                Padding="12,0"
+                                Margin="0,0,10,0"
+                                VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse Width="6" Height="6" Fill="{DynamicResource Overlay.Accent.Glow}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="ActiveBoardPillText" x:FieldModifier="internal" Text="Основная" FontSize="12" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource Overlay.Text.Primary}" TextTrimming="CharacterEllipsis" MaxWidth="110" VerticalAlignment="Center"/>
+                            </StackPanel>
                         </Border>
 
                         <StackPanel x:Name="PluginDockStartSlot" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center"/>
 
-                        <!-- 3 Compact Caelestia-Style Section Tabs -->
-                        <Button x:Name="TabBtnBoard" x:FieldModifier="internal" Content="⊞ Доска" Margin="2,0" Click="TabBtn_Click" Tag="Board" Style="{StaticResource HubTabButtonStyle}"/>
-                        <Button x:Name="TabBtnSettings" x:FieldModifier="internal" Content="⚙ Настройки" Margin="2,0" Click="TabBtn_Click" Tag="Settings" Style="{StaticResource HubTabButtonStyle}"/>
-                        <Button x:Name="TabBtnPlugins" x:FieldModifier="internal" Content="🧩 Плагины" Margin="2,0" Click="TabBtn_Click" Tag="Plugins" Style="{StaticResource HubTabButtonStyle}"/>
+                        <!-- Zone 2: Recessed Navigation Segmented Pill (3 large 42x38 icon-only tabs) -->
+                        <Border Background="{DynamicResource Overlay.Surface.Header}"
+                                BorderBrush="{DynamicResource Overlay.Border.Subtle}"
+                                BorderThickness="1"
+                                CornerRadius="14"
+                                Padding="4"
+                                VerticalAlignment="Center">
+                            <StackPanel x:Name="HubNavStack" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="TabBtnBoard" x:FieldModifier="internal"
+                                        Content="{StaticResource Icon.Grid}"
+                                        Margin="2" Click="TabBtn_Click" Tag="Board"
+                                        Style="{StaticResource HubTabButtonStyle}"
+                                        ToolTip="Доски, сетка и границы экрана"/>
+                                <Button x:Name="TabBtnSettings" x:FieldModifier="internal"
+                                        Content="{StaticResource Icon.Settings}"
+                                        Margin="2" Click="TabBtn_Click" Tag="Settings"
+                                        Style="{StaticResource HubTabButtonStyle}"
+                                        ToolTip="Настройки, горячие клавиши и видимость"/>
+                                <Button x:Name="TabBtnPlugins" x:FieldModifier="internal"
+                                        Content="{StaticResource Icon.Plugins}"
+                                        Margin="2" Click="TabBtn_Click" Tag="Plugins"
+                                        Style="{StaticResource HubTabButtonStyle}"
+                                        ToolTip="Плагины и темы"/>
+                            </StackPanel>
+                        </Border>
 
                         <StackPanel x:Name="PluginDockEndSlot" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center"/>
 
-                        <Border x:Name="PillDivider" x:FieldModifier="internal" Width="1" Height="18" Background="{DynamicResource Overlay.Border.Subtle}" Margin="8,0"/>
+                        <!-- Subtle Spatial Rhythm Divider -->
+                        <Border x:Name="PillDivider" x:FieldModifier="internal" Width="1" Height="22" Background="{DynamicResource Overlay.Border.Subtle}" Margin="12,0"/>
 
-                        <Button Content="+" Width="28" Height="26" FontSize="15" FontWeight="SemiBold" Margin="0,0,5,0"
-                                Click="BtnAddSticker_Click" Style="{StaticResource PrimaryAccentButtonStyle}"
-                                ToolTip="Добавить окно или виджет"/>
-                        <Button x:Name="BtnPinQuick" x:FieldModifier="internal" Content="📍" Width="28" Height="26" FontSize="12" Margin="0,0,5,0"
-                                Click="BtnPinDockBar_Click" Style="{StaticResource WidgetActionButtonStyle}"
-                                ToolTip="Закрепить панель / Включить автоскрытие"/>
-                        <Button Content="Скрыть" Padding="10,4" FontSize="11.5" Margin="0,0,5,0"
-                                Click="BtnHide_Click" Style="{StaticResource WidgetActionButtonStyle}"
-                                ToolTip="Скрыть оверлей (click-through HUD)"/>
-                        <Button Content="✕" Width="26" Height="26" FontSize="11.5"
-                                Click="BtnExit_Click" Style="{StaticResource DangerHeaderButtonStyle}"
-                                ToolTip="Закрыть GridOverlay и вернуть все окна"/>
+                        <!-- Zone 3: Workspace & System Actions (uniform 42x38 icon-only controls) -->
+                        <StackPanel x:Name="HubActionsStack" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Content="{StaticResource Icon.Plus}" Width="42" Height="38" FontSize="20" Margin="0,0,6,0"
+                                    Click="BtnAddSticker_Click" Style="{StaticResource PrimaryAccentButtonStyle}"
+                                    ToolTip="Добавить окно или виджет"/>
+                            <Button x:Name="BtnPinQuick" x:FieldModifier="internal" Content="{StaticResource Icon.Pin}" Width="42" Height="38" FontSize="18" Margin="0,0,6,0"
+                                    Click="BtnPinDockBar_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                    ToolTip="Закрепить панель / Включить автоскрытие"/>
+                            <Button Content="{StaticResource Icon.EyeOff}" Width="42" Height="38" FontSize="18" Margin="0,0,6,0"
+                                    Click="BtnHide_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                    ToolTip="Скрыть оверлей (click-through HUD)"/>
+                            <Button Content="{StaticResource Icon.Power}" Width="42" Height="38" FontSize="18"
+                                    Click="BtnExit_Click" Style="{StaticResource DangerActionButtonStyle}"
+                                    ToolTip="Закрыть GridOverlay и вернуть все окна"/>
+                        </StackPanel>
                     </StackPanel>
 
                     <!-- Seamless Integrated Expandable Drawer Content -->
                     <Border x:Name="HubDrawerBorder" x:FieldModifier="internal"
                             Visibility="Collapsed"
                             Opacity="0"
-                            Width="660"
-                            MaxHeight="520"
-                            Margin="0,10,0,4"
-                            Padding="2,10,2,2"
+                            Width="680"
+                            MaxHeight="540"
+                            Margin="0,12,0,4"
+                            Padding="2,12,2,2"
                             BorderBrush="{DynamicResource Overlay.Border.Subtle}"
-                            BorderThickness="0,1,0,0">
+                            BorderThickness="0,1,0,0"
+                            RenderTransformOrigin="0.5,0">
                         <Border.RenderTransform>
-                            <TranslateTransform x:Name="DrawerSlideTransform" x:FieldModifier="internal" X="0" Y="-8"/>
+                            <TransformGroup>
+                                <ScaleTransform x:Name="DrawerScaleTransform" x:FieldModifier="internal" ScaleX="1" ScaleY="1"/>
+                                <TranslateTransform x:Name="DrawerSlideTransform" x:FieldModifier="internal" X="0" Y="-10"/>
+                            </TransformGroup>
                         </Border.RenderTransform>
 
                         <Grid>
@@ -126,21 +167,23 @@
 
                                 <Border Grid.Row="0" Background="{DynamicResource Overlay.Surface.Card}"
                                         BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                        CornerRadius="14" Padding="14,11" Margin="0,0,0,10">
+                                        CornerRadius="16" Padding="16,14" Margin="0,0,0,12">
                                     <Grid>
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto"/>
                                             <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
-                                        <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                                        <DockPanel Grid.Row="0" Margin="0,0,0,10">
                                             <TextBlock Text="ДОСКИ (РАБОЧИЕ ПРОСТРАНСТВА)" FontSize="10.5" FontWeight="SemiBold"
                                                        Foreground="{DynamicResource Overlay.Text.Secondary}" VerticalAlignment="Center"/>
                                             <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
-                                                <Button Content="+ Новая чистая" Padding="10,4" FontSize="11.5" Margin="0,0,6,0"
-                                                        Click="BtnNewBoard_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
-                                                <Button Content="✎ Переименовать" Padding="9,4" FontSize="11.5" Margin="0,0,6,0"
-                                                        Click="BtnRenameBoard_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
-                                                <Button x:Name="BtnDeleteBoard" x:FieldModifier="internal" Content="🗑" Width="28" Height="26" FontSize="11.5"
+                                                <Button Content="{StaticResource Icon.Plus}" Width="38" Height="36" FontSize="18" Margin="0,0,6,0"
+                                                        Click="BtnNewBoard_Click" Style="{StaticResource PrimaryAccentButtonStyle}"
+                                                        ToolTip="Создать новую чистую доску"/>
+                                                <Button Content="{StaticResource Icon.Edit}" Width="38" Height="36" FontSize="17" Margin="0,0,6,0"
+                                                        Click="BtnRenameBoard_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                                        ToolTip="Переименовать текущую доску"/>
+                                                <Button x:Name="BtnDeleteBoard" x:FieldModifier="internal" Content="{StaticResource Icon.Trash}" Width="38" Height="36" FontSize="17"
                                                         Click="BtnDeleteBoard_Click" Style="{StaticResource DangerActionButtonStyle}"
                                                         ToolTip="Удалить текущую доску"/>
                                             </StackPanel>
@@ -152,28 +195,34 @@
                                 <UniformGrid Grid.Row="1" Columns="2">
                                     <Border Background="{DynamicResource Overlay.Surface.Card}"
                                             BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                            CornerRadius="14" Padding="14,11" Margin="0,0,5,0">
+                                            CornerRadius="16" Padding="16,14" Margin="0,0,6,0">
                                         <StackPanel>
-                                            <TextBlock Text="РЕЖИМ И СЕТКА" FontSize="10.5" FontWeight="SemiBold"
-                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,8"/>
-                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                                <Button x:Name="BtnToggleBoardMode" x:FieldModifier="internal" Content="📌 Доска" Padding="10,5" FontSize="11.5" Margin="0,0,6,0"
-                                                        Click="BtnToggleBoardMode_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
-                                                <Button Content="+ Стикер" Padding="10,5" FontSize="11.5"
-                                                        Click="BtnAddSticker_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
+                                            <DockPanel Margin="0,0,0,10">
+                                                <TextBlock Text="РЕЖИМ И СЕТКА" FontSize="10.5" FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource Overlay.Text.Secondary}" VerticalAlignment="Center"/>
+                                                <TextBlock x:Name="ModeStatusText" x:FieldModifier="internal" Text="Сетка" FontSize="11.5" FontWeight="Medium"
+                                                           Foreground="{DynamicResource Overlay.Text.Primary}" DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                                <Button x:Name="BtnToggleBoardMode" x:FieldModifier="internal" Content="{StaticResource Icon.Board}" Width="44" Height="40" FontSize="19" Margin="0,0,8,0"
+                                                        Click="BtnToggleBoardMode_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                                        ToolTip="Переключить режим: Сетка / Свободная доска"/>
+                                                <Button Content="{StaticResource Icon.Sticker}" Width="44" Height="40" FontSize="19"
+                                                        Click="BtnAddSticker_Click" Style="{StaticResource PrimaryAccentButtonStyle}"
+                                                        ToolTip="Добавить окно или виджет"/>
                                             </StackPanel>
                                             <StackPanel x:Name="GridSizePanel" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center">
-                                                <TextBlock Text="Сетка:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                                <TextBox x:Name="GridColsBox" x:FieldModifier="internal" Width="36" Height="26" Text="6" Padding="2,2"
-                                                         TextAlignment="Center" VerticalContentAlignment="Center" FontSize="12" FontWeight="SemiBold"
-                                                         KeyDown="GridSizeBox_KeyDown"/>
-                                                <TextBlock Text="×" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="13" VerticalAlignment="Center" Margin="5,0"/>
-                                                <TextBox x:Name="GridRowsBox" x:FieldModifier="internal" Width="36" Height="26" Text="2" Padding="2,2"
-                                                         TextAlignment="Center" VerticalContentAlignment="Center" FontSize="12" FontWeight="SemiBold"
-                                                         KeyDown="GridSizeBox_KeyDown"/>
-                                                <Button Content="✓" Width="28" Height="26" Margin="6,0,6,0" FontSize="11.5"
-                                                        Click="BtnApplyGridSize_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
-                                                <Button Content="↺" Width="28" Height="26" FontSize="13"
+                                                <TextBox x:Name="GridColsBox" x:FieldModifier="internal" Width="46" Height="36" Text="6" Padding="2,2"
+                                                         TextAlignment="Center" VerticalContentAlignment="Center" FontSize="13" FontWeight="SemiBold"
+                                                         KeyDown="GridSizeBox_KeyDown" ToolTip="Количество столбцов (1–10)"/>
+                                                <TextBlock Text="×" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="14" VerticalAlignment="Center" Margin="7,0"/>
+                                                <TextBox x:Name="GridRowsBox" x:FieldModifier="internal" Width="46" Height="36" Text="2" Padding="2,2"
+                                                         TextAlignment="Center" VerticalContentAlignment="Center" FontSize="13" FontWeight="SemiBold"
+                                                         KeyDown="GridSizeBox_KeyDown" ToolTip="Количество строк (1–10)"/>
+                                                <Button Content="{StaticResource Icon.Check}" Width="38" Height="36" FontSize="18" Margin="8,0,6,0"
+                                                        Click="BtnApplyGridSize_Click" Style="{StaticResource PrimaryAccentButtonStyle}"
+                                                        ToolTip="Применить размер сетки"/>
+                                                <Button Content="{StaticResource Icon.Reset}" Width="38" Height="36" FontSize="17"
                                                         Click="BtnResetGrid_Click" Style="{StaticResource WidgetActionButtonStyle}"
                                                         ToolTip="Сбросить пропорции сетки"/>
                                             </StackPanel>
@@ -182,16 +231,21 @@
 
                                     <Border Background="{DynamicResource Overlay.Surface.Card}"
                                             BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                            CornerRadius="14" Padding="14,11" Margin="5,0,0,0">
+                                            CornerRadius="16" Padding="16,14" Margin="6,0,0,0">
                                         <StackPanel>
                                             <TextBlock Text="ЭНКОРИНГ И ГРАНИЦЫ" FontSize="10.5" FontWeight="SemiBold"
-                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,8"/>
-                                            <Button x:Name="BtnAnchorDefault" x:FieldModifier="internal" Content="⚓ Свободный выход за экран" Padding="10,5" FontSize="11.5"
-                                                    HorizontalAlignment="Left" Margin="0,0,0,8"
-                                                    Click="BtnAnchorDefault_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
-                                            <Button Content="Вернуть все окна в границы экрана" Padding="10,5" FontSize="11.5"
-                                                    HorizontalAlignment="Left"
-                                                    Click="BtnBringAllInScreen_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,10"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                                <Button x:Name="BtnAnchorDefault" x:FieldModifier="internal" Content="{StaticResource Icon.Anchor}" Width="44" Height="40" FontSize="19"
+                                                        Margin="0,0,8,0"
+                                                        Click="BtnAnchorDefault_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                                        ToolTip="Удерживать окна внутри экрана / Свободный выход за края"/>
+                                                <Button Content="{StaticResource Icon.FitScreen}" Width="44" Height="40" FontSize="19"
+                                                        Click="BtnBringAllInScreen_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                                        ToolTip="Вернуть все окна в границы экрана"/>
+                                            </StackPanel>
+                                            <TextBlock x:Name="AnchorStatusText" x:FieldModifier="internal" Text="Свободный выход за края экрана"
+                                                       FontSize="11.5" Foreground="{DynamicResource Overlay.Text.Secondary}" TextWrapping="Wrap"/>
                                         </StackPanel>
                                     </Border>
                                 </UniformGrid>
@@ -204,17 +258,17 @@
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
 
-                                <UniformGrid Grid.Row="0" Columns="2" Margin="0,0,0,10">
+                                <UniformGrid Grid.Row="0" Columns="2" Margin="0,0,0,12">
                                     <Border Background="{DynamicResource Overlay.Surface.Card}"
                                             BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                            CornerRadius="14" Padding="14,12" Margin="0,0,5,0">
+                                            CornerRadius="16" Padding="16,14" Margin="0,0,6,0">
                                         <StackPanel>
                                             <TextBlock Text="УПРАВЛЕНИЕ, ФОН И ПАНЕЛЬ" FontSize="10.5" FontWeight="SemiBold"
-                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,10"/>
+                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,12"/>
 
                                             <DockPanel Margin="0,0,0,8">
                                                 <TextBlock Text="Оверлей:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
-                                                <Button x:Name="BtnHotkey" x:FieldModifier="internal" Content="Ctrl + Shift + Space" Padding="10,4" FontSize="11.5"
+                                                <Button x:Name="BtnHotkey" x:FieldModifier="internal" Content="Ctrl + Shift + Space" Padding="12,0" Height="34" FontSize="11.5"
                                                         DockPanel.Dock="Right" HorizontalAlignment="Right"
                                                         Click="BtnHotkey_Click" Style="{StaticResource WidgetActionButtonStyle}"
                                                         ToolTip="Горячая клавиша открытия и скрытия оверлея"/>
@@ -222,7 +276,7 @@
 
                                             <DockPanel Margin="0,0,0,8">
                                                 <TextBlock Text="Захват окна:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
-                                                <Button x:Name="BtnCaptureHotkey" x:FieldModifier="internal" Content="Ctrl + Shift + G" Padding="10,4" FontSize="11.5"
+                                                <Button x:Name="BtnCaptureHotkey" x:FieldModifier="internal" Content="Ctrl + Shift + G" Padding="12,0" Height="34" FontSize="11.5"
                                                         DockPanel.Dock="Right" HorizontalAlignment="Right"
                                                         Click="BtnCaptureHotkey_Click" Style="{StaticResource WidgetActionButtonStyle}"
                                                         ToolTip="Поместить текущее сфокусированное окно в оверлей как новую ячейку"/>
@@ -230,57 +284,61 @@
 
                                             <DockPanel Margin="0,0,0,8">
                                                 <TextBlock Text="Монитор:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
-                                                <ComboBox x:Name="MonitorCombo" x:FieldModifier="internal" Width="136" Height="27" FontSize="11.5"
+                                                <ComboBox x:Name="MonitorCombo" x:FieldModifier="internal" Width="144" Height="34" FontSize="11.5"
                                                           DockPanel.Dock="Right" HorizontalAlignment="Right"
                                                           SelectionChanged="MonitorCombo_SelectionChanged"/>
                                             </DockPanel>
 
-                                            <DockPanel Margin="0,0,0,8">
+                                            <DockPanel Margin="0,0,0,10">
                                                 <TextBlock Text="Сторона панели:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
-                                                <ComboBox x:Name="DockEdgeCombo" x:FieldModifier="internal" Width="136" Height="27" FontSize="11.5"
+                                                <ComboBox x:Name="DockEdgeCombo" x:FieldModifier="internal" Width="144" Height="34" FontSize="11.5"
                                                           DockPanel.Dock="Right" HorizontalAlignment="Right"
                                                           SelectionChanged="DockEdgeCombo_SelectionChanged">
-                                                    <ComboBoxItem Content="⬆ Сверху" Tag="Top"/>
-                                                    <ComboBoxItem Content="⬇ Снизу" Tag="Bottom"/>
-                                                    <ComboBoxItem Content="⬅ Слева" Tag="Left"/>
-                                                    <ComboBoxItem Content="➡ Справа" Tag="Right"/>
+                                                    <ComboBoxItem Content="Сверху" Tag="Top"/>
+                                                    <ComboBoxItem Content="Снизу" Tag="Bottom"/>
+                                                    <ComboBoxItem Content="Слева" Tag="Left"/>
+                                                    <ComboBoxItem Content="Справа" Tag="Right"/>
                                                 </ComboBox>
                                             </DockPanel>
 
                                             <CheckBox x:Name="ChkAutoHideBar" x:FieldModifier="internal" Content="Автоскрытие панели к краю экрана"
-                                                      FontSize="11.5" Margin="0,2,0,6"
+                                                      FontSize="12" Margin="0,2,0,8"
                                                       Checked="ChkAutoHideBar_Changed" Unchecked="ChkAutoHideBar_Changed"/>
 
                                             <CheckBox x:Name="ChkShowBackdropDots" x:FieldModifier="internal" Content="Точки-сетка на заднем плане"
-                                                      FontSize="11.5"
+                                                      FontSize="12"
                                                       Checked="ChkShowBackdropDots_Changed" Unchecked="ChkShowBackdropDots_Changed"/>
                                         </StackPanel>
                                     </Border>
 
                                     <Border Background="{DynamicResource Overlay.Surface.Card}"
                                             BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                            CornerRadius="14" Padding="14,12" Margin="5,0,0,0">
+                                            CornerRadius="16" Padding="16,14" Margin="6,0,0,0">
                                         <StackPanel>
                                             <TextBlock Text="ОПОВЕЩЕНИЯ" FontSize="10.5" FontWeight="SemiBold"
-                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,10"/>
+                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,12"/>
 
-                                            <TextBlock Text="Где показывать всплывающие оповещения:" Foreground="{DynamicResource Overlay.Text.Secondary}"
-                                                       FontSize="11.5" Margin="0,0,0,8"/>
-
-                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                                                <Button x:Name="BtnNotifyAlways" x:FieldModifier="internal" Content="Всегда (и в скрытом)" Padding="10,6" FontSize="11.5" Margin="0,0,6,0"
-                                                        Click="BtnNotifyAlways_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
-                                                <Button x:Name="BtnNotifyOverlayOnly" x:FieldModifier="internal" Content="Только в оверлее" Padding="10,6" FontSize="11.5"
-                                                        Click="BtnNotifyOverlayOnly_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                                <Button x:Name="BtnNotifyAlways" x:FieldModifier="internal" Content="{StaticResource Icon.Bell}" Width="44" Height="40" FontSize="19" Margin="0,0,8,0"
+                                                        Click="BtnNotifyAlways_Click" Style="{StaticResource PrimaryAccentButtonStyle}"
+                                                        ToolTip="Показывать оповещения всегда (и в скрытом режиме)"/>
+                                                <Button x:Name="BtnNotifyOverlayOnly" x:FieldModifier="internal" Content="{StaticResource Icon.BellOverlay}" Width="44" Height="40" FontSize="19" Margin="0,0,8,0"
+                                                        Click="BtnNotifyOverlayOnly_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                                        ToolTip="Показывать оповещения только при открытом оверлее"/>
+                                                <Border Width="1" Height="22" Background="{DynamicResource Overlay.Border.Subtle}" Margin="4,0,12,0" VerticalAlignment="Center"/>
+                                                <Button Content="{StaticResource Icon.Send}" Width="44" Height="40" FontSize="18"
+                                                        Click="BtnTestNotification_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                                        ToolTip="Отправить тестовое оповещение"/>
                                             </StackPanel>
 
-                                            <Button Content="🔔 Проверить оповещение" Padding="11,6" FontSize="11.5"
-                                                    HorizontalAlignment="Left"
-                                                    Click="BtnTestNotification_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+                                            <TextBlock x:Name="NotifyModeStatusText" x:FieldModifier="internal"
+                                                       Text="Режим: всегда (даже при скрытом оверлее)"
+                                                       Foreground="{DynamicResource Overlay.Text.Secondary}"
+                                                       FontSize="11.5" TextWrapping="Wrap"/>
 
-                                            <TextBlock x:Name="StatusHintText" x:FieldModifier="internal" Text="" FontSize="11"
+                                            <TextBlock x:Name="StatusHintText" x:FieldModifier="internal" Text="" FontSize="11.5"
                                                        Foreground="{DynamicResource Overlay.Warning.Brush}"
-                                                       TextWrapping="Wrap" Margin="0,10,0,0"/>
+                                                       TextWrapping="Wrap" Margin="0,12,0,0"/>
                                         </StackPanel>
                                     </Border>
                                 </UniformGrid>
@@ -288,7 +346,7 @@
                                 <!-- GLOBAL & PER-WINDOW HIDDEN VISIBILITY / OPACITY -->
                                 <Border Grid.Row="1" Background="{DynamicResource Overlay.Surface.Card}"
                                         BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                        CornerRadius="14" Padding="14,11">
+                                        CornerRadius="16" Padding="16,13">
                                     <Grid>
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto"/>
@@ -296,14 +354,14 @@
                                             <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
 
-                                        <Grid Grid.Row="0" Margin="0,0,0,8">
+                                        <Grid Grid.Row="0" Margin="0,0,0,10">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="46"/>
+                                                <ColumnDefinition Width="48"/>
                                             </Grid.ColumnDefinitions>
                                             <TextBlock Text="Общая видимость при скрытии:" Foreground="{DynamicResource Overlay.Text.Primary}"
-                                                       FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                                       FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,14,0"/>
                                             <Slider x:Name="HiddenOpacitySlider" x:FieldModifier="internal" Grid.Column="1" Minimum="0" Maximum="100" Value="35"
                                                     VerticalAlignment="Center" ValueChanged="HiddenOpacitySlider_ValueChanged"/>
                                             <TextBlock x:Name="HiddenOpacityText" x:FieldModifier="internal" Grid.Column="2" Text="35%"
@@ -311,7 +369,7 @@
                                                        VerticalAlignment="Center" HorizontalAlignment="Right"/>
                                         </Grid>
 
-                                        <Border Grid.Row="1" Height="1" Background="{DynamicResource Overlay.Border.Subtle}" Margin="0,0,0,8"/>
+                                        <Border Grid.Row="1" Height="1" Background="{DynamicResource Overlay.Border.Subtle}" Margin="0,0,0,10"/>
 
                                         <Grid Grid.Row="2">
                                             <Grid.RowDefinitions>
@@ -319,7 +377,7 @@
                                                 <RowDefinition Height="Auto"/>
                                             </Grid.RowDefinitions>
                                             <TextBlock Text="ИНДИВИДУАЛЬНАЯ ВИДИМОСТЬ КАЖДОГО ОКНА / ВИДЖЕТА" FontSize="10.5" FontWeight="SemiBold"
-                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,6"/>
+                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,8"/>
                                             <ScrollViewer Grid.Row="1" MaxHeight="145" VerticalScrollBarVisibility="Auto">
                                                 <StackPanel x:Name="PerTileVisibilityStack" x:FieldModifier="internal"/>
                                             </ScrollViewer>
@@ -328,23 +386,25 @@
                                 </Border>
                             </Grid>
 
-                            <!-- SECTION 4: PLUGINS QUICK PANEL -->
+                            <!-- SECTION 3: PLUGINS QUICK PANEL -->
                             <Border x:Name="SectionPlugins" x:FieldModifier="internal" Visibility="Collapsed"
                                     Background="{DynamicResource Overlay.Surface.Card}"
                                     BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                    CornerRadius="14" Padding="16,14">
+                                    CornerRadius="16" Padding="18,16">
                                 <DockPanel>
                                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
-                                        <Button Content="🧩 Открыть менеджер плагинов" Padding="14,7" FontSize="12" Margin="0,0,8,0"
-                                                Click="BtnPlugins_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
-                                        <Button Content="🗑 Сбросить все" Padding="11,7" FontSize="12"
-                                                Click="BtnQuickResetPlugins_Click" Style="{StaticResource DangerActionButtonStyle}"/>
+                                        <Button Content="{StaticResource Icon.Plugins}" Width="46" Height="42" FontSize="20" Margin="0,0,8,0"
+                                                Click="BtnPlugins_Click" Style="{StaticResource PrimaryAccentButtonStyle}"
+                                                ToolTip="Открыть менеджер плагинов"/>
+                                        <Button Content="{StaticResource Icon.Trash}" Width="46" Height="42" FontSize="19"
+                                                Click="BtnQuickResetPlugins_Click" Style="{StaticResource DangerActionButtonStyle}"
+                                                ToolTip="Сбросить и отключить все плагины"/>
                                     </StackPanel>
-                                    <StackPanel VerticalAlignment="Center">
-                                        <TextBlock x:Name="PluginsSummaryTitle" x:FieldModifier="internal" Text="Плагины (0 активных)" FontSize="14" FontWeight="SemiBold"
+                                    <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock x:Name="PluginsSummaryTitle" x:FieldModifier="internal" Text="Плагины (0 активных)" FontSize="14.5" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource Overlay.Text.Primary}"/>
                                         <TextBlock Text="Загружайте .goplugin / .zip темы, виджеты и расширения логики без перезапуска"
-                                                   FontSize="11.5" Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,3,0,0"/>
+                                                   FontSize="12" Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,4,0,0"/>
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
@@ -355,10 +415,10 @@
 
             <!-- Right Concave Fillet Ear -->
             <Path x:Name="RightConcaveEar" x:FieldModifier="internal" Grid.Column="2"
-                  Width="20" Height="20"
+                  Width="22" Height="22"
                   VerticalAlignment="Top"
                   Fill="{DynamicResource Overlay.Surface.Base}"
-                  Data="M 0,0 L 20,0 A 20,20 0 0 0 0,20 Z"/>
+                  Data="M 0,0 L 22,0 A 22,22 0 0 0 0,22 Z"/>
         </Grid>
     </Grid>
 </Window>

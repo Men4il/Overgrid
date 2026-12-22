@@ -36,30 +36,19 @@ public partial class TilePickerWindow : Window
             {
                 var btn = new System.Windows.Controls.Button
                 {
-                    Width = 116,
-                    Margin = new Thickness(0, 0, 8, 8),
-                    Padding = new Thickness(10, 10, 10, 10),
+                    Content = new TextBlock
+                    {
+                        Text = entry.Definition.Icon,
+                        FontSize = 22,
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    },
+                    Width = 64,
+                    Height = 56,
+                    Margin = new Thickness(0, 0, 10, 8),
                     Style = (Style)FindResource("WidgetActionButtonStyle"),
-                    ToolTip = $"Виджет плагина ({entry.PluginId})"
+                    ToolTip = $"{entry.Definition.DisplayName} ({entry.PluginId})"
                 };
-
-                var sp = new StackPanel();
-                sp.Children.Add(new TextBlock
-                {
-                    Text = entry.Definition.Icon,
-                    FontSize = 20,
-                    HorizontalAlignment = System.Windows.HorizontalAlignment.Center
-                });
-                sp.Children.Add(new TextBlock
-                {
-                    Text = entry.Definition.DisplayName,
-                    FontSize = 11.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Margin = new Thickness(0, 4, 0, 0),
-                    HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                });
-                btn.Content = sp;
 
                 btn.Click += (_, _) =>
                 {
@@ -75,6 +64,7 @@ public partial class TilePickerWindow : Window
             SearchBox.Text = initialSearch;
 
         RefreshWindows();
+        Loaded += (_, _) => UiMotion.AnimateDialogEntrance(DialogSurface);
     }
 
     private void RefreshWindows()

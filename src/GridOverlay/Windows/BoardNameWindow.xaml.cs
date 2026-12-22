@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Input;
+using GridOverlay.Services;
 
 namespace GridOverlay.Windows;
 
@@ -12,10 +13,11 @@ public partial class BoardNameWindow : Window
         InitializeComponent();
         TitleText.Text = dialogTitle;
         NameBox.Text = defaultName;
-        BtnOk.Content = confirmButtonText;
+        BtnOk.ToolTip = confirmButtonText;
 
         Loaded += (_, _) =>
         {
+            UiMotion.AnimateDialogEntrance(DialogSurface);
             NameBox.Focus();
             NameBox.SelectAll();
         };

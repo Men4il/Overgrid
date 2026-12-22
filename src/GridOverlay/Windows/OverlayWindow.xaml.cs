@@ -56,6 +56,9 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private string? _activeHubTab;
     private int _zCounter = 60;
     private int _stickerCascadeIndex;
+    private int _overlayTransitionGen;
+    private int _drawerAnimGen;
+    private int _dockAnimGen;
 
     // Active Space + Left-Click-Drag state
     private TileItem? _spaceDragTile;
@@ -79,7 +82,10 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private Border UnifiedHubShell => _dockBarWindow.UnifiedHubShell;
     private StackPanel HubOuterStack => _dockBarWindow.HubOuterStack;
     private StackPanel HubPillStack => _dockBarWindow.HubPillStack;
+    private Border ActiveBoardPillBorder => _dockBarWindow.ActiveBoardPillBorder;
     private TextBlock ActiveBoardPillText => _dockBarWindow.ActiveBoardPillText;
+    private StackPanel HubNavStack => _dockBarWindow.HubNavStack;
+    private StackPanel HubActionsStack => _dockBarWindow.HubActionsStack;
     private StackPanel PluginDockStartSlot => _dockBarWindow.PluginDockStartSlot;
     private StackPanel PluginDockEndSlot => _dockBarWindow.PluginDockEndSlot;
     private System.Windows.Controls.Button TabBtnBoard => _dockBarWindow.TabBtnBoard;
@@ -88,17 +94,20 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private Border PillDivider => _dockBarWindow.PillDivider;
     private System.Windows.Controls.Button BtnPinQuick => _dockBarWindow.BtnPinQuick;
     private Border HubDrawerBorder => _dockBarWindow.HubDrawerBorder;
+    private ScaleTransform DrawerScaleTransform => _dockBarWindow.DrawerScaleTransform;
     private TranslateTransform DrawerSlideTransform => _dockBarWindow.DrawerSlideTransform;
     private Grid SectionBoard => _dockBarWindow.SectionBoard;
     private Grid SectionSettings => _dockBarWindow.SectionSettings;
     private Border SectionPlugins => _dockBarWindow.SectionPlugins;
     private WrapPanel BoardsPillWrap => _dockBarWindow.BoardsPillWrap;
     private System.Windows.Controls.Button BtnDeleteBoard => _dockBarWindow.BtnDeleteBoard;
+    private TextBlock ModeStatusText => _dockBarWindow.ModeStatusText;
     private System.Windows.Controls.Button BtnToggleBoardMode => _dockBarWindow.BtnToggleBoardMode;
     private StackPanel GridSizePanel => _dockBarWindow.GridSizePanel;
     private System.Windows.Controls.TextBox GridColsBox => _dockBarWindow.GridColsBox;
     private System.Windows.Controls.TextBox GridRowsBox => _dockBarWindow.GridRowsBox;
     private System.Windows.Controls.Button BtnAnchorDefault => _dockBarWindow.BtnAnchorDefault;
+    private TextBlock AnchorStatusText => _dockBarWindow.AnchorStatusText;
     private Slider HiddenOpacitySlider => _dockBarWindow.HiddenOpacitySlider;
     private TextBlock HiddenOpacityText => _dockBarWindow.HiddenOpacityText;
     private StackPanel PerTileVisibilityStack => _dockBarWindow.PerTileVisibilityStack;
@@ -110,6 +119,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private System.Windows.Controls.CheckBox ChkShowBackdropDots => _dockBarWindow.ChkShowBackdropDots;
     private System.Windows.Controls.Button BtnNotifyAlways => _dockBarWindow.BtnNotifyAlways;
     private System.Windows.Controls.Button BtnNotifyOverlayOnly => _dockBarWindow.BtnNotifyOverlayOnly;
+    private TextBlock NotifyModeStatusText => _dockBarWindow.NotifyModeStatusText;
     private TextBlock StatusHintText => _dockBarWindow.StatusHintText;
     private TextBlock PluginsSummaryTitle => _dockBarWindow.PluginsSummaryTitle;
 
@@ -543,12 +553,20 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private void OpenHubDrawer(string tabName)
     {
         CloseActiveBubble();
+        _drawerAnimGen++;
         _activeHubTab = tabName;
         UpdateHubTabButtonStyles();
 
         SectionBoard.Visibility = tabName == "Board" ? Visibility.Visible : Visibility.Collapsed;
         SectionSettings.Visibility = tabName == "Settings" ? Visibility.Visible : Visibility.Collapsed;
         SectionPlugins.Visibility = tabName == "Plugins" ? Visibility.Visible : Visibility.Collapsed;
+
+        FrameworkElement activeSection = tabName switch
+        {
+            "Board" => SectionBoard,
+            "Settings" => SectionSettings,
+            _ => SectionPlugins
+        };
 
         if (tabName == "Board")
             RebuildBoardsPills();
@@ -561,42 +579,65 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         HubDrawerBorder.Visibility = Visibility.Visible;
         _dockBarWindow.RaiseAboveAll();
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        double fromY = _config.DockBarEdge == DockEdge.Bottom ? 10 : -10;
+        double fromX = _config.DockBarEdge == DockEdge.Left ? -14 : _config.DockBarEdge == DockEdge.Right ? 14 : 0;
+        double fromY = _config.DockBarEdge == DockEdge.Top ? -12 : _config.DockBarEdge == DockEdge.Bottom ? 12 : 0;
+
         if (wasCollapsed)
         {
-            DrawerSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fromY, 0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
-            HubDrawerBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+            activeSection.BeginAnimation(OpacityProperty, null);
+            activeSection.Opacity = 1.0;
+
+            var dur = TimeSpan.FromMilliseconds(280);
+            DrawerSlideTransform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(fromX, 0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+            DrawerSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fromY, 0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+            DrawerScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.965, 1.0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+            DrawerScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.965, 1.0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+            HubDrawerBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(HubDrawerBorder.Opacity, 1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = UiMotion.EaseOutQuart });
         }
         else
         {
-            HubDrawerBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(0.78, 1, TimeSpan.FromMilliseconds(130)) { EasingFunction = ease });
+            HubDrawerBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(HubDrawerBorder.Opacity, 1.0, TimeSpan.FromMilliseconds(160)) { EasingFunction = UiMotion.EaseOutQuart });
+            UiMotion.AnimateSectionReveal(activeSection, fromX * 0.45, fromY * 0.45);
         }
     }
 
     private void CloseHubDrawer(bool immediate = false)
     {
         CancelHotkeyRecording();
+        int gen = ++_drawerAnimGen;
         _activeHubTab = null;
         UpdateHubTabButtonStyles();
 
         if (immediate || HubDrawerBorder.Visibility != Visibility.Visible)
         {
             HubDrawerBorder.BeginAnimation(OpacityProperty, null);
+            DrawerSlideTransform.BeginAnimation(TranslateTransform.XProperty, null);
+            DrawerSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+            DrawerScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            DrawerScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            DrawerSlideTransform.X = 0;
+            DrawerSlideTransform.Y = 0;
+            DrawerScaleTransform.ScaleX = 1;
+            DrawerScaleTransform.ScaleY = 1;
             HubDrawerBorder.Opacity = 0;
             HubDrawerBorder.Visibility = Visibility.Collapsed;
             return;
         }
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
-        double toY = _config.DockBarEdge == DockEdge.Bottom ? 8 : -8;
-        var fade = new DoubleAnimation(HubDrawerBorder.Opacity, 0, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease };
+        double toX = _config.DockBarEdge == DockEdge.Left ? -10 : _config.DockBarEdge == DockEdge.Right ? 10 : 0;
+        double toY = _config.DockBarEdge == DockEdge.Top ? -10 : _config.DockBarEdge == DockEdge.Bottom ? 10 : 0;
+        var dur = TimeSpan.FromMilliseconds(210);
+
+        var fade = new DoubleAnimation(HubDrawerBorder.Opacity, 0, dur) { EasingFunction = UiMotion.EaseInOutSmooth };
         fade.Completed += (_, _) =>
         {
-            if (_activeHubTab == null)
+            if (gen == _drawerAnimGen && _activeHubTab == null)
                 HubDrawerBorder.Visibility = Visibility.Collapsed;
         };
-        DrawerSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, toY, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
+        DrawerSlideTransform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(DrawerSlideTransform.X, toX, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
+        DrawerSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(DrawerSlideTransform.Y, toY, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
+        DrawerScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(DrawerScaleTransform.ScaleX, 0.97, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
+        DrawerScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(DrawerScaleTransform.ScaleY, 0.97, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
         HubDrawerBorder.BeginAnimation(OpacityProperty, fade);
     }
 
@@ -667,7 +708,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         bool isVertical = edge is DockEdge.Left or DockEdge.Right;
         bool autoHide = _config.DockBarAutoHide;
 
-        BtnPinQuick.Content = autoHide ? "👁" : "📍";
+        BtnPinQuick.Content = FindResource(autoHide ? "Icon.PinOff" : "Icon.Pin");
         BtnPinQuick.ToolTip = autoHide
             ? "Автоскрытие ВКЛ (появляется у края экрана). Нажмите, чтобы закрепить."
             : "Панель закреплена. Нажмите, чтобы включить автоскрытие.";
@@ -677,12 +718,32 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         ChkAutoHideBar.IsChecked = autoHide;
         _suppressUiEvents = false;
 
-        HubPillStack.Orientation = isVertical ? System.Windows.Controls.Orientation.Vertical : System.Windows.Controls.Orientation.Horizontal;
-        PluginDockStartSlot.Orientation = HubPillStack.Orientation;
-        PluginDockEndSlot.Orientation = HubPillStack.Orientation;
-        PillDivider.Width = isVertical ? 40 : 1;
-        PillDivider.Height = isVertical ? 1 : 18;
-        PillDivider.Margin = isVertical ? new Thickness(0, 6, 0, 6) : new Thickness(8, 0, 8, 0);
+        var stripOrientation = isVertical ? System.Windows.Controls.Orientation.Vertical : System.Windows.Controls.Orientation.Horizontal;
+        HubPillStack.Orientation = stripOrientation;
+        HubNavStack.Orientation = stripOrientation;
+        HubActionsStack.Orientation = stripOrientation;
+        PluginDockStartSlot.Orientation = stripOrientation;
+        PluginDockEndSlot.Orientation = stripOrientation;
+
+        ActiveBoardPillBorder.Visibility = isVertical ? Visibility.Collapsed : Visibility.Visible;
+        ActiveBoardPillBorder.Margin = isVertical ? new Thickness(0, 0, 0, 8) : new Thickness(0, 0, 10, 0);
+
+        for (int i = 0; i < HubActionsStack.Children.Count; i++)
+        {
+            if (HubActionsStack.Children[i] is FrameworkElement fe)
+            {
+                bool isLast = i == HubActionsStack.Children.Count - 1;
+                fe.Margin = isLast
+                    ? new Thickness(0)
+                    : isVertical
+                        ? new Thickness(0, 0, 0, 6)
+                        : new Thickness(0, 0, 6, 0);
+            }
+        }
+
+        PillDivider.Width = isVertical ? 34 : 1;
+        PillDivider.Height = isVertical ? 1 : 22;
+        PillDivider.Margin = isVertical ? new Thickness(0, 10, 0, 10) : new Thickness(12, 0, 12, 0);
 
         HubOuterStack.Orientation = isVertical ? System.Windows.Controls.Orientation.Horizontal : System.Windows.Controls.Orientation.Vertical;
         HubOuterStack.Children.Clear();
@@ -690,18 +751,26 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         {
             HubOuterStack.Children.Add(HubDrawerBorder);
             HubOuterStack.Children.Add(HubPillStack);
-            HubDrawerBorder.Margin = edge == DockEdge.Bottom ? new Thickness(0, 4, 0, 10) : new Thickness(0, 0, 10, 0);
+            HubDrawerBorder.Margin = edge == DockEdge.Bottom ? new Thickness(0, 4, 0, 12) : new Thickness(0, 0, 12, 0);
             HubDrawerBorder.BorderThickness = edge == DockEdge.Bottom ? new Thickness(0, 0, 0, 1) : new Thickness(0, 0, 1, 0);
-            HubDrawerBorder.Padding = edge == DockEdge.Bottom ? new Thickness(2, 2, 2, 10) : new Thickness(2, 2, 10, 2);
+            HubDrawerBorder.Padding = edge == DockEdge.Bottom ? new Thickness(2, 2, 2, 12) : new Thickness(2, 2, 12, 2);
         }
         else
         {
             HubOuterStack.Children.Add(HubPillStack);
             HubOuterStack.Children.Add(HubDrawerBorder);
-            HubDrawerBorder.Margin = edge == DockEdge.Top ? new Thickness(0, 10, 0, 4) : new Thickness(10, 0, 0, 0);
+            HubDrawerBorder.Margin = edge == DockEdge.Top ? new Thickness(0, 12, 0, 4) : new Thickness(12, 0, 0, 0);
             HubDrawerBorder.BorderThickness = edge == DockEdge.Top ? new Thickness(0, 1, 0, 0) : new Thickness(1, 0, 0, 0);
-            HubDrawerBorder.Padding = edge == DockEdge.Top ? new Thickness(2, 10, 2, 2) : new Thickness(10, 2, 2, 2);
+            HubDrawerBorder.Padding = edge == DockEdge.Top ? new Thickness(2, 12, 2, 2) : new Thickness(12, 2, 2, 2);
         }
+
+        HubDrawerBorder.RenderTransformOrigin = edge switch
+        {
+            DockEdge.Bottom => new System.Windows.Point(0.5, 1.0),
+            DockEdge.Left => new System.Windows.Point(0.0, 0.5),
+            DockEdge.Right => new System.Windows.Point(1.0, 0.5),
+            _ => new System.Windows.Point(0.5, 0.0)
+        };
 
         // Concave ears only on Top/Bottom flush notch; Left/Right flush side panel
         bool showEars = !isVertical;
@@ -723,12 +792,13 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 DockBarContainer.VerticalAlignment = VerticalAlignment.Top;
                 DockBarContainer.Margin = new Thickness(0); // Completely flush with top screen edge (zero flicker gap!)
 
-                UnifiedHubShell.CornerRadius = new CornerRadius(0, 0, 22, 22);
+                UnifiedHubShell.CornerRadius = new CornerRadius(0, 0, 26, 26);
                 UnifiedHubShell.BorderThickness = new Thickness(1, 0, 1, 1);
+                UnifiedHubShell.Padding = new Thickness(14, 8, 14, 10);
                 LeftConcaveEar.VerticalAlignment = VerticalAlignment.Top;
                 RightConcaveEar.VerticalAlignment = VerticalAlignment.Top;
-                LeftConcaveEar.Data = Geometry.Parse("M 0,0 L 20,0 L 20,20 A 20,20 0 0 0 0,0 Z");
-                RightConcaveEar.Data = Geometry.Parse("M 0,0 L 20,0 A 20,20 0 0 0 0,20 Z");
+                LeftConcaveEar.Data = Geometry.Parse("M 0,0 L 22,0 L 22,22 A 22,22 0 0 0 0,0 Z");
+                RightConcaveEar.Data = Geometry.Parse("M 0,0 L 22,0 A 22,22 0 0 0 0,22 Z");
 
                 Grid.SetRow(EdgeHotzone, 0); Grid.SetColumn(EdgeHotzone, 0);
                 Grid.SetRowSpan(EdgeHotzone, 1); Grid.SetColumnSpan(EdgeHotzone, 3);
@@ -748,12 +818,13 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 DockBarContainer.VerticalAlignment = VerticalAlignment.Bottom;
                 DockBarContainer.Margin = new Thickness(0);
 
-                UnifiedHubShell.CornerRadius = new CornerRadius(22, 22, 0, 0);
+                UnifiedHubShell.CornerRadius = new CornerRadius(26, 26, 0, 0);
                 UnifiedHubShell.BorderThickness = new Thickness(1, 1, 1, 0);
+                UnifiedHubShell.Padding = new Thickness(14, 10, 14, 8);
                 LeftConcaveEar.VerticalAlignment = VerticalAlignment.Bottom;
                 RightConcaveEar.VerticalAlignment = VerticalAlignment.Bottom;
-                LeftConcaveEar.Data = Geometry.Parse("M 0,20 L 20,20 L 20,0 A 20,20 0 0 1 0,20 Z");
-                RightConcaveEar.Data = Geometry.Parse("M 0,0 L 0,20 L 20,20 A 20,20 0 0 1 0,0 Z");
+                LeftConcaveEar.Data = Geometry.Parse("M 0,22 L 22,22 L 22,0 A 22,22 0 0 1 0,22 Z");
+                RightConcaveEar.Data = Geometry.Parse("M 0,0 L 0,22 L 22,22 A 22,22 0 0 1 0,0 Z");
 
                 Grid.SetRow(EdgeHotzone, 2); Grid.SetColumn(EdgeHotzone, 0);
                 Grid.SetRowSpan(EdgeHotzone, 1); Grid.SetColumnSpan(EdgeHotzone, 3);
@@ -773,8 +844,9 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 DockBarContainer.VerticalAlignment = VerticalAlignment.Center;
                 DockBarContainer.Margin = new Thickness(0);
 
-                UnifiedHubShell.CornerRadius = new CornerRadius(0, 22, 22, 0);
+                UnifiedHubShell.CornerRadius = new CornerRadius(0, 24, 24, 0);
                 UnifiedHubShell.BorderThickness = new Thickness(0, 1, 1, 1);
+                UnifiedHubShell.Padding = new Thickness(8, 14, 10, 14);
 
                 Grid.SetRow(EdgeHotzone, 0); Grid.SetColumn(EdgeHotzone, 0);
                 Grid.SetRowSpan(EdgeHotzone, 3); Grid.SetColumnSpan(EdgeHotzone, 1);
@@ -794,8 +866,9 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 DockBarContainer.VerticalAlignment = VerticalAlignment.Center;
                 DockBarContainer.Margin = new Thickness(0);
 
-                UnifiedHubShell.CornerRadius = new CornerRadius(22, 0, 0, 22);
+                UnifiedHubShell.CornerRadius = new CornerRadius(24, 0, 0, 24);
                 UnifiedHubShell.BorderThickness = new Thickness(1, 1, 0, 1);
+                UnifiedHubShell.Padding = new Thickness(10, 14, 8, 14);
 
                 Grid.SetRow(EdgeHotzone, 0); Grid.SetColumn(EdgeHotzone, 2);
                 Grid.SetRowSpan(EdgeHotzone, 3); Grid.SetColumnSpan(EdgeHotzone, 1);
@@ -813,9 +886,18 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SyncDockedWindows(force: true));
     }
 
+    private (double X, double Y) GetDockHiddenOffset() => _config.DockBarEdge switch
+    {
+        DockEdge.Left => (-24, 0),
+        DockEdge.Right => (24, 0),
+        DockEdge.Bottom => (0, 22),
+        _ => (0, -22)
+    };
+
     private void UpdateDockBarVisibilityState(bool immediate)
     {
         _dockOutsideSinceUtc = null;
+        _dockAnimGen++;
 
         if (!_isOpen)
         {
@@ -829,14 +911,26 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         {
             EdgeHotzone.Visibility = Visibility.Collapsed;
             DockBarContainer.Visibility = Visibility.Visible;
-            DockBarContainer.BeginAnimation(OpacityProperty, null);
-            DockBarContainer.Opacity = 1.0;
-            DockBarSlideTransform.BeginAnimation(TranslateTransform.XProperty, null);
-            DockBarSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
-            DockBarSlideTransform.X = 0;
-            DockBarSlideTransform.Y = 0;
             _isDockBarAutoRevealed = true;
             _dockBarWindow.RaiseAboveAll();
+
+            if (immediate)
+            {
+                DockBarContainer.BeginAnimation(OpacityProperty, null);
+                DockBarContainer.Opacity = 1.0;
+                DockBarSlideTransform.BeginAnimation(TranslateTransform.XProperty, null);
+                DockBarSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+                DockBarSlideTransform.X = 0;
+                DockBarSlideTransform.Y = 0;
+            }
+            else
+            {
+                var (startX, startY) = GetDockHiddenOffset();
+                var dur = TimeSpan.FromMilliseconds(260);
+                DockBarSlideTransform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(startX, 0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+                DockBarSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(startY, 0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+                DockBarContainer.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = UiMotion.EaseOutQuart });
+            }
             return;
         }
 
@@ -848,7 +942,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
     private void ShowAutoHiddenDockBar(bool immediate = false)
     {
-        if (_isDockBarAutoRevealed && DockBarContainer.Visibility == Visibility.Visible && !immediate)
+        if (_isDockBarAutoRevealed && DockBarContainer.Visibility == Visibility.Visible && DockBarContainer.Opacity > 0.99 && !immediate)
             return;
 
         if (PluginManager.Hooks.DockBarVisibilityChanging.HasSubscribers)
@@ -858,9 +952,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             if (ctx.Cancel) return;
         }
 
+        _dockAnimGen++;
         _dockOutsideSinceUtc = null;
         _isDockBarAutoRevealed = true;
         EdgeHotzone.Visibility = Visibility.Collapsed;
+        bool wasCollapsed = DockBarContainer.Visibility != Visibility.Visible;
         DockBarContainer.Visibility = Visibility.Visible;
         _dockBarWindow.RaiseAboveAll();
 
@@ -875,12 +971,15 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             return;
         }
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        double startX = _config.DockBarEdge == DockEdge.Left ? -20 : _config.DockBarEdge == DockEdge.Right ? 20 : 0;
-        double startY = _config.DockBarEdge == DockEdge.Top ? -18 : _config.DockBarEdge == DockEdge.Bottom ? 18 : 0;
-        DockBarSlideTransform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(startX, 0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
-        DockBarSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(startY, 0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
-        DockBarContainer.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(160)) { EasingFunction = ease });
+        var (offX, offY) = GetDockHiddenOffset();
+        double fromX = wasCollapsed ? offX : DockBarSlideTransform.X;
+        double fromY = wasCollapsed ? offY : DockBarSlideTransform.Y;
+        double fromOpacity = wasCollapsed ? 0.0 : DockBarContainer.Opacity;
+
+        var dur = TimeSpan.FromMilliseconds(260);
+        DockBarSlideTransform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(fromX, 0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+        DockBarSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fromY, 0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+        DockBarContainer.BeginAnimation(OpacityProperty, new DoubleAnimation(fromOpacity, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = UiMotion.EaseOutQuart });
     }
 
     private void HideAutoHiddenDockBar(bool immediate = false)
@@ -895,12 +994,24 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             if (ctx.Cancel) return;
         }
 
+        int gen = ++_dockAnimGen;
         _dockOutsideSinceUtc = null;
         _isDockBarAutoRevealed = false;
-        CloseHubDrawer(immediate: true);
+        CloseHubDrawer(immediate: immediate);
 
         if (_isOpen && _config.DockBarAutoHide)
+        {
             EdgeHotzone.Visibility = Visibility.Visible;
+            if (immediate)
+            {
+                EdgeIndicatorLine.BeginAnimation(OpacityProperty, null);
+                EdgeIndicatorLine.Opacity = 0.45;
+            }
+            else
+            {
+                EdgeIndicatorLine.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 0.45, TimeSpan.FromMilliseconds(260)) { EasingFunction = UiMotion.EaseOutQuart });
+            }
+        }
 
         if (immediate)
         {
@@ -910,14 +1021,17 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             return;
         }
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
-        var anim = new DoubleAnimation(DockBarContainer.Opacity, 0.0, TimeSpan.FromMilliseconds(150)) { EasingFunction = ease };
-        anim.Completed += (_, _) =>
+        var (toX, toY) = GetDockHiddenOffset();
+        var dur = TimeSpan.FromMilliseconds(220);
+        var fade = new DoubleAnimation(DockBarContainer.Opacity, 0.0, dur) { EasingFunction = UiMotion.EaseInOutSmooth };
+        fade.Completed += (_, _) =>
         {
-            if (!_isDockBarAutoRevealed && _config.DockBarAutoHide)
+            if (gen == _dockAnimGen && !_isDockBarAutoRevealed && _config.DockBarAutoHide)
                 DockBarContainer.Visibility = Visibility.Collapsed;
         };
-        DockBarContainer.BeginAnimation(OpacityProperty, anim);
+        DockBarSlideTransform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(DockBarSlideTransform.X, toX, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
+        DockBarSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(DockBarSlideTransform.Y, toY, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
+        DockBarContainer.BeginAnimation(OpacityProperty, fade);
     }
 
     private bool IsDockBarBusy()
@@ -1018,9 +1132,10 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             var btn = new System.Windows.Controls.Button
             {
                 Content = isActive ? $"● {board.Name}" : board.Name,
-                Padding = new Thickness(12, 5, 12, 5),
-                Margin = new Thickness(0, 0, 6, 6),
-                FontSize = 12,
+                Padding = new Thickness(14, 0, 14, 0),
+                Height = 36,
+                Margin = new Thickness(0, 0, 8, 8),
+                FontSize = 12.5,
                 Style = (Style)FindResource(isActive ? "PrimaryAccentButtonStyle" : "WidgetActionButtonStyle")
             };
             var captured = board;
@@ -1059,20 +1174,21 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             rowBorder.SetResourceReference(BackgroundProperty, "Overlay.Surface.Header");
 
             var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34, GridUnitType.Pixel) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42, GridUnitType.Pixel) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(175, GridUnitType.Pixel) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(58, GridUnitType.Pixel) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28, GridUnitType.Pixel) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54, GridUnitType.Pixel) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36, GridUnitType.Pixel) });
 
             var captured = tile;
 
             var btnVis = new System.Windows.Controls.Button
             {
-                Content = tile.VisibleWhenHidden ? "👁" : "🚫",
-                Width = 28,
-                Height = 25,
-                FontSize = 12,
+                Content = FindResource(tile.VisibleWhenHidden ? "Icon.Eye" : "Icon.EyeOff"),
+                Width = 34,
+                Height = 34,
+                FontSize = 16,
+                ToolTip = tile.VisibleWhenHidden ? "Скрывать при скрытии оверлея" : "Показывать при скрытии оверлея",
                 Style = (Style)FindResource(tile.VisibleWhenHidden ? "WidgetActionButtonStyle" : "DangerActionButtonStyle")
             };
             Grid.SetColumn(btnVis, 0);
@@ -1126,10 +1242,10 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
             var btnAuto = new System.Windows.Controls.Button
             {
-                Content = "↺",
-                Width = 24,
-                Height = 24,
-                FontSize = 12,
+                Content = FindResource("Icon.Reset"),
+                Width = 32,
+                Height = 32,
+                FontSize = 15,
                 Style = (Style)FindResource("TileHeaderButtonStyle"),
                 ToolTip = "Сбросить к общей прозрачности",
                 IsEnabled = tile.HiddenOpacityOverride.HasValue
@@ -1167,15 +1283,22 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         GridColsBox.Text = board.GridColumns.ToString();
         GridRowsBox.Text = board.GridRows.ToString();
 
-        BtnToggleBoardMode.Content = board.IsBoardMode ? "⊞ Перейти к сетке" : "📌 Перейти к доске";
+        BtnToggleBoardMode.Content = FindResource(board.IsBoardMode ? "Icon.Grid" : "Icon.Board");
+        BtnToggleBoardMode.Style = (Style)FindResource(board.IsBoardMode ? "PrimaryAccentButtonStyle" : "WidgetActionButtonStyle");
+        BtnToggleBoardMode.ToolTip = board.IsBoardMode ? "Перейти к режиму сетки" : "Перейти к свободной доске";
+        ModeStatusText.Text = board.IsBoardMode ? "Свободная доска" : $"Сетка {board.GridColumns} × {board.GridRows}";
+
         GridSizePanel.Visibility = board.IsBoardMode ? Visibility.Collapsed : Visibility.Visible;
         OverlayGrid.Visibility = board.IsBoardMode ? Visibility.Collapsed : Visibility.Visible;
         BoardBackdrop.Visibility = (_isOpen && board.IsBoardMode) ? Visibility.Visible : Visibility.Collapsed;
         BoardEmptyHint.Visibility = (board.IsBoardMode && board.Tiles.Count == 0) ? Visibility.Visible : Visibility.Collapsed;
 
         bool anchorDefault = board.AnchorToScreenByDefault;
-        BtnAnchorDefault.Content = anchorDefault ? "⚓ Удерживать в экране (ВКЛ)" : "⚓ Свободный выход за экран";
         BtnAnchorDefault.Style = (Style)FindResource(anchorDefault ? "PrimaryAccentButtonStyle" : "WidgetActionButtonStyle");
+        BtnAnchorDefault.ToolTip = anchorDefault
+            ? "Энкоринг ВКЛ: окна удерживаются внутри экрана"
+            : "Энкоринг ВЫКЛ: свободный вынос окон за края экрана";
+        AnchorStatusText.Text = anchorDefault ? "Удержание внутри экрана (ВКЛ)" : "Свободный выход за края экрана";
 
         if (_activeHubTab == "Board")
             RebuildBoardsPills();
@@ -1188,6 +1311,9 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         bool always = _config.NotificationMode == NotificationDisplayMode.Always;
         BtnNotifyAlways.Style = (Style)FindResource(always ? "PrimaryAccentButtonStyle" : "WidgetActionButtonStyle");
         BtnNotifyOverlayOnly.Style = (Style)FindResource(always ? "WidgetActionButtonStyle" : "PrimaryAccentButtonStyle");
+        NotifyModeStatusText.Text = always
+            ? "Режим: всегда (даже при скрытом оверлее)"
+            : "Режим: только при открытом оверлее";
     }
 
     private void UpdatePluginsSummary()
@@ -1287,6 +1413,8 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             targetGlobalOpacity = Math.Clamp(ctx.HiddenOpacity, 0, 100);
         }
 
+        bool wasOpen = _isOpen;
+        int gen = ++_overlayTransitionGen;
         _isOpen = open;
         CloseActiveBubble();
 
@@ -1299,6 +1427,8 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 Win32.SetClickThrough(_hwnd, false);
 
             BackdropLayer.Visibility = Visibility.Visible;
+            BackdropLayer.BeginAnimation(OpacityProperty, null);
+            BackdropLayer.Opacity = 1.0;
             ApplyBackdropDotsVisibility();
             SyncBoardHeaderControls();
             _dockBarWindow.PositionOnMonitor(_config.MonitorIndex);
@@ -1306,28 +1436,35 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 _dockBarWindow.Show();
             _dockBarWindow.PositionOnMonitor(_config.MonitorIndex);
             _dockManager.SetTopBarrierHwnd(_dockBarWindow.Hwnd);
-            UpdateDockBarVisibilityState(immediate: true);
+            UpdateDockBarVisibilityState(immediate: false);
 
             foreach (var el in _openModeOnlyChrome)
+            {
+                el.BeginAnimation(OpacityProperty, null);
+                el.Opacity = 1.0;
                 el.Visibility = Visibility.Visible;
+            }
 
             foreach (var tile in ActiveBoardModel.Tiles)
             {
                 if (_tileCards.TryGetValue(tile.Id, out var card))
                 {
                     card.Visibility = Visibility.Visible;
-                    card.Opacity = 1.0;
+                    UiMotion.AnimateOpacity(card, 1.0, 220, UiMotion.EaseOutQuart);
                 }
             }
 
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            RootContainer.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(170)) { EasingFunction = ease });
+            var dur = TimeSpan.FromMilliseconds(260);
+            RootContainer.BeginAnimation(OpacityProperty, new DoubleAnimation(wasOpen ? RootContainer.Opacity : 0.0, 1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = UiMotion.EaseOutQuart });
+            WorkspaceScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(wasOpen ? WorkspaceScaleTransform.ScaleX : 0.985, 1.0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+            WorkspaceScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(wasOpen ? WorkspaceScaleTransform.ScaleY : 0.985, 1.0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
 
             Topmost = true;
             Activate();
             _globalInputHook.SetActive(true);
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
+                if (gen != _overlayTransitionGen || !_isOpen) return;
                 SyncDockedWindows(force: true);
                 RaiseTopChrome();
             });
@@ -1336,68 +1473,120 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         {
             _globalInputHook.SetActive(false);
             CancelHotkeyRecording();
-            CloseHubDrawer(immediate: true);
-            UpdateDockBarVisibilityState(immediate: true);
+
+            if (!wasOpen || _isShuttingDown)
+            {
+                CloseHubDrawer(immediate: true);
+                UpdateDockBarVisibilityState(immediate: true);
+                _dockManager.SetTopBarrierHwnd(IntPtr.Zero);
+                if (_dockBarWindow.IsVisible)
+                    _dockBarWindow.Hide();
+                foreach (var fc in _floatingControls.Values)
+                    fc.HideControls();
+                ApplyHiddenHudState(targetGlobalOpacity);
+                return;
+            }
+
+            // Smooth close transition (no abrupt 1-frame snap)
+            CloseHubDrawer(immediate: false);
             _dockManager.SetTopBarrierHwnd(IntPtr.Zero);
-            if (_dockBarWindow.IsVisible)
-                _dockBarWindow.Hide();
 
             foreach (var fc in _floatingControls.Values)
                 fc.HideControls();
 
-            bool anyWidgetVisible = ActiveBoardModel.Tiles.Any(t =>
-                t.Kind != TileKind.Window && t.GetEffectiveHiddenOpacity(targetGlobalOpacity) > 0);
-            bool anyWindowVisible = ActiveBoardModel.Tiles.Any(t =>
-                t.Kind == TileKind.Window && t.WindowHandle != IntPtr.Zero && t.GetEffectiveHiddenOpacity(targetGlobalOpacity) > 0);
+            var closeDur = TimeSpan.FromMilliseconds(195);
+            foreach (var el in _openModeOnlyChrome)
+                UiMotion.AnimateOpacity(el, 0.0, 160, UiMotion.EaseInOutSmooth);
 
-            if (!anyWidgetVisible && !anyWindowVisible)
+            if (_dockBarWindow.IsVisible && DockBarContainer.Visibility == Visibility.Visible)
             {
-                SyncDockedWindows(force: true, globalOpacityOverride: targetGlobalOpacity);
-                Visibility = Visibility.Hidden;
-                return;
+                var (toX, toY) = GetDockHiddenOffset();
+                DockBarSlideTransform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(DockBarSlideTransform.X, toX, closeDur) { EasingFunction = UiMotion.EaseInOutSmooth });
+                DockBarSlideTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(DockBarSlideTransform.Y, toY, closeDur) { EasingFunction = UiMotion.EaseInOutSmooth });
+                DockBarContainer.BeginAnimation(OpacityProperty, new DoubleAnimation(DockBarContainer.Opacity, 0.0, closeDur) { EasingFunction = UiMotion.EaseInOutSmooth });
             }
 
-            if (_hwnd != IntPtr.Zero)
-                Win32.SetClickThrough(_hwnd, true);
-
-            if (Visibility != Visibility.Visible)
-                Visibility = Visibility.Visible;
-
-            BackdropLayer.Visibility = Visibility.Collapsed;
-            BoardBackdrop.Visibility = Visibility.Collapsed;
-
-            foreach (var el in _openModeOnlyChrome)
-                el.Visibility = Visibility.Collapsed;
-
-            RootContainer.BeginAnimation(OpacityProperty, null);
-            RootContainer.Opacity = 1.0;
-
-            foreach (var tile in ActiveBoardModel.Tiles)
+            var backdropFade = new DoubleAnimation(BackdropLayer.Opacity, 0.0, closeDur) { EasingFunction = UiMotion.EaseInOutSmooth };
+            backdropFade.Completed += (_, _) =>
             {
-                if (!_tileCards.TryGetValue(tile.Id, out var card)) continue;
+                if (gen != _overlayTransitionGen || _isOpen || _isShuttingDown)
+                    return;
 
-                if (tile.Kind == TileKind.Window)
+                UpdateDockBarVisibilityState(immediate: true);
+                if (_dockBarWindow.IsVisible)
+                    _dockBarWindow.Hide();
+
+                BackdropLayer.BeginAnimation(OpacityProperty, null);
+                BackdropLayer.Opacity = 1.0;
+
+                foreach (var el in _openModeOnlyChrome)
                 {
+                    el.BeginAnimation(OpacityProperty, null);
+                    el.Opacity = 1.0;
+                }
+
+                ApplyHiddenHudState(targetGlobalOpacity);
+            };
+            BackdropLayer.BeginAnimation(OpacityProperty, backdropFade);
+        }
+    }
+
+    private void ApplyHiddenHudState(int targetGlobalOpacity)
+    {
+        bool anyWidgetVisible = ActiveBoardModel.Tiles.Any(t =>
+            t.Kind != TileKind.Window && t.GetEffectiveHiddenOpacity(targetGlobalOpacity) > 0);
+        bool anyWindowVisible = ActiveBoardModel.Tiles.Any(t =>
+            t.Kind == TileKind.Window && t.WindowHandle != IntPtr.Zero && t.GetEffectiveHiddenOpacity(targetGlobalOpacity) > 0);
+
+        if (!anyWidgetVisible && !anyWindowVisible)
+        {
+            SyncDockedWindows(force: true, globalOpacityOverride: targetGlobalOpacity);
+            Visibility = Visibility.Hidden;
+            return;
+        }
+
+        if (_hwnd != IntPtr.Zero)
+            Win32.SetClickThrough(_hwnd, true);
+
+        if (Visibility != Visibility.Visible)
+            Visibility = Visibility.Visible;
+
+        BackdropLayer.Visibility = Visibility.Collapsed;
+        BoardBackdrop.Visibility = Visibility.Collapsed;
+
+        foreach (var el in _openModeOnlyChrome)
+            el.Visibility = Visibility.Collapsed;
+
+        RootContainer.BeginAnimation(OpacityProperty, null);
+        RootContainer.Opacity = 1.0;
+
+        foreach (var tile in ActiveBoardModel.Tiles)
+        {
+            if (!_tileCards.TryGetValue(tile.Id, out var card)) continue;
+
+            if (tile.Kind == TileKind.Window)
+            {
+                card.BeginAnimation(OpacityProperty, null);
+                card.Visibility = Visibility.Hidden;
+            }
+            else
+            {
+                int eff = tile.GetEffectiveHiddenOpacity(targetGlobalOpacity);
+                if (eff <= 0)
+                {
+                    card.BeginAnimation(OpacityProperty, null);
                     card.Visibility = Visibility.Hidden;
                 }
                 else
                 {
-                    int eff = tile.GetEffectiveHiddenOpacity(targetGlobalOpacity);
-                    if (eff <= 0)
-                    {
-                        card.Visibility = Visibility.Hidden;
-                    }
-                    else
-                    {
-                        card.Visibility = Visibility.Visible;
-                        card.Opacity = eff / 100.0;
-                    }
+                    card.Visibility = Visibility.Visible;
+                    UiMotion.AnimateOpacity(card, eff / 100.0, 220, UiMotion.EaseOutQuart);
                 }
             }
-
-            Topmost = true;
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SyncDockedWindows(force: true, globalOpacityOverride: targetGlobalOpacity));
         }
+
+        Topmost = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SyncDockedWindows(force: true, globalOpacityOverride: targetGlobalOpacity));
     }
 
     #endregion
@@ -1698,14 +1887,14 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             CornerRadius = new CornerRadius(12)
         };
 
-        double btnSize = (board.GridColumns >= 8 || board.GridRows >= 6) ? 28 : 38;
+        double btnSize = (board.GridColumns >= 8 || board.GridRows >= 6) ? 36 : 48;
         var addBtn = new System.Windows.Controls.Button
         {
-            Content = "+",
-            FontSize = btnSize < 34 ? 15 : 18,
+            Content = FindResource("Icon.Plus"),
+            FontSize = btnSize < 42 ? 17 : 22,
             Width = btnSize,
             Height = btnSize,
-            Opacity = 0.72,
+            Opacity = 0.78,
             Style = (Style)FindResource("WidgetActionButtonStyle"),
             ToolTip = $"Добавить окно или виджет (строка {row + 1}, столбец {col + 1})"
         };
@@ -1814,27 +2003,28 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         {
             HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 9, 12, 0),
-            CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(0, 10, 12, 0),
+            CornerRadius = new CornerRadius(12),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(3, 2, 3, 2),
-            Opacity = 0.38,
-            ToolTip = "⚙ Настройки | ✕ Закрыть (перемещение: Пробел + перетаскивание)"
+            Padding = new Thickness(4, 3, 4, 3),
+            Opacity = 0.42,
+            ToolTip = "Настройки / Удалить (перемещение: Пробел + перетаскивание)"
         };
         pill.SetResourceReference(BackgroundProperty, "Overlay.Surface.Base");
         pill.SetResourceReference(BorderBrushProperty, "Overlay.Border.Subtle");
 
-        pill.MouseEnter += (_, _) => pill.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(140)));
-        pill.MouseLeave += (_, _) => pill.BeginAnimation(OpacityProperty, new DoubleAnimation(0.38, TimeSpan.FromMilliseconds(180)));
+        pill.MouseEnter += (_, _) => UiMotion.AnimateOpacity(pill, 1.0, 200, UiMotion.EaseOutQuart);
+        pill.MouseLeave += (_, _) => UiMotion.AnimateOpacity(pill, 0.42, 260, UiMotion.EaseOutCubic);
 
         var stack = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
 
         var btnGear = new System.Windows.Controls.Button
         {
-            Content = "⚙",
-            Width = 24,
-            Height = 22,
-            FontSize = 11.5,
+            Content = FindResource("Icon.Gear"),
+            Width = 32,
+            Height = 32,
+            FontSize = 16,
+            Margin = new Thickness(0, 0, 2, 0),
             Style = (Style)FindResource("TileHeaderButtonStyle"),
             ToolTip = "Настройки ячейки"
         };
@@ -1849,10 +2039,10 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         var btnClose = new System.Windows.Controls.Button
         {
-            Content = "✕",
-            Width = 24,
-            Height = 22,
-            FontSize = 11,
+            Content = FindResource("Icon.Close"),
+            Width = 32,
+            Height = 32,
+            FontSize = 15,
             Style = (Style)FindResource("DangerHeaderButtonStyle"),
             ToolTip = "Удалить ячейку"
         };
@@ -2477,11 +2667,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         TileResizeSession? session = null;
         System.Windows.Point startMouse = default;
 
-        thumb.MouseEnter += (_, _) => glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.8, TimeSpan.FromMilliseconds(110)));
+        thumb.MouseEnter += (_, _) => UiMotion.AnimateOpacity(glowBar, 0.85, 180, UiMotion.EaseOutQuart);
         thumb.MouseLeave += (_, _) =>
         {
             if (session == null)
-                glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(150)));
+                UiMotion.AnimateOpacity(glowBar, 0.0, 240, UiMotion.EaseOutCubic);
         };
 
         thumb.DragStarted += (_, _) =>
@@ -2503,7 +2693,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             var s = session;
             session = null;
             if (!thumb.IsMouseOver)
-                glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(150)));
+                UiMotion.AnimateOpacity(glowBar, 0.0, 240, UiMotion.EaseOutCubic);
             EndTileResize(s);
         };
 
@@ -2544,9 +2734,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
             var btnRebind = new System.Windows.Controls.Button
             {
-                Content = "↻ Привязать окно",
-                Padding = new Thickness(12, 5, 12, 5),
-                FontSize = 12,
+                Content = FindResource("Icon.Refresh"),
+                Width = 46,
+                Height = 42,
+                FontSize = 20,
+                ToolTip = "Привязать окно Windows",
                 Style = (Style)FindResource("PrimaryAccentButtonStyle")
             };
             btnRebind.Click += (_, _) => RebindWindowTile(tile);

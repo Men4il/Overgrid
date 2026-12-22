@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using GridOverlay.Plugins;
+using GridOverlay.Services;
 
 namespace GridOverlay.Windows;
 
@@ -20,6 +21,7 @@ public partial class PluginManagerWindow : Window
             SafeModeBadge.Visibility = Visibility.Visible;
 
         RebuildList();
+        Loaded += (_, _) => UiMotion.AnimateDialogEntrance(DialogSurface);
     }
 
     private void RebuildList()
@@ -59,10 +61,11 @@ public partial class PluginManagerWindow : Window
 
         var btnUp = new System.Windows.Controls.Button
         {
-            Content = "↑",
-            Width = 26,
-            Height = 26,
-            Margin = new Thickness(0, 0, 4, 0),
+            Content = FindResource("Icon.ArrowUp"),
+            Width = 36,
+            Height = 36,
+            FontSize = 16,
+            Margin = new Thickness(0, 0, 6, 0),
             IsEnabled = index > 0,
             Style = (Style)FindResource("WidgetActionButtonStyle"),
             ToolTip = "Повысить приоритет"
@@ -75,9 +78,10 @@ public partial class PluginManagerWindow : Window
 
         var btnDown = new System.Windows.Controls.Button
         {
-            Content = "↓",
-            Width = 26,
-            Height = 26,
+            Content = FindResource("Icon.ArrowDown"),
+            Width = 36,
+            Height = 36,
+            FontSize = 16,
             Margin = new Thickness(0, 0, 10, 0),
             IsEnabled = index < total - 1,
             Style = (Style)FindResource("WidgetActionButtonStyle"),
@@ -92,11 +96,12 @@ public partial class PluginManagerWindow : Window
         bool isActive = rec.Status == PluginStatus.Active;
         var btnToggle = new System.Windows.Controls.Button
         {
-            Content = isActive ? "Отключить" : "Включить",
-            Padding = new Thickness(12, 5, 12, 5),
-            MinWidth = 92,
-            FontSize = 12,
-            Style = (Style)FindResource(isActive ? "WidgetActionButtonStyle" : "PrimaryAccentButtonStyle")
+            Content = FindResource("Icon.Power"),
+            Width = 42,
+            Height = 36,
+            FontSize = 17,
+            ToolTip = isActive ? "Отключить плагин" : "Включить плагин",
+            Style = (Style)FindResource(isActive ? "PrimaryAccentButtonStyle" : "WidgetActionButtonStyle")
         };
         btnToggle.Click += (_, _) =>
         {
@@ -255,6 +260,7 @@ public partial class PluginManagerWindow : Window
             StatusText.Text = message;
         }
         RebuildList();
+        Loaded += (_, _) => UiMotion.AnimateDialogEntrance(DialogSurface);
     }
 
     private void BtnOpenFolder_Click(object sender, RoutedEventArgs e)
@@ -275,17 +281,23 @@ public partial class PluginManagerWindow : Window
         _pluginManager.DiscoverPlugins();
         StatusText.Text = $"Найдено плагинов: {_pluginManager.Plugins.Count}";
         RebuildList();
+        Loaded += (_, _) => UiMotion.AnimateDialogEntrance(DialogSurface);
     }
 
     private void BtnAskReset_Click(object sender, RoutedEventArgs e)
     {
         ChkDeleteFiles.IsChecked = false;
         ResetConfirmPanel.Visibility = Visibility.Visible;
+        UiMotion.AnimateSectionReveal(ResetConfirmPanel, 0, -6);
     }
 
     private void BtnCancelReset_Click(object sender, RoutedEventArgs e)
     {
-        ResetConfirmPanel.Visibility = Visibility.Collapsed;
+        UiMotion.AnimateOpacity(ResetConfirmPanel, 0, 160, UiMotion.EaseInOutSmooth, () =>
+        {
+            ResetConfirmPanel.Visibility = Visibility.Collapsed;
+            ResetConfirmPanel.Opacity = 1;
+        });
     }
 
     private void BtnConfirmReset_Click(object sender, RoutedEventArgs e)
@@ -295,6 +307,7 @@ public partial class PluginManagerWindow : Window
         ResetConfirmPanel.Visibility = Visibility.Collapsed;
         StatusText.Text = deleteFiles ? "Все плагины отключены и удалены" : "Все плагины сброшены и отключены";
         RebuildList();
+        Loaded += (_, _) => UiMotion.AnimateDialogEntrance(DialogSurface);
     }
 
     private void Window_DragOver(object sender, System.Windows.DragEventArgs e)

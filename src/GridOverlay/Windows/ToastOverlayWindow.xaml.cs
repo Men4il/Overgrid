@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using GridOverlay.Native;
+using GridOverlay.Services;
 using WinForms = System.Windows.Forms;
 
 namespace GridOverlay.Windows;
@@ -54,7 +55,13 @@ public partial class ToastOverlayWindow : Window
         while (ToastStack.Children.Count >= MaxVisibleToasts)
             ToastStack.Children.RemoveAt(0);
 
-        var transform = new TranslateTransform(48, 0);
+        var slide = new TranslateTransform(36, 0);
+        var scale = new ScaleTransform(0.95, 0.95);
+        var renderGroup = new TransformGroup();
+        renderGroup.Children.Add(scale);
+        renderGroup.Children.Add(slide);
+
+        var layoutCollapse = new ScaleTransform(1.0, 1.0);
 
         var card = new Border
         {
@@ -63,7 +70,9 @@ public partial class ToastOverlayWindow : Window
             Padding = new Thickness(13, 11, 14, 11),
             Margin = new Thickness(0, 0, 0, 9),
             Opacity = 0,
-            RenderTransform = transform
+            RenderTransformOrigin = new System.Windows.Point(0.9, 0.5),
+            RenderTransform = renderGroup,
+            LayoutTransform = layoutCollapse
         };
         card.SetResourceReference(BackgroundProperty, "Overlay.Surface.Base");
         card.SetResourceReference(BorderBrushProperty, "Overlay.Border.Accent");
@@ -142,33 +151,37 @@ public partial class ToastOverlayWindow : Window
 
         ToastStack.Children.Add(card);
 
-        // Smooth Caelestia slide-in + fade-in animation
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
-        transform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(48, 0, TimeSpan.FromMilliseconds(240)) { EasingFunction = easeOut });
-        card.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut });
+        // Smooth Caelestia slide-in + subtle scale + fade-in animation
+        var enterDur = TimeSpan.FromMilliseconds(310);
+        slide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(36, 0, enterDur) { EasingFunction = UiMotion.EaseOutSmooth });
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.95, 1.0, enterDur) { EasingFunction = UiMotion.EaseOutSmooth });
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.95, 1.0, enterDur) { EasingFunction = UiMotion.EaseOutSmooth });
+        card.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(250)) { EasingFunction = UiMotion.EaseOutQuart });
 
-        // Auto-dismiss with slide-out + fade-out
+        // Auto-dismiss with slide-out + fade-out + smooth height collapse so remaining toasts never snap
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(durationMs) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            DismissToast(card, transform);
+            DismissToast(card, slide, layoutCollapse);
         };
         timer.Start();
     }
 
-    private void DismissToast(Border card, TranslateTransform transform)
+    private void DismissToast(Border card, TranslateTransform slide, ScaleTransform layoutCollapse)
     {
-        var easeIn = new CubicEase { EasingMode = EasingMode.EaseIn };
-        var fadeOut = new DoubleAnimation(card.Opacity, 0, TimeSpan.FromMilliseconds(180)) { EasingFunction = easeIn };
-        var slideOut = new DoubleAnimation(0, 36, TimeSpan.FromMilliseconds(180)) { EasingFunction = easeIn };
-        fadeOut.Completed += (_, _) =>
+        var exitDur = TimeSpan.FromMilliseconds(250);
+        var fadeOut = new DoubleAnimation(card.Opacity, 0, TimeSpan.FromMilliseconds(210)) { EasingFunction = UiMotion.EaseInOutSmooth };
+        var slideOut = new DoubleAnimation(slide.X, 32, exitDur) { EasingFunction = UiMotion.EaseInOutSmooth };
+        var collapseY = new DoubleAnimation(1.0, 0.0, exitDur) { EasingFunction = UiMotion.EaseInOutSmooth };
+        collapseY.Completed += (_, _) =>
         {
             ToastStack.Children.Remove(card);
             if (ToastStack.Children.Count == 0 && IsVisible)
                 Hide();
         };
-        transform.BeginAnimation(TranslateTransform.XProperty, slideOut);
+        slide.BeginAnimation(TranslateTransform.XProperty, slideOut);
         card.BeginAnimation(OpacityProperty, fadeOut);
+        layoutCollapse.BeginAnimation(ScaleTransform.ScaleYProperty, collapseY);
     }
 }

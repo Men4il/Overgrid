@@ -38,7 +38,10 @@
             </Grid.ColumnDefinitions>
 
             <!-- Workspace Area: Dynamic Grid + Free Sticky-Note Canvas -->
-            <Grid x:Name="WorkspaceArea" Grid.Row="0" Grid.Column="0" Grid.RowSpan="3" Grid.ColumnSpan="3" Margin="12" ClipToBounds="False">
+            <Grid x:Name="WorkspaceArea" Grid.Row="0" Grid.Column="0" Grid.RowSpan="3" Grid.ColumnSpan="3" Margin="12" ClipToBounds="False" RenderTransformOrigin="0.5,0.5">
+                <Grid.RenderTransform>
+                    <ScaleTransform x:Name="WorkspaceScaleTransform" ScaleX="1" ScaleY="1"/>
+                </Grid.RenderTransform>
                 <Grid x:Name="OverlayGrid" ClipToBounds="False"/>
 
                 <Border x:Name="BoardBackdrop"

@@ -171,9 +171,11 @@ public partial class TileBubbleSettingsWindow : Window
 
     private void PlayOpenAnimation()
     {
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        BubbleSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-10, 0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
-        BubbleBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(160)) { EasingFunction = ease });
+        var dur = TimeSpan.FromMilliseconds(245);
+        BubbleSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-10, 0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+        BubbleScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.94, 1.0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+        BubbleScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.94, 1.0, dur) { EasingFunction = UiMotion.EaseOutSmooth });
+        BubbleBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200)) { EasingFunction = UiMotion.EaseOutQuart });
     }
 
     private void HoverWatchTimer_Tick(object? sender, EventArgs e)
@@ -227,13 +229,15 @@ public partial class TileBubbleSettingsWindow : Window
         _isClosing = true;
         _hoverWatchTimer.Stop();
 
-        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
-        var fade = new DoubleAnimation(BubbleBorder.Opacity, 0, TimeSpan.FromMilliseconds(130)) { EasingFunction = ease };
+        var dur = TimeSpan.FromMilliseconds(185);
+        var fade = new DoubleAnimation(BubbleBorder.Opacity, 0, dur) { EasingFunction = UiMotion.EaseInOutSmooth };
         fade.Completed += (_, _) =>
         {
             try { Close(); } catch { }
         };
-        BubbleSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, -8, TimeSpan.FromMilliseconds(130)) { EasingFunction = ease });
+        BubbleSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(BubbleSlide.Y, -8, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
+        BubbleScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(BubbleScale.ScaleX, 0.95, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
+        BubbleScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(BubbleScale.ScaleY, 0.95, dur) { EasingFunction = UiMotion.EaseInOutSmooth });
         BubbleBorder.BeginAnimation(OpacityProperty, fade);
     }
 
@@ -241,7 +245,10 @@ public partial class TileBubbleSettingsWindow : Window
     {
         bool vis = _tile.VisibleWhenHidden;
         OpacityRow.IsEnabled = vis;
-        OpacityRow.Opacity = vis ? 1.0 : 0.4;
+        if (IsLoaded)
+            UiMotion.AnimateOpacity(OpacityRow, vis ? 1.0 : 0.4, 200, UiMotion.EaseOutQuart);
+        else
+            OpacityRow.Opacity = vis ? 1.0 : 0.4;
         BtnResetOpacity.IsEnabled = vis && _tile.HiddenOpacityOverride.HasValue;
         OpacityValueText.Text = !vis
             ? "Скрыто"

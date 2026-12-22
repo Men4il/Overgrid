@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
 using GridOverlay.Models;
+using GridOverlay.Services;
 
 namespace GridOverlay.Controls;
 
@@ -47,7 +48,7 @@ public partial class TimerWidgetControl : System.Windows.Controls.UserControl
                 _remaining = TimeSpan.Zero;
                 _isRunning = false;
                 _timer.Stop();
-                BtnStartPause.Content = "▶ Старт";
+                SetStartPauseIcon(running: false);
                 TimeDisplay.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(248, 113, 113));
                 try { SystemSounds.Exclamation.Play(); } catch { }
                 _onNotify?.Invoke("Таймер завершён", $"Отсчёт ({_tile.Title}) достиг 00:00");
@@ -69,11 +70,21 @@ public partial class TimerWidgetControl : System.Windows.Controls.UserControl
             : $"{ts.Minutes:D2}:{ts.Seconds:D2}";
     }
 
+    private void SetStartPauseIcon(bool running)
+    {
+        BtnStartPause.Content = FindResource(running ? "Icon.Pause" : "Icon.Play");
+        BtnStartPause.ToolTip = running ? "Пауза" : "Старт";
+    }
+
     private void UpdateModeUi()
     {
+        bool wasVisible = PresetsPanel.Visibility == Visibility.Visible;
         PresetsPanel.Visibility = _isCountdown ? Visibility.Visible : Visibility.Collapsed;
-        BtnModeStopwatch.Opacity = _isCountdown ? 0.55 : 1.0;
-        BtnModeCountdown.Opacity = _isCountdown ? 1.0 : 0.55;
+        if (_isCountdown && !wasVisible && IsLoaded)
+            UiMotion.AnimateSectionReveal(PresetsPanel, 0, 6);
+
+        BtnModeStopwatch.Style = (Style)FindResource(_isCountdown ? "WidgetActionButtonStyle" : "PrimaryAccentButtonStyle");
+        BtnModeCountdown.Style = (Style)FindResource(_isCountdown ? "PrimaryAccentButtonStyle" : "WidgetActionButtonStyle");
         TimeDisplay.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(248, 250, 252));
     }
 
@@ -82,7 +93,7 @@ public partial class TimerWidgetControl : System.Windows.Controls.UserControl
         _isCountdown = false;
         _isRunning = false;
         _timer.Stop();
-        BtnStartPause.Content = "▶ Старт";
+        SetStartPauseIcon(running: false);
         UpdateModeUi();
         UpdateDisplay();
     }
@@ -92,7 +103,7 @@ public partial class TimerWidgetControl : System.Windows.Controls.UserControl
         _isCountdown = true;
         _isRunning = false;
         _timer.Stop();
-        BtnStartPause.Content = "▶ Старт";
+        SetStartPauseIcon(running: false);
         if (_remaining <= TimeSpan.Zero)
             _remaining = TimeSpan.FromSeconds(Math.Max(10, _tile.TimerPresetSeconds));
         UpdateModeUi();
@@ -105,7 +116,7 @@ public partial class TimerWidgetControl : System.Windows.Controls.UserControl
         {
             _isRunning = false;
             _timer.Stop();
-            BtnStartPause.Content = "▶ Старт";
+            SetStartPauseIcon(running: false);
             _tile.TimerPresetSeconds = secs;
             _remaining = TimeSpan.FromSeconds(secs);
             TimeDisplay.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(248, 250, 252));
@@ -123,13 +134,13 @@ public partial class TimerWidgetControl : System.Windows.Controls.UserControl
         if (_isRunning)
         {
             TimeDisplay.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(56, 189, 248));
-            BtnStartPause.Content = "⏸ Пауза";
+            SetStartPauseIcon(running: true);
             _timer.Start();
         }
         else
         {
             TimeDisplay.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(248, 250, 252));
-            BtnStartPause.Content = "▶ Старт";
+            SetStartPauseIcon(running: false);
             _timer.Stop();
         }
     }
@@ -138,7 +149,7 @@ public partial class TimerWidgetControl : System.Windows.Controls.UserControl
     {
         _isRunning = false;
         _timer.Stop();
-        BtnStartPause.Content = "▶ Старт";
+        SetStartPauseIcon(running: false);
         _elapsed = TimeSpan.Zero;
         _remaining = TimeSpan.FromSeconds(Math.Max(10, _tile.TimerPresetSeconds));
         TimeDisplay.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(248, 250, 252));

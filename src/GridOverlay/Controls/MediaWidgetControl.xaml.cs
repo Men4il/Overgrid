@@ -29,7 +29,7 @@ public partial class MediaWidgetControl : System.Windows.Controls.UserControl
             bool muted = CoreAudioVolume.GetMute();
             VolumeSlider.Value = vol;
             VolumeText.Text = muted ? "MUTE" : $"{vol}%";
-            BtnMute.Content = muted || vol == 0 ? "🔇" : vol < 50 ? "🔉" : "🔊";
+            BtnMute.Content = FindResource(muted || vol == 0 ? "Icon.VolumeMute" : vol < 50 ? "Icon.VolumeLow" : "Icon.VolumeHigh");
         }
         finally
         {
@@ -56,6 +56,6 @@ public partial class MediaWidgetControl : System.Windows.Controls.UserControl
         if (scalar > 0 && CoreAudioVolume.GetMute())
             CoreAudioVolume.SetMute(false);
         VolumeText.Text = $"{(int)Math.Round(e.NewValue)}%";
-        BtnMute.Content = e.NewValue < 1 ? "🔇" : e.NewValue < 50 ? "🔉" : "🔊";
+        BtnMute.Content = FindResource(e.NewValue < 1 ? "Icon.VolumeMute" : e.NewValue < 50 ? "Icon.VolumeLow" : "Icon.VolumeHigh");
     }
 }

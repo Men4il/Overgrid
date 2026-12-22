@@ -5,6 +5,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using GridOverlay.Native;
+using GridOverlay.Services;
 
 namespace GridOverlay.Windows;
 
@@ -96,16 +97,16 @@ public sealed class TileFloatingControlsWindow : Window
         AddResizeHandle(root, TileResizeEdges.Left | TileResizeEdges.Bottom);
         AddResizeHandle(root, TileResizeEdges.Right | TileResizeEdges.Bottom);
 
-        // 2. Semi-transparent ⚙ & ✕ capsule tucked cleanly inside the top-right corner (click-only, never drags)
+        // 2. Semi-transparent vector Gear & Close capsule tucked cleanly inside the top-right corner (click-only)
         _pill = new Border
         {
             HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 10, 14, 0),
-            CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(0, 10, 12, 0),
+            CornerRadius = new CornerRadius(12),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(3, 2, 3, 2),
-            Opacity = 0.50
+            Padding = new Thickness(4, 3, 4, 3),
+            Opacity = 0.45
         };
         _pill.SetResourceReference(BackgroundProperty, "Overlay.Surface.Base");
         _pill.SetResourceReference(BorderBrushProperty, "Overlay.Border.Subtle");
@@ -117,8 +118,8 @@ public sealed class TileFloatingControlsWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        var btnGear = MakeMiniButton("⚙", "Настройки окна (прозрачность, энкоринг, размер)", isDanger: false);
-        var btnClose = MakeMiniButton("✕", "Убрать окно с доски", isDanger: true);
+        var btnGear = MakeMiniButton("Icon.Gear", "Настройки окна (прозрачность, энкоринг, размер)", isDanger: false);
+        var btnClose = MakeMiniButton("Icon.Close", "Убрать окно с доски", isDanger: true);
 
         AttachClickOnly(btnGear, () =>
         {
@@ -135,8 +136,8 @@ public sealed class TileFloatingControlsWindow : Window
         stack.Children.Add(btnClose);
         _pill.Child = stack;
 
-        _pill.MouseEnter += (_, _) => _pill.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(120)));
-        _pill.MouseLeave += (_, _) => _pill.BeginAnimation(OpacityProperty, new DoubleAnimation(0.50, TimeSpan.FromMilliseconds(180)));
+        _pill.MouseEnter += (_, _) => UiMotion.AnimateOpacity(_pill, 1.0, 200, UiMotion.EaseOutQuart);
+        _pill.MouseLeave += (_, _) => UiMotion.AnimateOpacity(_pill, 0.45, 260, UiMotion.EaseOutCubic);
 
         System.Windows.Controls.Panel.SetZIndex(_pill, 200);
         root.Children.Add(_pill);
@@ -226,11 +227,11 @@ public sealed class TileFloatingControlsWindow : Window
         }
         hitZone.Children.Add(glowBar);
 
-        hitZone.MouseEnter += (_, _) => glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.85, TimeSpan.FromMilliseconds(110)));
+        hitZone.MouseEnter += (_, _) => UiMotion.AnimateOpacity(glowBar, 0.85, 180, UiMotion.EaseOutQuart);
         hitZone.MouseLeave += (_, _) =>
         {
             if (!_isResizing || _activeResizeEdges != edges)
-                glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(150)));
+                UiMotion.AnimateOpacity(glowBar, 0.0, 240, UiMotion.EaseOutCubic);
         };
 
         hitZone.MouseLeftButtonDown += (_, e) =>
@@ -258,7 +259,7 @@ public sealed class TileFloatingControlsWindow : Window
             if (hitZone.IsMouseCaptured)
                 hitZone.ReleaseMouseCapture();
             if (!hitZone.IsMouseOver)
-                glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(150)));
+                UiMotion.AnimateOpacity(glowBar, 0.0, 240, UiMotion.EaseOutCubic);
             _onResizeEnd();
         }
 
@@ -274,32 +275,52 @@ public sealed class TileFloatingControlsWindow : Window
         root.Children.Add(hitZone);
     }
 
-    private Border MakeMiniButton(string glyph, string tooltip, bool isDanger)
+    private Grid MakeMiniButton(string iconKey, string tooltip, bool isDanger)
     {
-        var bd = new Border
+        var scale = new ScaleTransform(1, 1);
+        var host = new Grid
         {
-            Width = 24,
-            Height = 22,
-            CornerRadius = new CornerRadius(7),
-            Background = System.Windows.Media.Brushes.Transparent,
+            Width = 32,
+            Height = 32,
             Cursor = System.Windows.Input.Cursors.Hand,
             ToolTip = tooltip,
-            Margin = new Thickness(1, 0, 1, 0)
+            Margin = new Thickness(1, 0, 1, 0),
+            Background = System.Windows.Media.Brushes.Transparent,
+            RenderTransformOrigin = new System.Windows.Point(0.5, 0.5),
+            RenderTransform = scale
         };
 
-        var tb = new TextBlock
+        var hoverBg = new Border
         {
-            Text = glyph,
-            FontSize = 11.5,
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
+            CornerRadius = new CornerRadius(9),
+            Opacity = 0.0,
+            IsHitTestVisible = false
         };
-        tb.SetResourceReference(TextBlock.ForegroundProperty, "Overlay.Text.Primary");
-        bd.Child = tb;
+        hoverBg.SetResourceReference(BackgroundProperty, isDanger ? "Overlay.Danger.Base" : "Overlay.Control.Hover");
 
-        bd.MouseEnter += (_, _) => bd.SetResourceReference(BackgroundProperty, isDanger ? "Overlay.Danger.Base" : "Overlay.Control.Hover");
-        bd.MouseLeave += (_, _) => bd.Background = System.Windows.Media.Brushes.Transparent;
-        return bd;
+        var icon = UiIcons.CreateForElement(iconKey, size: isDanger ? 15 : 16, foregroundResourceKey: "Overlay.Text.Primary");
+        host.Children.Add(hoverBg);
+        host.Children.Add(icon);
+
+        host.MouseEnter += (_, _) => UiMotion.AnimateOpacity(hoverBg, 1.0, 160, UiMotion.EaseOutQuart);
+        host.MouseLeave += (_, _) => UiMotion.AnimateOpacity(hoverBg, 0.0, 220, UiMotion.EaseOutCubic);
+        host.MouseLeftButtonDown += (_, _) =>
+        {
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.92, TimeSpan.FromMilliseconds(85)) { EasingFunction = UiMotion.EaseOutCubic });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.92, TimeSpan.FromMilliseconds(85)) { EasingFunction = UiMotion.EaseOutCubic });
+        };
+        host.MouseLeftButtonUp += (_, _) =>
+        {
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = UiMotion.EaseOutQuart });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = UiMotion.EaseOutQuart });
+        };
+        host.LostMouseCapture += (_, _) =>
+        {
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = UiMotion.EaseOutQuart });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = UiMotion.EaseOutQuart });
+        };
+
+        return host;
     }
 
     private static void AttachClickOnly(FrameworkElement element, Action onClick)
@@ -330,7 +351,7 @@ public sealed class TileFloatingControlsWindow : Window
 
     public void SetDragHighlight(bool active)
     {
-        _dragHighlightBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(active ? 0.9 : 0.0, TimeSpan.FromMilliseconds(100)));
+        UiMotion.AnimateOpacity(_dragHighlightBorder, active ? 0.9 : 0.0, active ? 160 : 220, UiMotion.EaseOutQuart);
     }
 
     public void UpdateFrameBounds(int cardLeftPx, int cardTopPx, int cardWidthPx, int cardHeightPx, IntPtr insertAfterHwnd = default)

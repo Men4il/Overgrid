@@ -11,9 +11,11 @@
         ResizeMode="NoResize"
         KeyDown="Window_KeyDown">
 
-    <Border Background="{DynamicResource Overlay.Surface.Base}"
+    <Border x:Name="DialogSurface"
+            Margin="12"
+            Background="{DynamicResource Overlay.Surface.Base}"
             BorderBrush="{DynamicResource Overlay.Border.Accent}"
-            BorderThickness="1" CornerRadius="18" Padding="20"
+            BorderThickness="1" CornerRadius="20" Padding="20"
             Effect="{DynamicResource Overlay.Shadow.Soft}">
         <Grid>
             <Grid.RowDefinitions>
@@ -26,52 +28,41 @@
             </Grid.RowDefinitions>
 
             <!-- Header -->
-            <Grid Grid.Row="0" Margin="0,0,0,14">
-                <TextBlock x:Name="HeaderTitle" Text="Добавить в ячейку" FontSize="17" FontWeight="SemiBold" Foreground="{DynamicResource Overlay.Text.Primary}"/>
-                <Button Content="✕" HorizontalAlignment="Right" Width="28" Height="26"
-                        Click="BtnCancel_Click" Style="{StaticResource DangerHeaderButtonStyle}"/>
+            <Grid Grid.Row="0" Margin="0,0,0,16">
+                <TextBlock x:Name="HeaderTitle" Text="Добавить в ячейку" FontSize="17" FontWeight="SemiBold"
+                           Foreground="{DynamicResource Overlay.Text.Primary}" VerticalAlignment="Center"/>
+                <Button Content="{StaticResource Icon.Close}" HorizontalAlignment="Right" Width="36" Height="36" FontSize="16"
+                        Click="BtnCancel_Click" Style="{StaticResource DangerHeaderButtonStyle}" ToolTip="Закрыть"/>
             </Grid>
 
-            <!-- Built-in & Plugin Widgets -->
-            <StackPanel x:Name="WidgetsSection" Grid.Row="1" Margin="0,0,0,14">
-                <TextBlock Text="ВИДЖЕТЫ" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,8"/>
+            <!-- Built-in & Plugin Widgets (Large Icon-Only Squircle Tiles) -->
+            <StackPanel x:Name="WidgetsSection" Grid.Row="1" Margin="0,0,0,16">
+                <TextBlock Text="ВИДЖЕТЫ" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,10"/>
                 <WrapPanel x:Name="WidgetsPanel" Orientation="Horizontal">
-                    <Button Width="116" Margin="0,0,8,8" Padding="10,10" Click="BtnAddMedia_Click" Style="{StaticResource WidgetActionButtonStyle}">
-                        <StackPanel>
-                            <TextBlock Text="🎵" FontSize="20" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Медиа" FontSize="12" FontWeight="SemiBold" Margin="0,4,0,0" HorizontalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                    <Button Width="116" Margin="0,0,8,8" Padding="10,10" Click="BtnAddNotes_Click" Style="{StaticResource WidgetActionButtonStyle}">
-                        <StackPanel>
-                            <TextBlock Text="📝" FontSize="20" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Заметки" FontSize="12" FontWeight="SemiBold" Margin="0,4,0,0" HorizontalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                    <Button Width="116" Margin="0,0,8,8" Padding="10,10" Click="BtnAddTimer_Click" Style="{StaticResource WidgetActionButtonStyle}">
-                        <StackPanel>
-                            <TextBlock Text="⏱" FontSize="20" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Таймер" FontSize="12" FontWeight="SemiBold" Margin="0,4,0,0" HorizontalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
+                    <Button Content="{StaticResource Icon.Music}" Width="64" Height="56" FontSize="24" Margin="0,0,10,8"
+                            Click="BtnAddMedia_Click" Style="{StaticResource WidgetActionButtonStyle}" ToolTip="Виджет медиа и громкости"/>
+                    <Button Content="{StaticResource Icon.Notes}" Width="64" Height="56" FontSize="24" Margin="0,0,10,8"
+                            Click="BtnAddNotes_Click" Style="{StaticResource WidgetActionButtonStyle}" ToolTip="Виджет заметок"/>
+                    <Button Content="{StaticResource Icon.Stopwatch}" Width="64" Height="56" FontSize="24" Margin="0,0,10,8"
+                            Click="BtnAddTimer_Click" Style="{StaticResource WidgetActionButtonStyle}" ToolTip="Виджет таймера и секундомера"/>
                 </WrapPanel>
             </StackPanel>
 
             <!-- Windows List Title -->
-            <TextBlock Grid.Row="2" Text="ОТКРЫТЫЕ ОКНА WINDOWS" FontSize="11" FontWeight="SemiBold"
-                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,6"/>
+            <TextBlock Grid.Row="2" Text="ОТКРЫТЫЕ ОКНА WINDOWS" FontSize="10.5" FontWeight="SemiBold"
+                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,8"/>
 
             <!-- Filter + Refresh -->
-            <Grid Grid.Row="3" Margin="0,0,0,8">
+            <Grid Grid.Row="3" Margin="0,0,0,10">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="SearchBox" Grid.Column="0" Height="32" FontSize="13"
+                <TextBox x:Name="SearchBox" Grid.Column="0" Height="38" FontSize="13" VerticalContentAlignment="Center"
                          TextChanged="SearchBox_TextChanged"
                          ToolTip="Поиск открытого окна Windows..."/>
-                <Button Grid.Column="1" Content="↻ Обновить" Margin="8,0,0,0" Padding="12,5"
-                        Click="BtnRefresh_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+                <Button Grid.Column="1" Content="{StaticResource Icon.Refresh}" Width="42" Height="38" FontSize="18" Margin="8,0,0,0"
+                        Click="BtnRefresh_Click" Style="{StaticResource WidgetActionButtonStyle}" ToolTip="Обновить список открытых окон"/>
             </Grid>
 
             <!-- Windows List -->
@@ -93,8 +84,10 @@
 
             <!-- Bottom Actions -->
             <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
-                <Button Content="Отмена" Padding="16,7" Margin="0,0,8,0" Click="BtnCancel_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
-                <Button Content="Поместить окно" Padding="16,7" Click="BtnPickWindow_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
+                <Button Content="{StaticResource Icon.Close}" Width="46" Height="40" FontSize="18" Margin="0,0,8,0"
+                        Click="BtnCancel_Click" Style="{StaticResource WidgetActionButtonStyle}" ToolTip="Отмена"/>
+                <Button Content="{StaticResource Icon.Check}" Width="54" Height="40" FontSize="20"
+                        Click="BtnPickWindow_Click" Style="{StaticResource PrimaryAccentButtonStyle}" ToolTip="Поместить выбранное окно"/>
             </StackPanel>
         </Grid>
     </Border>
