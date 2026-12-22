@@ -20,6 +20,14 @@ namespace GridOverlay.Windows;
 public partial class OverlayWindow : Window, IBoardService, IWindowService, IHotkeyService
 {
     private const int MainHotkeyId = 0x9001;
+    private const int CaptureWindowHotkeyId = 0x9002;
+
+    private enum HotkeyRecordingTarget
+    {
+        None,
+        ToggleOverlay,
+        CaptureFocusedWindow
+    }
 
     private readonly OverlayConfig _config;
     private readonly WindowDockManager _dockManager = new();
@@ -41,7 +49,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private IntPtr _hwnd = IntPtr.Zero;
     private HwndSource? _hwndSource;
     private bool _isOpen = true;
-    private bool _isRecordingHotkey;
+    private HotkeyRecordingTarget _recordingHotkeyTarget = HotkeyRecordingTarget.None;
     private bool _suppressUiEvents;
     private bool _isShuttingDown;
     private bool _isDockBarAutoRevealed;
@@ -75,7 +83,6 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private StackPanel PluginDockStartSlot => _dockBarWindow.PluginDockStartSlot;
     private StackPanel PluginDockEndSlot => _dockBarWindow.PluginDockEndSlot;
     private System.Windows.Controls.Button TabBtnBoard => _dockBarWindow.TabBtnBoard;
-    private System.Windows.Controls.Button TabBtnVisibility => _dockBarWindow.TabBtnVisibility;
     private System.Windows.Controls.Button TabBtnSettings => _dockBarWindow.TabBtnSettings;
     private System.Windows.Controls.Button TabBtnPlugins => _dockBarWindow.TabBtnPlugins;
     private Border PillDivider => _dockBarWindow.PillDivider;
@@ -83,8 +90,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private Border HubDrawerBorder => _dockBarWindow.HubDrawerBorder;
     private TranslateTransform DrawerSlideTransform => _dockBarWindow.DrawerSlideTransform;
     private Grid SectionBoard => _dockBarWindow.SectionBoard;
-    private Grid SectionVisibility => _dockBarWindow.SectionVisibility;
-    private UniformGrid SectionSettings => _dockBarWindow.SectionSettings;
+    private Grid SectionSettings => _dockBarWindow.SectionSettings;
     private Border SectionPlugins => _dockBarWindow.SectionPlugins;
     private WrapPanel BoardsPillWrap => _dockBarWindow.BoardsPillWrap;
     private System.Windows.Controls.Button BtnDeleteBoard => _dockBarWindow.BtnDeleteBoard;
@@ -97,6 +103,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private TextBlock HiddenOpacityText => _dockBarWindow.HiddenOpacityText;
     private StackPanel PerTileVisibilityStack => _dockBarWindow.PerTileVisibilityStack;
     private System.Windows.Controls.Button BtnHotkey => _dockBarWindow.BtnHotkey;
+    private System.Windows.Controls.Button BtnCaptureHotkey => _dockBarWindow.BtnCaptureHotkey;
     private System.Windows.Controls.ComboBox MonitorCombo => _dockBarWindow.MonitorCombo;
     private System.Windows.Controls.ComboBox DockEdgeCombo => _dockBarWindow.DockEdgeCombo;
     private System.Windows.Controls.CheckBox ChkAutoHideBar => _dockBarWindow.ChkAutoHideBar;
@@ -155,6 +162,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         HiddenOpacitySlider.Value = _config.HiddenOpacity;
         HiddenOpacityText.Text = $"{_config.HiddenOpacity}%";
         BtnHotkey.Content = _config.HotkeyDisplay;
+        BtnCaptureHotkey.Content = _config.CaptureWindowHotkeyDisplay;
 
         PopulateMonitors();
         SyncDockEdgeCombo();
@@ -185,6 +193,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         _hwndSource?.AddHook(WndProc);
 
         RegisterConfiguredHotkey();
+        RegisterCaptureWindowHotkey();
     }
 
     private void OverlayWindow_Loaded(object? sender, RoutedEventArgs e)
@@ -369,6 +378,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 ToggleOverlay();
                 handled = true;
             }
+            else if (id == CaptureWindowHotkeyId)
+            {
+                CaptureFocusedWindowToOverlay();
+                handled = true;
+            }
             else if (_pluginHotkeys.TryGetValue(id, out var cb))
             {
                 try { cb(); } catch { }
@@ -378,21 +392,139 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         return IntPtr.Zero;
     }
 
+    private bool _mainHotkeyRegistered = true;
+    private bool _captureHotkeyRegistered = true;
+
     private bool RegisterConfiguredHotkey()
     {
         if (_hwnd == IntPtr.Zero) return false;
 
         Win32.UnregisterHotKey(_hwnd, MainHotkeyId);
-        bool ok = Win32.RegisterHotKey(
+        _mainHotkeyRegistered = Win32.RegisterHotKey(
             _hwnd,
             MainHotkeyId,
             _config.HotkeyModifiers | Win32.MOD_NOREPEAT,
             _config.HotkeyVirtualKey);
 
-        StatusHintText.Text = ok
+        UpdateHotkeyStatusHint();
+        return _mainHotkeyRegistered;
+    }
+
+    private bool RegisterCaptureWindowHotkey()
+    {
+        if (_hwnd == IntPtr.Zero) return false;
+
+        Win32.UnregisterHotKey(_hwnd, CaptureWindowHotkeyId);
+        _captureHotkeyRegistered = Win32.RegisterHotKey(
+            _hwnd,
+            CaptureWindowHotkeyId,
+            _config.CaptureWindowHotkeyModifiers | Win32.MOD_NOREPEAT,
+            _config.CaptureWindowHotkeyVirtualKey);
+
+        UpdateHotkeyStatusHint();
+        return _captureHotkeyRegistered;
+    }
+
+    private void UpdateHotkeyStatusHint()
+    {
+        if (_recordingHotkeyTarget != HotkeyRecordingTarget.None)
+            return;
+
+        var busy = new List<string>();
+        if (!_mainHotkeyRegistered)
+            busy.Add($"«{_config.HotkeyDisplay}»");
+        if (!_captureHotkeyRegistered)
+            busy.Add($"«{_config.CaptureWindowHotkeyDisplay}»");
+
+        StatusHintText.Text = busy.Count == 0
             ? string.Empty
-            : $"Комбинация {_config.HotkeyDisplay} занята другой программой";
-        return ok;
+            : $"Комбинация {string.Join(", ", busy)} занята другой программой";
+    }
+
+    private void CaptureFocusedWindowToOverlay()
+    {
+        if (_isShuttingDown || _activeModalDialogCount > 0)
+            return;
+
+        IntPtr fgHwnd = Win32.GetForegroundWindow();
+        if (fgHwnd != IntPtr.Zero)
+        {
+            IntPtr root = Win32.GetAncestor(fgHwnd, Win32.GA_ROOT);
+            if (root != IntPtr.Zero)
+                fgHwnd = root;
+        }
+
+        if (fgHwnd == IntPtr.Zero || !Win32.IsWindow(fgHwnd))
+        {
+            ShowNotification("Нет активного окна", "Сфокусируйтесь на окне приложения, чтобы добавить его", "⚠");
+            return;
+        }
+
+        if (_dockManager.GetDockedHandles().Contains(fgHwnd))
+        {
+            ShowNotification("Окно уже в оверлее", "Сфокусированное окно уже добавлено на доску", "ℹ");
+            return;
+        }
+
+        var win = WindowEnumerator.TryGetWindowInfo(fgHwnd);
+        if (win == null)
+        {
+            Win32.GetWindowThreadProcessId(fgHwnd, out uint pid);
+            string reason = pid == (uint)Environment.ProcessId
+                ? "Сфокусируйтесь на внешнем окне приложения"
+                : "Текущее сфокусированное окно нельзя добавить в оверлей";
+            ShowNotification("Не удалось захватить окно", reason, "⚠");
+            return;
+        }
+
+        var board = ActiveBoardModel;
+        var tile = new TileItem
+        {
+            Kind = TileKind.Window,
+            Title = win.Title,
+            LastProcessName = win.ProcessName,
+            LastWindowTitleHint = win.Title,
+            WindowHandle = win.Handle
+        };
+
+        if (!_dockManager.DockWindow(board.Id, tile.Id, win.Handle, win.ProcessName, win.Title))
+        {
+            ShowNotification("Не удалось добавить окно", $"Окно «{win.Title}» не удалось прикрепить", "⚠");
+            return;
+        }
+
+        bool placedInGrid = false;
+        if (!board.IsBoardMode)
+        {
+            var freeCell = GridLayoutHelper.FindFirstFreeCell(board);
+            if (freeCell != null)
+            {
+                tile.IsFreePositioned = false;
+                tile.Row = freeCell.Value.Row;
+                tile.Col = freeCell.Value.Col;
+                tile.RowSpan = 1;
+                tile.ColSpan = 1;
+                placedInGrid = true;
+            }
+        }
+
+        if (!placedInGrid)
+        {
+            AssignFreeStickerBounds(tile);
+        }
+
+        board.Tiles.Add(tile);
+        ConfigService.Save(_config);
+        RebuildGridUi();
+        if (!_isOpen)
+            SetOverlayOpen(false);
+
+        string detail = placedInGrid
+            ? $"«{win.Title}» помещено в ячейку ({tile.Row + 1}, {tile.Col + 1})"
+            : (!board.IsBoardMode
+                ? $"Сетка заполнена — «{win.Title}» добавлено поверх сетки"
+                : $"«{win.Title}» добавлено на доску");
+        ShowNotification("Окно добавлено в оверлей", detail, "⊞");
     }
 
     #region Caelestia Edge-Fused Hub Drawer & 4-Side Auto-Hide DockBar
@@ -415,13 +547,12 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         UpdateHubTabButtonStyles();
 
         SectionBoard.Visibility = tabName == "Board" ? Visibility.Visible : Visibility.Collapsed;
-        SectionVisibility.Visibility = tabName == "Visibility" ? Visibility.Visible : Visibility.Collapsed;
         SectionSettings.Visibility = tabName == "Settings" ? Visibility.Visible : Visibility.Collapsed;
         SectionPlugins.Visibility = tabName == "Plugins" ? Visibility.Visible : Visibility.Collapsed;
 
         if (tabName == "Board")
             RebuildBoardsPills();
-        else if (tabName == "Visibility")
+        else if (tabName == "Settings")
             RebuildPerTileVisibilityList();
         else if (tabName == "Plugins")
             UpdatePluginsSummary();
@@ -445,6 +576,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
     private void CloseHubDrawer(bool immediate = false)
     {
+        CancelHotkeyRecording();
         _activeHubTab = null;
         UpdateHubTabButtonStyles();
 
@@ -474,7 +606,6 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         var normal = (Style)FindResource("HubTabButtonStyle");
 
         TabBtnBoard.Style = _activeHubTab == "Board" ? active : normal;
-        TabBtnVisibility.Style = _activeHubTab == "Visibility" ? active : normal;
         TabBtnSettings.Style = _activeHubTab == "Settings" ? active : normal;
         TabBtnPlugins.Style = _activeHubTab == "Plugins" ? active : normal;
     }
@@ -577,9 +708,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         LeftConcaveEar.Visibility = showEars ? Visibility.Visible : Visibility.Collapsed;
         RightConcaveEar.Visibility = showEars ? Visibility.Visible : Visibility.Collapsed;
 
-        // Keep WorkspaceArea full 3x3 with smart margin when pinned so the edge-fused panel overlaps cleanly
+        // Keep WorkspaceArea full 3x3 with a constant margin so toggling panel visibility/auto-hide
+        // or moving the panel edge NEVER shifts or resizes cells on the board.
         Grid.SetRow(WorkspaceArea, 0); Grid.SetColumn(WorkspaceArea, 0);
         Grid.SetRowSpan(WorkspaceArea, 3); Grid.SetColumnSpan(WorkspaceArea, 3);
+        WorkspaceArea.Margin = new Thickness(12);
 
         switch (edge)
         {
@@ -596,8 +729,6 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 RightConcaveEar.VerticalAlignment = VerticalAlignment.Top;
                 LeftConcaveEar.Data = Geometry.Parse("M 0,0 L 20,0 L 20,20 A 20,20 0 0 0 0,0 Z");
                 RightConcaveEar.Data = Geometry.Parse("M 0,0 L 20,0 A 20,20 0 0 0 0,20 Z");
-
-                WorkspaceArea.Margin = autoHide ? new Thickness(12) : new Thickness(12, 54, 12, 12);
 
                 Grid.SetRow(EdgeHotzone, 0); Grid.SetColumn(EdgeHotzone, 0);
                 Grid.SetRowSpan(EdgeHotzone, 1); Grid.SetColumnSpan(EdgeHotzone, 3);
@@ -624,8 +755,6 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 LeftConcaveEar.Data = Geometry.Parse("M 0,20 L 20,20 L 20,0 A 20,20 0 0 1 0,20 Z");
                 RightConcaveEar.Data = Geometry.Parse("M 0,0 L 0,20 L 20,20 A 20,20 0 0 1 0,0 Z");
 
-                WorkspaceArea.Margin = autoHide ? new Thickness(12) : new Thickness(12, 12, 12, 54);
-
                 Grid.SetRow(EdgeHotzone, 2); Grid.SetColumn(EdgeHotzone, 0);
                 Grid.SetRowSpan(EdgeHotzone, 1); Grid.SetColumnSpan(EdgeHotzone, 3);
                 EdgeHotzone.HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch;
@@ -647,8 +776,6 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 UnifiedHubShell.CornerRadius = new CornerRadius(0, 22, 22, 0);
                 UnifiedHubShell.BorderThickness = new Thickness(0, 1, 1, 1);
 
-                WorkspaceArea.Margin = autoHide ? new Thickness(12) : new Thickness(126, 12, 12, 12);
-
                 Grid.SetRow(EdgeHotzone, 0); Grid.SetColumn(EdgeHotzone, 0);
                 Grid.SetRowSpan(EdgeHotzone, 3); Grid.SetColumnSpan(EdgeHotzone, 1);
                 EdgeHotzone.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
@@ -669,8 +796,6 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
                 UnifiedHubShell.CornerRadius = new CornerRadius(22, 0, 0, 22);
                 UnifiedHubShell.BorderThickness = new Thickness(1, 1, 0, 1);
-
-                WorkspaceArea.Margin = autoHide ? new Thickness(12) : new Thickness(12, 12, 126, 12);
 
                 Grid.SetRow(EdgeHotzone, 0); Grid.SetColumn(EdgeHotzone, 2);
                 Grid.SetRowSpan(EdgeHotzone, 3); Grid.SetColumnSpan(EdgeHotzone, 1);
@@ -797,7 +922,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
     private bool IsDockBarBusy()
     {
-        return _isRecordingHotkey
+        return _recordingHotkeyTarget != HotkeyRecordingTarget.None
             || MonitorCombo.IsDropDownOpen
             || DockEdgeCombo.IsDropDownOpen
             || GridColsBox.IsKeyboardFocusWithin
@@ -1054,7 +1179,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         if (_activeHubTab == "Board")
             RebuildBoardsPills();
-        else if (_activeHubTab == "Visibility")
+        else if (_activeHubTab == "Settings")
             RebuildPerTileVisibilityList();
     }
 
@@ -1210,8 +1335,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         else
         {
             _globalInputHook.SetActive(false);
-            _isRecordingHotkey = false;
-            BtnHotkey.Content = _config.HotkeyDisplay;
+            CancelHotkeyRecording();
             CloseHubDrawer(immediate: true);
             UpdateDockBarVisibilityState(immediate: true);
             _dockManager.SetTopBarrierHwnd(IntPtr.Zero);
@@ -1233,11 +1357,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 return;
             }
 
-            if (Visibility != Visibility.Visible)
-                Visibility = Visibility.Visible;
-
             if (_hwnd != IntPtr.Zero)
                 Win32.SetClickThrough(_hwnd, true);
+
+            if (Visibility != Visibility.Visible)
+                Visibility = Visibility.Visible;
 
             BackdropLayer.Visibility = Visibility.Collapsed;
             BoardBackdrop.Visibility = Visibility.Collapsed;
@@ -1760,7 +1884,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 OnChanged = () =>
                 {
                     ConfigService.Save(_config);
-                    if (_activeHubTab == "Visibility") RebuildPerTileVisibilityList();
+                    if (_activeHubTab == "Settings") RebuildPerTileVisibilityList();
                 },
                 OnAnchorChanged = () =>
                 {
@@ -1853,7 +1977,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
     private bool TryStartSpaceDrag(int screenX, int screenY)
     {
-        if (!_isOpen || _isShuttingDown || _isRecordingHotkey || _activeModalDialogCount > 0)
+        if (!_isOpen || _isShuttingDown || _recordingHotkeyTarget != HotkeyRecordingTarget.None || _activeModalDialogCount > 0)
             return false;
 
         if (_dockBarWindow.ContainsScreenPoint(screenX, screenY))
@@ -2487,11 +2611,23 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         var tile = PickNewTile();
         if (tile == null) return;
 
+        AssignFreeStickerBounds(tile, targetX, targetY);
+
+        ActiveBoardModel.Tiles.Add(tile);
+        SaveAndRebuild();
+    }
+
+    private void AssignFreeStickerBounds(TileItem tile, double? targetX = null, double? targetY = null)
+    {
         double defaultW = tile.CustomWidth ?? (tile.Kind == TileKind.Window ? 560 : 320);
         double defaultH = tile.CustomHeight ?? (tile.Kind == TileKind.Window ? 360 : 220);
 
-        double boardW = Math.Max(600, FreeBoardCanvas.ActualWidth);
-        double boardH = Math.Max(400, FreeBoardCanvas.ActualHeight);
+        double boardW = FreeBoardCanvas.ActualWidth > 100
+            ? FreeBoardCanvas.ActualWidth
+            : Math.Max(600, Width - 40);
+        double boardH = FreeBoardCanvas.ActualHeight > 100
+            ? FreeBoardCanvas.ActualHeight
+            : Math.Max(400, Height - 80);
 
         double x, y;
         if (targetX.HasValue && targetY.HasValue)
@@ -2511,9 +2647,6 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         tile.FreeY = Math.Round(y);
         tile.CustomWidth = defaultW;
         tile.CustomHeight = defaultH;
-
-        ActiveBoardModel.Tiles.Add(tile);
-        SaveAndRebuild();
     }
 
     private TileItem? PickNewTile()
@@ -2789,18 +2922,42 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         ShowNotification("Тестовое оповещение", $"Оповещения активны ({mode}). Плавная анимация и стиль готовы.", "🔔");
     }
 
-    private void BtnHotkey_Click(object sender, RoutedEventArgs e)
+    private void CancelHotkeyRecording()
     {
-        _isRecordingHotkey = !_isRecordingHotkey;
-        BtnHotkey.Content = _isRecordingHotkey ? "Нажмите клавиши..." : _config.HotkeyDisplay;
-        StatusHintText.Text = _isRecordingHotkey ? "Нажмите модификатор + клавишу (Esc — отмена)" : string.Empty;
+        if (_recordingHotkeyTarget == HotkeyRecordingTarget.None)
+            return;
+
+        _recordingHotkeyTarget = HotkeyRecordingTarget.None;
+        BtnHotkey.Content = _config.HotkeyDisplay;
+        BtnCaptureHotkey.Content = _config.CaptureWindowHotkeyDisplay;
+        UpdateHotkeyStatusHint();
     }
+
+    private void BeginOrToggleHotkeyRecording(HotkeyRecordingTarget target)
+    {
+        if (_recordingHotkeyTarget == target)
+        {
+            CancelHotkeyRecording();
+            return;
+        }
+
+        _recordingHotkeyTarget = target;
+        BtnHotkey.Content = target == HotkeyRecordingTarget.ToggleOverlay ? "Нажмите клавиши..." : _config.HotkeyDisplay;
+        BtnCaptureHotkey.Content = target == HotkeyRecordingTarget.CaptureFocusedWindow ? "Нажмите клавиши..." : _config.CaptureWindowHotkeyDisplay;
+        StatusHintText.Text = "Нажмите модификатор + клавишу (Esc — отмена)";
+    }
+
+    private void BtnHotkey_Click(object sender, RoutedEventArgs e) =>
+        BeginOrToggleHotkeyRecording(HotkeyRecordingTarget.ToggleOverlay);
+
+    private void BtnCaptureHotkey_Click(object sender, RoutedEventArgs e) =>
+        BeginOrToggleHotkeyRecording(HotkeyRecordingTarget.CaptureFocusedWindow);
 
     private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e) => HandleOverlayPreviewKeyDown(e);
 
     internal void HandleOverlayPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
     {
-        if (!_isRecordingHotkey)
+        if (_recordingHotkeyTarget == HotkeyRecordingTarget.None)
         {
             if (e.Key == Key.Escape)
             {
@@ -2820,9 +2977,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         if (key == Key.Escape)
         {
-            _isRecordingHotkey = false;
-            BtnHotkey.Content = _config.HotkeyDisplay;
-            StatusHintText.Text = string.Empty;
+            CancelHotkeyRecording();
             return;
         }
 
@@ -2847,30 +3002,74 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         parts.Add(key.ToString());
         string display = string.Join(" + ", parts);
 
-        uint prevMods = _config.HotkeyModifiers;
-        uint prevVk = _config.HotkeyVirtualKey;
-        string prevDisplay = _config.HotkeyDisplay;
-
-        _config.HotkeyModifiers = mods;
-        _config.HotkeyVirtualKey = vk;
-        _config.HotkeyDisplay = display;
-
-        _isRecordingHotkey = false;
-
-        if (RegisterConfiguredHotkey())
+        var target = _recordingHotkeyTarget;
+        if (target == HotkeyRecordingTarget.ToggleOverlay)
         {
-            BtnHotkey.Content = display;
-            ConfigService.Save(_config);
-            ShowNotification("Горячая клавиша обновлена", $"Новая комбинация: {display}", "⌨");
+            if (mods == _config.CaptureWindowHotkeyModifiers && vk == _config.CaptureWindowHotkeyVirtualKey)
+            {
+                StatusHintText.Text = $"Комбинация {display} уже назначена на захват окна";
+                return;
+            }
+
+            uint prevMods = _config.HotkeyModifiers;
+            uint prevVk = _config.HotkeyVirtualKey;
+            string prevDisplay = _config.HotkeyDisplay;
+
+            _config.HotkeyModifiers = mods;
+            _config.HotkeyVirtualKey = vk;
+            _config.HotkeyDisplay = display;
+
+            _recordingHotkeyTarget = HotkeyRecordingTarget.None;
+
+            if (RegisterConfiguredHotkey())
+            {
+                BtnHotkey.Content = display;
+                ConfigService.Save(_config);
+                ShowNotification("Горячая клавиша обновлена", $"Оверлей: {display}", "⌨");
+            }
+            else
+            {
+                _config.HotkeyModifiers = prevMods;
+                _config.HotkeyVirtualKey = prevVk;
+                _config.HotkeyDisplay = prevDisplay;
+                RegisterConfiguredHotkey();
+                BtnHotkey.Content = prevDisplay;
+                ShowNotification("Комбинация занята", $"{display} используется другой программой", "⚠");
+            }
         }
-        else
+        else if (target == HotkeyRecordingTarget.CaptureFocusedWindow)
         {
-            _config.HotkeyModifiers = prevMods;
-            _config.HotkeyVirtualKey = prevVk;
-            _config.HotkeyDisplay = prevDisplay;
-            RegisterConfiguredHotkey();
-            BtnHotkey.Content = prevDisplay;
-            ShowNotification("Комбинация занята", $"{display} используется другой программой", "⚠");
+            if (mods == _config.HotkeyModifiers && vk == _config.HotkeyVirtualKey)
+            {
+                StatusHintText.Text = $"Комбинация {display} уже назначена на переключение оверлея";
+                return;
+            }
+
+            uint prevMods = _config.CaptureWindowHotkeyModifiers;
+            uint prevVk = _config.CaptureWindowHotkeyVirtualKey;
+            string prevDisplay = _config.CaptureWindowHotkeyDisplay;
+
+            _config.CaptureWindowHotkeyModifiers = mods;
+            _config.CaptureWindowHotkeyVirtualKey = vk;
+            _config.CaptureWindowHotkeyDisplay = display;
+
+            _recordingHotkeyTarget = HotkeyRecordingTarget.None;
+
+            if (RegisterCaptureWindowHotkey())
+            {
+                BtnCaptureHotkey.Content = display;
+                ConfigService.Save(_config);
+                ShowNotification("Горячая клавиша обновлена", $"Захват окна: {display}", "⌨");
+            }
+            else
+            {
+                _config.CaptureWindowHotkeyModifiers = prevMods;
+                _config.CaptureWindowHotkeyVirtualKey = prevVk;
+                _config.CaptureWindowHotkeyDisplay = prevDisplay;
+                RegisterCaptureWindowHotkey();
+                BtnCaptureHotkey.Content = prevDisplay;
+                ShowNotification("Комбинация занята", $"{display} используется другой программой", "⚠");
+            }
         }
     }
 
@@ -2939,6 +3138,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     internal void HandleBtnBringAllInScreenClick(object sender, RoutedEventArgs e) => BtnBringAllInScreen_Click(sender, e);
     internal void HandleHiddenOpacitySliderValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => HiddenOpacitySlider_ValueChanged(sender, e);
     internal void HandleBtnHotkeyClick(object sender, RoutedEventArgs e) => BtnHotkey_Click(sender, e);
+    internal void HandleBtnCaptureHotkeyClick(object sender, RoutedEventArgs e) => BtnCaptureHotkey_Click(sender, e);
     internal void HandleMonitorComboSelectionChanged(object sender, SelectionChangedEventArgs e) => MonitorCombo_SelectionChanged(sender, e);
     internal void HandleDockEdgeComboSelectionChanged(object sender, SelectionChangedEventArgs e) => DockEdgeCombo_SelectionChanged(sender, e);
     internal void HandleChkAutoHideBarChanged(object sender, RoutedEventArgs e) => ChkAutoHideBar_Changed(sender, e);
@@ -3109,6 +3309,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         if (_hwnd != IntPtr.Zero)
         {
             Win32.UnregisterHotKey(_hwnd, MainHotkeyId);
+            Win32.UnregisterHotKey(_hwnd, CaptureWindowHotkeyId);
             foreach (var id in _pluginHotkeys.Keys.ToList())
                 Win32.UnregisterHotKey(_hwnd, id);
         }

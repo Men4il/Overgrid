@@ -269,6 +269,11 @@ public class OverlayConfig
     public uint HotkeyVirtualKey { get; set; } = 0x20;
     public string HotkeyDisplay { get; set; } = "Ctrl + Shift + Space";
 
+    // Default hotkey to capture the currently focused window into the overlay as a new cell: Ctrl + Shift + G
+    public uint CaptureWindowHotkeyModifiers { get; set; } = Win32.MOD_CONTROL | Win32.MOD_SHIFT;
+    public uint CaptureWindowHotkeyVirtualKey { get; set; } = 0x47;
+    public string CaptureWindowHotkeyDisplay { get; set; } = "Ctrl + Shift + G";
+
     public int HiddenOpacity { get; set; } = 35;
     public int OpenBackdropOpacity { get; set; } = 75;
     public int MonitorIndex { get; set; } = 0;
@@ -304,6 +309,12 @@ public class OverlayConfig
         SchemaVersion = CurrentSchemaVersion;
         HiddenOpacity = Math.Clamp(HiddenOpacity, 0, 100);
         OpenBackdropOpacity = Math.Clamp(OpenBackdropOpacity, 0, 100);
+        if (CaptureWindowHotkeyVirtualKey == 0 || string.IsNullOrWhiteSpace(CaptureWindowHotkeyDisplay))
+        {
+            CaptureWindowHotkeyModifiers = Win32.MOD_CONTROL | Win32.MOD_SHIFT;
+            CaptureWindowHotkeyVirtualKey = 0x47;
+            CaptureWindowHotkeyDisplay = "Ctrl + Shift + G";
+        }
         Plugins ??= new PluginSettingsConfig();
         Plugins.EnabledIds ??= new List<string>();
         Plugins.PriorityOrder ??= new List<string>();

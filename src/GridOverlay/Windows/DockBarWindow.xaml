@@ -79,9 +79,8 @@
 
                         <StackPanel x:Name="PluginDockStartSlot" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center"/>
 
-                        <!-- 4 Compact Caelestia-Style Section Tabs -->
+                        <!-- 3 Compact Caelestia-Style Section Tabs -->
                         <Button x:Name="TabBtnBoard" x:FieldModifier="internal" Content="⊞ Доска" Margin="2,0" Click="TabBtn_Click" Tag="Board" Style="{StaticResource HubTabButtonStyle}"/>
-                        <Button x:Name="TabBtnVisibility" x:FieldModifier="internal" Content="👁 Видимость" Margin="2,0" Click="TabBtn_Click" Tag="Visibility" Style="{StaticResource HubTabButtonStyle}"/>
                         <Button x:Name="TabBtnSettings" x:FieldModifier="internal" Content="⚙ Настройки" Margin="2,0" Click="TabBtn_Click" Tag="Settings" Style="{StaticResource HubTabButtonStyle}"/>
                         <Button x:Name="TabBtnPlugins" x:FieldModifier="internal" Content="🧩 Плагины" Margin="2,0" Click="TabBtn_Click" Tag="Plugins" Style="{StaticResource HubTabButtonStyle}"/>
 
@@ -108,7 +107,7 @@
                             Visibility="Collapsed"
                             Opacity="0"
                             Width="660"
-                            MaxHeight="400"
+                            MaxHeight="520"
                             Margin="0,10,0,4"
                             Padding="2,10,2,2"
                             BorderBrush="{DynamicResource Overlay.Border.Subtle}"
@@ -198,121 +197,136 @@
                                 </UniformGrid>
                             </Grid>
 
-                            <!-- SECTION 2: GLOBAL & PER-WINDOW HIDDEN VISIBILITY / OPACITY -->
-                            <Grid x:Name="SectionVisibility" x:FieldModifier="internal" Visibility="Collapsed">
+                            <!-- SECTION 2: SETTINGS (HOTKEYS, MONITOR, PANEL EDGE, DOTS, NOTIFICATIONS & HIDDEN VISIBILITY) -->
+                            <Grid x:Name="SectionSettings" x:FieldModifier="internal" Visibility="Collapsed">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
 
-                                <Border Grid.Row="0" Background="{DynamicResource Overlay.Surface.Card}"
-                                        BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                        CornerRadius="14" Padding="14,11" Margin="0,0,0,10">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="46"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="Общая видимость при скрытии:" Foreground="{DynamicResource Overlay.Text.Primary}"
-                                                   FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                                        <Slider x:Name="HiddenOpacitySlider" x:FieldModifier="internal" Grid.Column="1" Minimum="0" Maximum="100" Value="35"
-                                                VerticalAlignment="Center" ValueChanged="HiddenOpacitySlider_ValueChanged"/>
-                                        <TextBlock x:Name="HiddenOpacityText" x:FieldModifier="internal" Grid.Column="2" Text="35%"
-                                                   Foreground="{DynamicResource Overlay.Text.Primary}" FontSize="12.5" FontWeight="SemiBold"
-                                                   VerticalAlignment="Center" HorizontalAlignment="Right"/>
-                                    </Grid>
-                                </Border>
+                                <UniformGrid Grid.Row="0" Columns="2" Margin="0,0,0,10">
+                                    <Border Background="{DynamicResource Overlay.Surface.Card}"
+                                            BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
+                                            CornerRadius="14" Padding="14,12" Margin="0,0,5,0">
+                                        <StackPanel>
+                                            <TextBlock Text="УПРАВЛЕНИЕ, ФОН И ПАНЕЛЬ" FontSize="10.5" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,10"/>
 
+                                            <DockPanel Margin="0,0,0,8">
+                                                <TextBlock Text="Оверлей:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
+                                                <Button x:Name="BtnHotkey" x:FieldModifier="internal" Content="Ctrl + Shift + Space" Padding="10,4" FontSize="11.5"
+                                                        DockPanel.Dock="Right" HorizontalAlignment="Right"
+                                                        Click="BtnHotkey_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                                        ToolTip="Горячая клавиша открытия и скрытия оверлея"/>
+                                            </DockPanel>
+
+                                            <DockPanel Margin="0,0,0,8">
+                                                <TextBlock Text="Захват окна:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
+                                                <Button x:Name="BtnCaptureHotkey" x:FieldModifier="internal" Content="Ctrl + Shift + G" Padding="10,4" FontSize="11.5"
+                                                        DockPanel.Dock="Right" HorizontalAlignment="Right"
+                                                        Click="BtnCaptureHotkey_Click" Style="{StaticResource WidgetActionButtonStyle}"
+                                                        ToolTip="Поместить текущее сфокусированное окно в оверлей как новую ячейку"/>
+                                            </DockPanel>
+
+                                            <DockPanel Margin="0,0,0,8">
+                                                <TextBlock Text="Монитор:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
+                                                <ComboBox x:Name="MonitorCombo" x:FieldModifier="internal" Width="136" Height="27" FontSize="11.5"
+                                                          DockPanel.Dock="Right" HorizontalAlignment="Right"
+                                                          SelectionChanged="MonitorCombo_SelectionChanged"/>
+                                            </DockPanel>
+
+                                            <DockPanel Margin="0,0,0,8">
+                                                <TextBlock Text="Сторона панели:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
+                                                <ComboBox x:Name="DockEdgeCombo" x:FieldModifier="internal" Width="136" Height="27" FontSize="11.5"
+                                                          DockPanel.Dock="Right" HorizontalAlignment="Right"
+                                                          SelectionChanged="DockEdgeCombo_SelectionChanged">
+                                                    <ComboBoxItem Content="⬆ Сверху" Tag="Top"/>
+                                                    <ComboBoxItem Content="⬇ Снизу" Tag="Bottom"/>
+                                                    <ComboBoxItem Content="⬅ Слева" Tag="Left"/>
+                                                    <ComboBoxItem Content="➡ Справа" Tag="Right"/>
+                                                </ComboBox>
+                                            </DockPanel>
+
+                                            <CheckBox x:Name="ChkAutoHideBar" x:FieldModifier="internal" Content="Автоскрытие панели к краю экрана"
+                                                      FontSize="11.5" Margin="0,2,0,6"
+                                                      Checked="ChkAutoHideBar_Changed" Unchecked="ChkAutoHideBar_Changed"/>
+
+                                            <CheckBox x:Name="ChkShowBackdropDots" x:FieldModifier="internal" Content="Точки-сетка на заднем плане"
+                                                      FontSize="11.5"
+                                                      Checked="ChkShowBackdropDots_Changed" Unchecked="ChkShowBackdropDots_Changed"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Background="{DynamicResource Overlay.Surface.Card}"
+                                            BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
+                                            CornerRadius="14" Padding="14,12" Margin="5,0,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="ОПОВЕЩЕНИЯ" FontSize="10.5" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,10"/>
+
+                                            <TextBlock Text="Где показывать всплывающие оповещения:" Foreground="{DynamicResource Overlay.Text.Secondary}"
+                                                       FontSize="11.5" Margin="0,0,0,8"/>
+
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                                <Button x:Name="BtnNotifyAlways" x:FieldModifier="internal" Content="Всегда (и в скрытом)" Padding="10,6" FontSize="11.5" Margin="0,0,6,0"
+                                                        Click="BtnNotifyAlways_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
+                                                <Button x:Name="BtnNotifyOverlayOnly" x:FieldModifier="internal" Content="Только в оверлее" Padding="10,6" FontSize="11.5"
+                                                        Click="BtnNotifyOverlayOnly_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+                                            </StackPanel>
+
+                                            <Button Content="🔔 Проверить оповещение" Padding="11,6" FontSize="11.5"
+                                                    HorizontalAlignment="Left"
+                                                    Click="BtnTestNotification_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+
+                                            <TextBlock x:Name="StatusHintText" x:FieldModifier="internal" Text="" FontSize="11"
+                                                       Foreground="{DynamicResource Overlay.Warning.Brush}"
+                                                       TextWrapping="Wrap" Margin="0,10,0,0"/>
+                                        </StackPanel>
+                                    </Border>
+                                </UniformGrid>
+
+                                <!-- GLOBAL & PER-WINDOW HIDDEN VISIBILITY / OPACITY -->
                                 <Border Grid.Row="1" Background="{DynamicResource Overlay.Surface.Card}"
                                         BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                        CornerRadius="14" Padding="12,10" MaxHeight="240">
+                                        CornerRadius="14" Padding="14,11">
                                     <Grid>
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="*"/>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
-                                        <TextBlock Text="ИНДИВИДУАЛЬНАЯ ВИДИМОСТЬ КАЖДОГО ОКНА / ВИДЖЕТА" FontSize="10.5" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="2,0,0,8"/>
-                                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                                            <StackPanel x:Name="PerTileVisibilityStack" x:FieldModifier="internal"/>
-                                        </ScrollViewer>
+
+                                        <Grid Grid.Row="0" Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="46"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="Общая видимость при скрытии:" Foreground="{DynamicResource Overlay.Text.Primary}"
+                                                       FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                            <Slider x:Name="HiddenOpacitySlider" x:FieldModifier="internal" Grid.Column="1" Minimum="0" Maximum="100" Value="35"
+                                                    VerticalAlignment="Center" ValueChanged="HiddenOpacitySlider_ValueChanged"/>
+                                            <TextBlock x:Name="HiddenOpacityText" x:FieldModifier="internal" Grid.Column="2" Text="35%"
+                                                       Foreground="{DynamicResource Overlay.Text.Primary}" FontSize="12.5" FontWeight="SemiBold"
+                                                       VerticalAlignment="Center" HorizontalAlignment="Right"/>
+                                        </Grid>
+
+                                        <Border Grid.Row="1" Height="1" Background="{DynamicResource Overlay.Border.Subtle}" Margin="0,0,0,8"/>
+
+                                        <Grid Grid.Row="2">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Text="ИНДИВИДУАЛЬНАЯ ВИДИМОСТЬ КАЖДОГО ОКНА / ВИДЖЕТА" FontSize="10.5" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,6"/>
+                                            <ScrollViewer Grid.Row="1" MaxHeight="145" VerticalScrollBarVisibility="Auto">
+                                                <StackPanel x:Name="PerTileVisibilityStack" x:FieldModifier="internal"/>
+                                            </ScrollViewer>
+                                        </Grid>
                                     </Grid>
                                 </Border>
                             </Grid>
-
-                            <!-- SECTION 3: SETTINGS (HOTKEY, MONITOR, PANEL EDGE, DOTS, NOTIFICATIONS) -->
-                            <UniformGrid x:Name="SectionSettings" x:FieldModifier="internal" Columns="2" Visibility="Collapsed">
-                                <Border Background="{DynamicResource Overlay.Surface.Card}"
-                                        BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                        CornerRadius="14" Padding="14,12" Margin="0,0,5,0">
-                                    <StackPanel>
-                                        <TextBlock Text="УПРАВЛЕНИЕ, ФОН И ПАНЕЛЬ" FontSize="10.5" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,10"/>
-
-                                        <DockPanel Margin="0,0,0,8">
-                                            <TextBlock Text="Горячая клавиша:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
-                                            <Button x:Name="BtnHotkey" x:FieldModifier="internal" Content="Ctrl + Shift + Space" Padding="10,4" FontSize="11.5"
-                                                    DockPanel.Dock="Right" HorizontalAlignment="Right"
-                                                    Click="BtnHotkey_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
-                                        </DockPanel>
-
-                                        <DockPanel Margin="0,0,0,8">
-                                            <TextBlock Text="Монитор:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
-                                            <ComboBox x:Name="MonitorCombo" x:FieldModifier="internal" Width="136" Height="27" FontSize="11.5"
-                                                      DockPanel.Dock="Right" HorizontalAlignment="Right"
-                                                      SelectionChanged="MonitorCombo_SelectionChanged"/>
-                                        </DockPanel>
-
-                                        <DockPanel Margin="0,0,0,8">
-                                            <TextBlock Text="Сторона панели:" Foreground="{DynamicResource Overlay.Text.Secondary}" FontSize="12" VerticalAlignment="Center"/>
-                                            <ComboBox x:Name="DockEdgeCombo" x:FieldModifier="internal" Width="136" Height="27" FontSize="11.5"
-                                                      DockPanel.Dock="Right" HorizontalAlignment="Right"
-                                                      SelectionChanged="DockEdgeCombo_SelectionChanged">
-                                                <ComboBoxItem Content="⬆ Сверху" Tag="Top"/>
-                                                <ComboBoxItem Content="⬇ Снизу" Tag="Bottom"/>
-                                                <ComboBoxItem Content="⬅ Слева" Tag="Left"/>
-                                                <ComboBoxItem Content="➡ Справа" Tag="Right"/>
-                                            </ComboBox>
-                                        </DockPanel>
-
-                                        <CheckBox x:Name="ChkAutoHideBar" x:FieldModifier="internal" Content="Автоскрытие панели к краю экрана"
-                                                  FontSize="11.5" Margin="0,2,0,6"
-                                                  Checked="ChkAutoHideBar_Changed" Unchecked="ChkAutoHideBar_Changed"/>
-
-                                        <CheckBox x:Name="ChkShowBackdropDots" x:FieldModifier="internal" Content="Точки-сетка на заднем плане"
-                                                  FontSize="11.5"
-                                                  Checked="ChkShowBackdropDots_Changed" Unchecked="ChkShowBackdropDots_Changed"/>
-                                    </StackPanel>
-                                </Border>
-
-                                <Border Background="{DynamicResource Overlay.Surface.Card}"
-                                        BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
-                                        CornerRadius="14" Padding="14,12" Margin="5,0,0,0">
-                                    <StackPanel>
-                                        <TextBlock Text="ОПОВЕЩЕНИЯ" FontSize="10.5" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource Overlay.Text.Secondary}" Margin="0,0,0,10"/>
-
-                                        <TextBlock Text="Где показывать всплывающие оповещения:" Foreground="{DynamicResource Overlay.Text.Secondary}"
-                                                   FontSize="11.5" Margin="0,0,0,8"/>
-
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                                            <Button x:Name="BtnNotifyAlways" x:FieldModifier="internal" Content="Всегда (и в скрытом)" Padding="10,6" FontSize="11.5" Margin="0,0,6,0"
-                                                    Click="BtnNotifyAlways_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
-                                            <Button x:Name="BtnNotifyOverlayOnly" x:FieldModifier="internal" Content="Только в оверлее" Padding="10,6" FontSize="11.5"
-                                                    Click="BtnNotifyOverlayOnly_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
-                                        </StackPanel>
-
-                                        <Button Content="🔔 Проверить оповещение" Padding="11,6" FontSize="11.5"
-                                                HorizontalAlignment="Left"
-                                                Click="BtnTestNotification_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
-
-                                        <TextBlock x:Name="StatusHintText" x:FieldModifier="internal" Text="" FontSize="11"
-                                                   Foreground="{DynamicResource Overlay.Warning.Brush}"
-                                                   TextWrapping="Wrap" Margin="0,10,0,0"/>
-                                    </StackPanel>
-                                </Border>
-                            </UniformGrid>
 
                             <!-- SECTION 4: PLUGINS QUICK PANEL -->
                             <Border x:Name="SectionPlugins" x:FieldModifier="internal" Visibility="Collapsed"

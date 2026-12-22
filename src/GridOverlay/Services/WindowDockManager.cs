@@ -688,9 +688,6 @@ public class WindowDockManager : IDisposable
                 continue;
             }
 
-            if (!cellContentRects.TryGetValue(tileId, out var rect))
-                continue;
-
             bool visibleWhenHidden = perTileVisibleWhenHidden != null && perTileVisibleWhenHidden.TryGetValue(tileId, out var vis)
                 ? vis
                 : true;
@@ -698,6 +695,20 @@ public class WindowDockManager : IDisposable
                 ? op
                 : defaultHiddenOpacity;
             int effectiveHiddenOpacity = visibleWhenHidden ? Math.Clamp(tileOpacity, 0, 100) : 0;
+
+            if (!cellContentRects.TryGetValue(tileId, out var rect))
+            {
+                if (!isOverlayOpen && (!visibleWhenHidden || effectiveHiddenOpacity <= 0))
+                {
+                    state.CurrentTileHiddenOpacity = effectiveHiddenOpacity;
+                    state.CurrentTileVisibleWhenHidden = visibleWhenHidden;
+                    state.LastOverlayOpen = isOverlayOpen;
+                    state.LastOpacity = effectiveHiddenOpacity;
+                    state.LastVisibleWhenHidden = visibleWhenHidden;
+                    ParkInactiveBoardWindow(state);
+                }
+                continue;
+            }
 
             bool rectChanged = force || state.IsParkedForInactiveBoard || RectChanged(state.LastTargetRect, rect);
             bool modeChanged = force || state.LastOverlayOpen != isOverlayOpen;

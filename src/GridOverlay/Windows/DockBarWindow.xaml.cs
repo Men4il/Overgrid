@@ -103,6 +103,7 @@ public partial class DockBarWindow : Window
     private void BtnBringAllInScreen_Click(object sender, RoutedEventArgs e) => _host.HandleBtnBringAllInScreenClick(sender, e);
     private void HiddenOpacitySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => _host.HandleHiddenOpacitySliderValueChanged(sender, e);
     private void BtnHotkey_Click(object sender, RoutedEventArgs e) => _host.HandleBtnHotkeyClick(sender, e);
+    private void BtnCaptureHotkey_Click(object sender, RoutedEventArgs e) => _host.HandleBtnCaptureHotkeyClick(sender, e);
     private void MonitorCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => _host.HandleMonitorComboSelectionChanged(sender, e);
     private void DockEdgeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => _host.HandleDockEdgeComboSelectionChanged(sender, e);
     private void ChkAutoHideBar_Changed(object sender, RoutedEventArgs e) => _host.HandleChkAutoHideBarChanged(sender, e);

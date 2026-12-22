@@ -4,7 +4,7 @@
     <!-- ================= MILANOTE CHARCOAL PALETTE + CAELESTIA SHELL GEOMETRY ================= -->
     <!-- All tokens use DynamicResource so Zero-Code and C# Theme Plugins can re-skin everything live -->
     <Color x:Key="Overlay.Backdrop.Color">#A8111111</Color>
-    <Color x:Key="Overlay.DotPattern.Color">#4AFFFFFF</Color>
+    <Color x:Key="Overlay.DotPattern.Color">#66FFFFFF</Color>
     <Color x:Key="Overlay.Surface.Base.Color">#F71D1D1D</Color>
     <Color x:Key="Overlay.Surface.Card.Color">#EB232323</Color>
     <Color x:Key="Overlay.Surface.Header.Color">#F5292929</Color>
@@ -50,17 +50,27 @@
     <SolidColorBrush x:Key="Overlay.Control.Hover" Color="#FF383838"/>
     <SolidColorBrush x:Key="Overlay.Control.Pressed" Color="#FF454545"/>
 
-    <!-- Subtle crisp dot-grid pattern behind the translucent dark board -->
+    <!-- Subtle barely-noticeable pinpoint dot-grid pattern with generous spacing -->
     <DrawingBrush x:Key="Overlay.BoardDots.Brush"
                   TileMode="Tile"
-                  Viewport="0,0,20,20"
-                  ViewportUnits="Absolute">
+                  Viewport="0,0,56,56"
+                  ViewportUnits="Absolute"
+                  Viewbox="0,0,56,56"
+                  ViewboxUnits="Absolute"
+                  Stretch="None">
         <DrawingBrush.Drawing>
-            <GeometryDrawing Brush="{DynamicResource Overlay.DotPattern.Brush}">
-                <GeometryDrawing.Geometry>
-                    <EllipseGeometry Center="10,10" RadiusX="1.0" RadiusY="1.0"/>
-                </GeometryDrawing.Geometry>
-            </GeometryDrawing>
+            <DrawingGroup>
+                <GeometryDrawing Brush="Transparent">
+                    <GeometryDrawing.Geometry>
+                        <RectangleGeometry Rect="0,0,56,56"/>
+                    </GeometryDrawing.Geometry>
+                </GeometryDrawing>
+                <GeometryDrawing Brush="{DynamicResource Overlay.DotPattern.Brush}">
+                    <GeometryDrawing.Geometry>
+                        <EllipseGeometry Center="28,28" RadiusX="0.8" RadiusY="0.8"/>
+                    </GeometryDrawing.Geometry>
+                </GeometryDrawing>
+            </DrawingGroup>
         </DrawingBrush.Drawing>
     </DrawingBrush>
 
