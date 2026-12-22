@@ -24,6 +24,8 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private readonly OverlayConfig _config;
     private readonly WindowDockManager _dockManager = new();
     private readonly ToastOverlayWindow _toastWindow = new();
+    private readonly DockBarWindow _dockBarWindow;
+    private readonly GlobalInputHook _globalInputHook;
     private readonly Dictionary<string, Border> _windowHostBorders = new();
     private readonly Dictionary<string, Border> _tileCards = new();
     private readonly Dictionary<string, TileFloatingControlsWindow> _floatingControls = new();
@@ -35,6 +37,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private TileBubbleSettingsWindow? _activeBubble;
     private DateTime? _dockOutsideSinceUtc;
     private int _nextPluginHotkeyId = 0x9100;
+    private int _activeModalDialogCount;
     private IntPtr _hwnd = IntPtr.Zero;
     private HwndSource? _hwndSource;
     private bool _isOpen = true;
@@ -46,6 +49,63 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private int _zCounter = 60;
     private int _stickerCascadeIndex;
 
+    // Active Space + Left-Click-Drag state
+    private TileItem? _spaceDragTile;
+    private Border? _spaceDragCard;
+    private int _spaceDragStartMouseX;
+    private int _spaceDragStartMouseY;
+    private double _spaceDragStartLeft;
+    private double _spaceDragStartTop;
+    private bool _spaceDragHasMoved;
+    private bool _spaceDragDetachedFromGrid;
+    private System.Windows.Media.Brush? _spaceDragOrigBorderBrush;
+    private Thickness _spaceDragOrigBorderThickness;
+
+    // Accessors for controls hosted in the dedicated always-on-top DockBarWindow
+    private Border EdgeHotzone => _dockBarWindow.EdgeHotzone;
+    private Border EdgeIndicatorLine => _dockBarWindow.EdgeIndicatorLine;
+    private Grid DockBarContainer => _dockBarWindow.DockBarContainer;
+    private TranslateTransform DockBarSlideTransform => _dockBarWindow.DockBarSlideTransform;
+    private System.Windows.Shapes.Path LeftConcaveEar => _dockBarWindow.LeftConcaveEar;
+    private System.Windows.Shapes.Path RightConcaveEar => _dockBarWindow.RightConcaveEar;
+    private Border UnifiedHubShell => _dockBarWindow.UnifiedHubShell;
+    private StackPanel HubOuterStack => _dockBarWindow.HubOuterStack;
+    private StackPanel HubPillStack => _dockBarWindow.HubPillStack;
+    private TextBlock ActiveBoardPillText => _dockBarWindow.ActiveBoardPillText;
+    private StackPanel PluginDockStartSlot => _dockBarWindow.PluginDockStartSlot;
+    private StackPanel PluginDockEndSlot => _dockBarWindow.PluginDockEndSlot;
+    private System.Windows.Controls.Button TabBtnBoard => _dockBarWindow.TabBtnBoard;
+    private System.Windows.Controls.Button TabBtnVisibility => _dockBarWindow.TabBtnVisibility;
+    private System.Windows.Controls.Button TabBtnSettings => _dockBarWindow.TabBtnSettings;
+    private System.Windows.Controls.Button TabBtnPlugins => _dockBarWindow.TabBtnPlugins;
+    private Border PillDivider => _dockBarWindow.PillDivider;
+    private System.Windows.Controls.Button BtnPinQuick => _dockBarWindow.BtnPinQuick;
+    private Border HubDrawerBorder => _dockBarWindow.HubDrawerBorder;
+    private TranslateTransform DrawerSlideTransform => _dockBarWindow.DrawerSlideTransform;
+    private Grid SectionBoard => _dockBarWindow.SectionBoard;
+    private Grid SectionVisibility => _dockBarWindow.SectionVisibility;
+    private UniformGrid SectionSettings => _dockBarWindow.SectionSettings;
+    private Border SectionPlugins => _dockBarWindow.SectionPlugins;
+    private WrapPanel BoardsPillWrap => _dockBarWindow.BoardsPillWrap;
+    private System.Windows.Controls.Button BtnDeleteBoard => _dockBarWindow.BtnDeleteBoard;
+    private System.Windows.Controls.Button BtnToggleBoardMode => _dockBarWindow.BtnToggleBoardMode;
+    private StackPanel GridSizePanel => _dockBarWindow.GridSizePanel;
+    private System.Windows.Controls.TextBox GridColsBox => _dockBarWindow.GridColsBox;
+    private System.Windows.Controls.TextBox GridRowsBox => _dockBarWindow.GridRowsBox;
+    private System.Windows.Controls.Button BtnAnchorDefault => _dockBarWindow.BtnAnchorDefault;
+    private Slider HiddenOpacitySlider => _dockBarWindow.HiddenOpacitySlider;
+    private TextBlock HiddenOpacityText => _dockBarWindow.HiddenOpacityText;
+    private StackPanel PerTileVisibilityStack => _dockBarWindow.PerTileVisibilityStack;
+    private System.Windows.Controls.Button BtnHotkey => _dockBarWindow.BtnHotkey;
+    private System.Windows.Controls.ComboBox MonitorCombo => _dockBarWindow.MonitorCombo;
+    private System.Windows.Controls.ComboBox DockEdgeCombo => _dockBarWindow.DockEdgeCombo;
+    private System.Windows.Controls.CheckBox ChkAutoHideBar => _dockBarWindow.ChkAutoHideBar;
+    private System.Windows.Controls.CheckBox ChkShowBackdropDots => _dockBarWindow.ChkShowBackdropDots;
+    private System.Windows.Controls.Button BtnNotifyAlways => _dockBarWindow.BtnNotifyAlways;
+    private System.Windows.Controls.Button BtnNotifyOverlayOnly => _dockBarWindow.BtnNotifyOverlayOnly;
+    private TextBlock StatusHintText => _dockBarWindow.StatusHintText;
+    private TextBlock PluginsSummaryTitle => _dockBarWindow.PluginsSummaryTitle;
+
     public PluginManager PluginManager { get; }
     public event Action? TrayMenuInvalidated;
 
@@ -54,6 +114,9 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     public OverlayWindow(bool safeMode = false)
     {
         InitializeComponent();
+
+        _dockBarWindow = new DockBarWindow(this);
+        _globalInputHook = new GlobalInputHook(Dispatcher, TryStartSpaceDrag, OnSpaceDragMove, OnSpaceDragEnd);
 
         _config = ConfigService.Load();
 
@@ -103,7 +166,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         {
             _dockManager.PeriodicGuard();
             if (_isOpen)
-                RaiseAllFloatingControls();
+                RaiseTopChrome();
         };
 
         _edgeSensorTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(75) };
@@ -149,29 +212,132 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         Dispatcher.BeginInvoke(() =>
         {
-            RaiseAllFloatingControls();
+            if (!_isOpen || _isShuttingDown) return;
+
+            if (_tileCards.TryGetValue(tileId, out var card))
+                System.Windows.Controls.Panel.SetZIndex(card, ++_zCounter);
+
+            if (_activeHubTab != null &&
+                Win32.GetCursorPos(out var cur) &&
+                !_dockBarWindow.ContainsScreenPoint(cur.X, cur.Y))
+            {
+                CloseHubDrawer();
+            }
+
+            RaiseTopChrome();
             // Follow-up re-assertion after 45ms for Chromium/Electron post-focus Z-order adjustments
             var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
             t.Tick += (_, _) =>
             {
                 t.Stop();
                 if (_isOpen && !_isShuttingDown)
-                    RaiseAllFloatingControls();
+                    RaiseTopChrome();
             };
             t.Start();
         });
     }
 
-    private void RaiseAllFloatingControls()
+    /// <summary>
+    /// Enforces flicker-free top-down Win32 Z-order layering:
+    /// 1. DockBarWindow (configuration panel &amp; drawer) — ALWAYS above all cells and docked apps
+    /// 2. Active TileBubbleSettingsWindow (when open)
+    /// 3. Each docked tile in descending Z-order: its TileFloatingControlsWindow (resize frame + ⚙/✕) directly above its docked app
+    /// Skips no-op SetWindowPos calls when the window is already in its exact Z-order slot.
+    /// </summary>
+    private void RaiseTopChrome()
     {
-        foreach (var fc in _floatingControls.Values)
-            fc.RaiseAboveDockedWindow();
+        if (!_isOpen || _isShuttingDown || _activeModalDialogCount > 0)
+            return;
+
+        IntPtr prevHwnd = IntPtr.Zero;
+
+        if (_dockBarWindow.IsVisible)
+        {
+            var dockHwnd = _dockBarWindow.Hwnd;
+            if (dockHwnd != IntPtr.Zero)
+            {
+                Win32.SetWindowPos(
+                    dockHwnd,
+                    Win32.HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+                prevHwnd = dockHwnd;
+            }
+        }
 
         if (_activeBubble != null && _activeBubble.IsVisible)
         {
             var bHwnd = new WindowInteropHelper(_activeBubble).Handle;
             if (bHwnd != IntPtr.Zero)
-                Win32.SetWindowPos(bHwnd, Win32.HWND_TOPMOST, 0, 0, 0, 0, Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+            {
+                PlaceWindowBelowOrTopMost(bHwnd, prevHwnd);
+                prevHwnd = bHwnd;
+            }
+        }
+
+        // Stack docked tiles from front-most to back-most so each tile's resize frame & ⚙/✕ sits right above
+        // its own docked window without bleeding on top of higher-Z-order docked windows.
+        var orderedTiles = ActiveBoardModel.Tiles
+            .Where(t => _floatingControls.ContainsKey(t.Id))
+            .OrderByDescending(t => _tileCards.TryGetValue(t.Id, out var c) ? System.Windows.Controls.Panel.GetZIndex(c) : 0)
+            .ToList();
+
+        foreach (var tile in orderedTiles)
+        {
+            if (_floatingControls.TryGetValue(tile.Id, out var fc) && fc.IsVisible)
+            {
+                var fcHwnd = fc.Hwnd;
+                if (fcHwnd != IntPtr.Zero)
+                {
+                    PlaceWindowBelowOrTopMost(fcHwnd, prevHwnd);
+                    prevHwnd = fcHwnd;
+                }
+            }
+
+            var dockedHwnd = _dockManager.GetActiveDockedHandle(tile.Id);
+            if (dockedHwnd != IntPtr.Zero)
+            {
+                PlaceWindowBelowOrTopMost(dockedHwnd, prevHwnd);
+                prevHwnd = dockedHwnd;
+            }
+        }
+    }
+
+    private static void PlaceWindowBelowOrTopMost(IntPtr hwnd, IntPtr insertAfter)
+    {
+        if (insertAfter == IntPtr.Zero)
+        {
+            Win32.SetWindowPos(
+                hwnd,
+                Win32.HWND_TOPMOST,
+                0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+            return;
+        }
+
+        bool isAlreadyTopMost = (Win32.GetWindowLong(hwnd, Win32.GWL_EXSTYLE) & Win32.WS_EX_TOPMOST) != 0;
+        if (isAlreadyTopMost && Win32.GetWindow(hwnd, Win32.GW_HWNDPREV) == insertAfter)
+            return;
+
+        Win32.SetWindowPosTopMostBelow(
+            hwnd,
+            insertAfter,
+            0, 0, 0, 0,
+            Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+    }
+
+    private bool? ShowTopModalDialog(Window dialog)
+    {
+        _activeModalDialogCount++;
+        try
+        {
+            return dialog.ShowDialog();
+        }
+        finally
+        {
+            _activeModalDialogCount--;
+            if (_isOpen && !_isShuttingDown)
+                RaiseTopChrome();
         }
     }
 
@@ -262,6 +428,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         bool wasCollapsed = HubDrawerBorder.Visibility != Visibility.Visible;
         HubDrawerBorder.Visibility = Visibility.Visible;
+        _dockBarWindow.RaiseAboveAll();
 
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         double fromY = _config.DockBarEdge == DockEdge.Bottom ? 10 : -10;
@@ -343,6 +510,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         Top = bounds.Top / dpiScaleY;
         Width = bounds.Width / dpiScaleX;
         Height = bounds.Height / dpiScaleY;
+        _dockBarWindow.PositionOnMonitor(idx);
         _toastWindow.PositionOnMonitor(idx);
     }
 
@@ -543,6 +711,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             DockBarSlideTransform.X = 0;
             DockBarSlideTransform.Y = 0;
             _isDockBarAutoRevealed = true;
+            _dockBarWindow.RaiseAboveAll();
             return;
         }
 
@@ -568,6 +737,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         _isDockBarAutoRevealed = true;
         EdgeHotzone.Visibility = Visibility.Collapsed;
         DockBarContainer.Visibility = Visibility.Visible;
+        _dockBarWindow.RaiseAboveAll();
 
         if (immediate)
         {
@@ -933,7 +1103,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     {
         string suggested = $"Доска {_config.Boards.Count + 1}";
         var dlg = new BoardNameWindow("Новая чистая доска", suggested, "Создать") { Owner = this };
-        if (dlg.ShowDialog() != true) return;
+        if (ShowTopModalDialog(dlg) != true) return;
 
         var fresh = new BoardConfig
         {
@@ -952,7 +1122,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     {
         var board = ActiveBoardModel;
         var dlg = new BoardNameWindow("Переименовать доску", board.Name, "Сохранить") { Owner = this };
-        if (dlg.ShowDialog() != true) return;
+        if (ShowTopModalDialog(dlg) != true) return;
 
         board.Name = dlg.BoardName;
         SyncBoardHeaderControls();
@@ -1006,6 +1176,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             BackdropLayer.Visibility = Visibility.Visible;
             ApplyBackdropDotsVisibility();
             SyncBoardHeaderControls();
+            _dockBarWindow.PositionOnMonitor(_config.MonitorIndex);
+            if (!_dockBarWindow.IsVisible)
+                _dockBarWindow.Show();
+            _dockBarWindow.PositionOnMonitor(_config.MonitorIndex);
+            _dockManager.SetTopBarrierHwnd(_dockBarWindow.Hwnd);
             UpdateDockBarVisibilityState(immediate: true);
 
             foreach (var el in _openModeOnlyChrome)
@@ -1025,14 +1200,23 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
             Topmost = true;
             Activate();
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SyncDockedWindows(force: true));
+            _globalInputHook.SetActive(true);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                SyncDockedWindows(force: true);
+                RaiseTopChrome();
+            });
         }
         else
         {
+            _globalInputHook.SetActive(false);
             _isRecordingHotkey = false;
             BtnHotkey.Content = _config.HotkeyDisplay;
             CloseHubDrawer(immediate: true);
             UpdateDockBarVisibilityState(immediate: true);
+            _dockManager.SetTopBarrierHwnd(IntPtr.Zero);
+            if (_dockBarWindow.IsVisible)
+                _dockBarWindow.Hide();
 
             foreach (var fc in _floatingControls.Values)
                 fc.HideControls();
@@ -1223,6 +1407,10 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
     private void RebuildGridUi()
     {
+        _spaceDragTile = null;
+        _spaceDragCard = null;
+        _spaceDragHasMoved = false;
+        _spaceDragDetachedFromGrid = false;
         CloseActiveBubble();
         DisposeAllFloatingControls();
 
@@ -1455,78 +1643,42 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         if (isLiveWindow)
         {
-            // Floating TopMost semi-transparent ⚙ and ✕ capsule (always reachable above TopMost Chrome/Discord!)
-            double dragStartLeft = 0, dragStartTop = 0;
-            bool detachedDuringDrag = false;
+            // Full-perimeter TopMost resize frame + click-only ⚙/✕ capsule (sits ABOVE docked Chrome/Discord/etc.)
+            TileResizeSession? resizeSession = null;
 
             var fc = new TileFloatingControlsWindow(
                 onGearClick: anchorDip => OpenTileBubbleSettings(tile, card, anchorDip),
                 onCloseClick: () => RemoveTile(tile),
-                onDragStart: () =>
+                onResizeStart: edges => resizeSession = BeginTileResize(tile, card, edges),
+                onResizeDeltaScreenPx: (edges, dxPx, dyPx) =>
                 {
-                    CloseActiveBubble();
-                    detachedDuringDrag = false;
-                    System.Windows.Controls.Panel.SetZIndex(card, ++_zCounter);
-                    if (tile.IsFreePositioned)
-                    {
-                        dragStartLeft = tile.FreeX;
-                        dragStartTop = tile.FreeY;
-                    }
-                    else
-                    {
-                        var pt = card.TranslatePoint(new System.Windows.Point(0, 0), FreeBoardCanvas);
-                        dragStartLeft = pt.X;
-                        dragStartTop = pt.Y;
-                        detachedDuringDrag = true;
-                        DetachGridTileToBoard(tile, card, dragStartLeft, dragStartTop);
-                    }
-                },
-                onDragDeltaScreenPx: (dxPx, dyPx) =>
-                {
+                    if (resizeSession == null) return;
                     var src = PresentationSource.FromVisual(this);
                     double dpiX = src?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
                     double dpiY = src?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-                    ApplyTileDragMove(tile, card, dragStartLeft + dxPx / dpiX, dragStartTop + dyPx / dpiY);
+                    UpdateTileResize(resizeSession, edges, dxPx / dpiX, dyPx / dpiY);
                 },
-                onDragEnd: () =>
+                onResizeEnd: () =>
                 {
-                    ConfigService.Save(_config);
-                    if (detachedDuringDrag)
-                        RebuildGridUi();
-                    else
-                        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SyncDockedWindows(force: true));
+                    if (resizeSession == null) return;
+                    var s = resizeSession;
+                    resizeSession = null;
+                    EndTileResize(s);
                 });
 
             _floatingControls[tile.Id] = fc;
         }
         else
         {
-            // Subtle 12px top drag strip for widgets so holding mouse at the top of ANY card drags it smoothly
-            var topStrip = new Border
-            {
-                Height = 12,
-                VerticalAlignment = VerticalAlignment.Top,
-                HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch,
-                Background = new SolidColorBrush(MediaColor.FromArgb(2, 255, 255, 255)),
-                Cursor = System.Windows.Input.Cursors.SizeAll,
-                ToolTip = "Зажмите и потяните, чтобы переместить"
-            };
-            System.Windows.Controls.Panel.SetZIndex(topStrip, 180);
-            AttachCardDragHandler(topStrip, card, tile);
-            outerGrid.Children.Add(topStrip);
-            _openModeOnlyChrome.Add(topStrip);
-
-            // Semi-transparent floating ⚙ and ✕ capsule inside top-right corner
+            // Semi-transparent floating ⚙ and ✕ capsule inside top-right corner (click-only; drag via Space + drag anywhere)
             var pill = CreateInlineFloatingCapsule(tile, card);
             System.Windows.Controls.Panel.SetZIndex(pill, 200);
             outerGrid.Children.Add(pill);
             _openModeOnlyChrome.Add(pill);
 
-            AttachCardDragHandler(card, card, tile);
+            // Full 8-direction window-like mouse resizing along all 4 edges & 4 corners
+            AttachWindowResizeHandles(outerGrid, card, tile);
         }
-
-        // Full 8-direction window-like mouse resizing along the thin outer frame
-        AttachWindowResizeHandles(outerGrid, card, tile);
 
         card.Child = outerGrid;
         return card;
@@ -1538,13 +1690,12 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         {
             HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 6, 6, 0),
+            Margin = new Thickness(0, 9, 12, 0),
             CornerRadius = new CornerRadius(10),
             BorderThickness = new Thickness(1),
             Padding = new Thickness(3, 2, 3, 2),
             Opacity = 0.38,
-            Cursor = System.Windows.Input.Cursors.SizeAll,
-            ToolTip = "⚙ Настройки | ✕ Закрыть | Потяните, чтобы переместить"
+            ToolTip = "⚙ Настройки | ✕ Закрыть (перемещение: Пробел + перетаскивание)"
         };
         pill.SetResourceReference(BackgroundProperty, "Overlay.Surface.Base");
         pill.SetResourceReference(BorderBrushProperty, "Overlay.Border.Subtle");
@@ -1587,7 +1738,6 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         stack.Children.Add(btnClose);
         pill.Child = stack;
 
-        AttachCardDragHandler(pill, card, tile);
         return pill;
     }
 
@@ -1649,6 +1799,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         _activeBubble = bubble;
         bubble.Show();
+        RaiseTopChrome();
     }
 
     private void DetachGridTileToBoard(TileItem tile, Border card, double startLeft, double startTop)
@@ -1700,98 +1851,156 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         SyncDockedWindows(force: false);
     }
 
-    private void AttachCardDragHandler(FrameworkElement dragSurface, Border card, TileItem tile)
+    private bool TryStartSpaceDrag(int screenX, int screenY)
     {
-        bool pointerDown = false;
-        bool isDragging = false;
-        bool detachedDuringDrag = false;
-        System.Windows.Point dragStartCanvas = default;
-        double startLeft = 0, startTop = 0;
+        if (!_isOpen || _isShuttingDown || _isRecordingHotkey || _activeModalDialogCount > 0)
+            return false;
 
-        dragSurface.MouseLeftButtonDown += (_, e) =>
+        if (_dockBarWindow.ContainsScreenPoint(screenX, screenY))
+            return false;
+
+        if (_activeBubble != null && _activeBubble.IsVisible)
         {
-            if (e.OriginalSource is DependencyObject dep && IsInteractiveControl(dep))
-                return;
-
-            pointerDown = true;
-            isDragging = false;
-            detachedDuringDrag = false;
-            dragStartCanvas = e.GetPosition(FreeBoardCanvas);
-
-            if (tile.IsFreePositioned)
+            try
             {
-                startLeft = tile.FreeX;
-                startTop = tile.FreeY;
+                var btl = _activeBubble.PointToScreen(new System.Windows.Point(0, 0));
+                var bbr = _activeBubble.PointToScreen(new System.Windows.Point(_activeBubble.ActualWidth, _activeBubble.ActualHeight));
+                if (screenX >= btl.X && screenX <= bbr.X && screenY >= btl.Y && screenY <= bbr.Y)
+                    return false;
             }
-            else
-            {
-                var pt = card.TranslatePoint(new System.Windows.Point(0, 0), FreeBoardCanvas);
-                startLeft = pt.X;
-                startTop = pt.Y;
-            }
+            catch { }
+        }
 
-            System.Windows.Controls.Panel.SetZIndex(card, ++_zCounter);
-            dragSurface.CaptureMouse();
-            e.Handled = true;
-        };
+        // Hit-test tiles from front-most to back-most (free canvas sits above grid)
+        var candidates = ActiveBoardModel.Tiles
+            .Where(t => _tileCards.ContainsKey(t.Id))
+            .OrderByDescending(t => t.IsFreePositioned ? 1 : 0)
+            .ThenByDescending(t => System.Windows.Controls.Panel.GetZIndex(_tileCards[t.Id]))
+            .ToList();
 
-        dragSurface.MouseMove += (_, e) =>
+        foreach (var tile in candidates)
         {
-            if (!pointerDown) return;
+            var card = _tileCards[tile.Id];
+            if (!card.IsVisible || card.ActualWidth <= 4 || card.ActualHeight <= 4)
+                continue;
 
-            var cur = e.GetPosition(FreeBoardCanvas);
-            double dx = cur.X - dragStartCanvas.X;
-            double dy = cur.Y - dragStartCanvas.Y;
-
-            if (!isDragging)
+            try
             {
-                if (Math.Abs(dx) < 5 && Math.Abs(dy) < 5)
-                    return;
+                var tl = card.PointToScreen(new System.Windows.Point(0, 0));
+                var br = card.PointToScreen(new System.Windows.Point(card.ActualWidth, card.ActualHeight));
 
-                isDragging = true;
-                CloseActiveBubble();
-
-                if (!tile.IsFreePositioned)
+                if (screenX >= tl.X && screenX <= br.X && screenY >= tl.Y && screenY <= br.Y)
                 {
-                    detachedDuringDrag = true;
-                    DetachGridTileToBoard(tile, card, startLeft, startTop);
+                    _spaceDragTile = tile;
+                    _spaceDragCard = card;
+                    _spaceDragStartMouseX = screenX;
+                    _spaceDragStartMouseY = screenY;
+                    _spaceDragHasMoved = false;
+                    _spaceDragDetachedFromGrid = false;
+
+                    if (tile.IsFreePositioned)
+                    {
+                        _spaceDragStartLeft = tile.FreeX;
+                        _spaceDragStartTop = tile.FreeY;
+                    }
+                    else
+                    {
+                        var pt = card.TranslatePoint(new System.Windows.Point(0, 0), FreeBoardCanvas);
+                        _spaceDragStartLeft = pt.X;
+                        _spaceDragStartTop = pt.Y;
+                    }
+
+                    _spaceDragOrigBorderBrush = card.BorderBrush;
+                    _spaceDragOrigBorderThickness = card.BorderThickness;
+
+                    Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+                    {
+                        if (_spaceDragCard != card) return;
+                        CloseActiveBubble();
+                        if (_activeHubTab != null) CloseHubDrawer();
+                        System.Windows.Controls.Panel.SetZIndex(card, ++_zCounter);
+                        card.SetResourceReference(Border.BorderBrushProperty, "Overlay.Accent.Glow");
+                        card.BorderThickness = new Thickness(2);
+                        if (_floatingControls.TryGetValue(tile.Id, out var fc))
+                            fc.SetDragHighlight(true);
+                        RaiseTopChrome();
+                    });
+
+                    return true;
                 }
             }
+            catch { }
+        }
 
-            ApplyTileDragMove(tile, card, startLeft + dx, startTop + dy);
-        };
-
-        dragSurface.MouseLeftButtonUp += (_, e) =>
-        {
-            if (!pointerDown) return;
-            pointerDown = false;
-            dragSurface.ReleaseMouseCapture();
-
-            if (isDragging)
-            {
-                isDragging = false;
-                ConfigService.Save(_config);
-                if (detachedDuringDrag)
-                    RebuildGridUi();
-                else
-                    Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SyncDockedWindows(force: true));
-            }
-            e.Handled = true;
-        };
+        return false;
     }
 
-    private static bool IsInteractiveControl(DependencyObject? dep)
+    private void OnSpaceDragMove(int screenX, int screenY)
     {
-        while (dep != null)
+        var tile = _spaceDragTile;
+        var card = _spaceDragCard;
+        if (tile == null || card == null) return;
+
+        int dxPx = screenX - _spaceDragStartMouseX;
+        int dyPx = screenY - _spaceDragStartMouseY;
+
+        if (!_spaceDragHasMoved)
         {
-            if (dep is System.Windows.Controls.Primitives.ButtonBase
-                or System.Windows.Controls.Primitives.TextBoxBase
-                or Slider
-                or Thumb)
-                return true;
-            dep = VisualTreeHelper.GetParent(dep);
+            if (Math.Abs(dxPx) < 4 && Math.Abs(dyPx) < 4)
+                return;
+
+            _spaceDragHasMoved = true;
+
+            if (!tile.IsFreePositioned)
+            {
+                _spaceDragDetachedFromGrid = true;
+                DetachGridTileToBoard(tile, card, _spaceDragStartLeft, _spaceDragStartTop);
+            }
         }
-        return false;
+
+        var src = PresentationSource.FromVisual(this);
+        double dpiX = src?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+        double dpiY = src?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
+        ApplyTileDragMove(tile, card, _spaceDragStartLeft + dxPx / dpiX, _spaceDragStartTop + dyPx / dpiY);
+    }
+
+    private void OnSpaceDragEnd()
+    {
+        var tile = _spaceDragTile;
+        var card = _spaceDragCard;
+        bool moved = _spaceDragHasMoved;
+        bool detached = _spaceDragDetachedFromGrid;
+        var origBrush = _spaceDragOrigBorderBrush;
+        var origThickness = _spaceDragOrigBorderThickness;
+
+        _spaceDragTile = null;
+        _spaceDragCard = null;
+        _spaceDragHasMoved = false;
+        _spaceDragDetachedFromGrid = false;
+
+        if (tile == null || card == null) return;
+
+        card.BorderBrush = origBrush;
+        card.BorderThickness = origThickness;
+        if (_floatingControls.TryGetValue(tile.Id, out var fc))
+            fc.SetDragHighlight(false);
+
+        if (moved)
+        {
+            ConfigService.Save(_config);
+            if (detached)
+                RebuildGridUi();
+            else
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+                {
+                    SyncDockedWindows(force: true);
+                    RaiseTopChrome();
+                });
+        }
+        else
+        {
+            RaiseTopChrome();
+        }
     }
 
     private UIElement CreatePluginWidgetContent(TileItem tile)
@@ -1906,26 +2115,182 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         }
     }
 
-    private void AttachWindowResizeHandles(Grid outerGrid, Border card, TileItem tile)
+    private sealed class TileResizeSession
     {
-        AddResizeEdge(outerGrid, card, tile, left: true, right: false, top: false, bottom: false);
-        AddResizeEdge(outerGrid, card, tile, left: false, right: true, top: false, bottom: false);
-        AddResizeEdge(outerGrid, card, tile, left: false, right: false, top: true, bottom: false);
-        AddResizeEdge(outerGrid, card, tile, left: false, right: false, top: false, bottom: true);
-
-        AddResizeEdge(outerGrid, card, tile, left: true, right: false, top: true, bottom: false);
-        AddResizeEdge(outerGrid, card, tile, left: false, right: true, top: true, bottom: false);
-        AddResizeEdge(outerGrid, card, tile, left: true, right: false, top: false, bottom: true);
-        AddResizeEdge(outerGrid, card, tile, left: false, right: true, top: false, bottom: true);
+        public required TileItem Tile { get; init; }
+        public required Border Card { get; init; }
+        public double StartLeft { get; init; }
+        public double StartTop { get; init; }
+        public double StartWidth { get; init; }
+        public double StartHeight { get; init; }
+        public bool DetachedDuringResize { get; init; }
     }
 
-    private void AddResizeEdge(
-        Grid outerGrid, Border card, TileItem tile,
-        bool left, bool right, bool top, bool bottom)
+    private TileResizeSession BeginTileResize(TileItem tile, Border card, TileResizeEdges edges)
     {
+        CloseActiveBubble();
+        if (_activeHubTab != null) CloseHubDrawer();
+        System.Windows.Controls.Panel.SetZIndex(card, ++_zCounter);
+
+        double startWidth = Math.Max(120, Math.Round(card.ActualWidth));
+        double startHeight = Math.Max(90, Math.Round(card.ActualHeight));
+        double startLeft, startTop;
+
+        if (tile.IsFreePositioned)
+        {
+            startLeft = tile.FreeX;
+            startTop = tile.FreeY;
+        }
+        else
+        {
+            var pt = card.TranslatePoint(new System.Windows.Point(0, 0), FreeBoardCanvas);
+            startLeft = Math.Round(pt.X);
+            startTop = Math.Round(pt.Y);
+        }
+
+        bool detached = false;
+        if ((edges.HasFlag(TileResizeEdges.Left) || edges.HasFlag(TileResizeEdges.Top)) && !tile.IsFreePositioned)
+        {
+            detached = true;
+            DetachGridTileToBoard(tile, card, startLeft, startTop);
+        }
+        else
+        {
+            if (!tile.CustomWidth.HasValue) tile.CustomWidth = startWidth;
+            if (!tile.CustomHeight.HasValue) tile.CustomHeight = startHeight;
+            ApplyTileCustomSize(card, tile);
+        }
+
+        RaiseTopChrome();
+
+        return new TileResizeSession
+        {
+            Tile = tile,
+            Card = card,
+            StartLeft = startLeft,
+            StartTop = startTop,
+            StartWidth = startWidth,
+            StartHeight = startHeight,
+            DetachedDuringResize = detached
+        };
+    }
+
+    private void UpdateTileResize(TileResizeSession session, TileResizeEdges edges, double dx, double dy)
+    {
+        const double minW = 120;
+        const double minH = 90;
+        var tile = session.Tile;
+        var card = session.Card;
+
+        bool left = edges.HasFlag(TileResizeEdges.Left);
+        bool right = edges.HasFlag(TileResizeEdges.Right);
+        bool top = edges.HasFlag(TileResizeEdges.Top);
+        bool bottom = edges.HasFlag(TileResizeEdges.Bottom);
+
+        bool anchored = ActiveBoardModel.IsTileAnchored(tile);
+        double boardW = Math.Max(320, FreeBoardCanvas.ActualWidth);
+        double boardH = Math.Max(220, FreeBoardCanvas.ActualHeight);
+        double maxW = anchored ? boardW : boardW * 1.5;
+        double maxH = anchored ? boardH : boardH * 1.5;
+
+        double proposedW = tile.CustomWidth ?? session.StartWidth;
+        double proposedH = tile.CustomHeight ?? session.StartHeight;
+        double proposedLeft = tile.FreeX;
+        double proposedTop = tile.FreeY;
+
+        if (right)
+        {
+            double limitW = anchored && tile.IsFreePositioned ? Math.Max(minW, boardW - session.StartLeft) : maxW;
+            proposedW = Math.Clamp(session.StartWidth + dx, minW, limitW);
+        }
+        else if (left)
+        {
+            double rightEdge = session.StartLeft + session.StartWidth;
+            double minLeft = anchored ? 0 : -(maxW - 60);
+            proposedLeft = Math.Clamp(session.StartLeft + dx, minLeft, rightEdge - minW);
+            proposedW = Math.Clamp(rightEdge - proposedLeft, minW, maxW);
+        }
+
+        if (bottom)
+        {
+            double limitH = anchored && tile.IsFreePositioned ? Math.Max(minH, boardH - session.StartTop) : maxH;
+            proposedH = Math.Clamp(session.StartHeight + dy, minH, limitH);
+        }
+        else if (top)
+        {
+            double bottomEdge = session.StartTop + session.StartHeight;
+            double minTop = anchored ? 0 : -(maxH - 40);
+            proposedTop = Math.Clamp(session.StartTop + dy, minTop, bottomEdge - minH);
+            proposedH = Math.Clamp(bottomEdge - proposedTop, minH, maxH);
+        }
+
+        if (PluginManager.Hooks.TileResizing.HasSubscribers)
+        {
+            var ctx = new TileResizeContext
+            {
+                Tile = BuildTileSnapshot(tile),
+                ProposedWidth = proposedW,
+                ProposedHeight = proposedH,
+                IsShiftPressed = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)
+            };
+            PluginManager.Hooks.TileResizing.Invoke(ctx);
+            if (ctx.Cancel) return;
+            proposedW = Math.Clamp(ctx.ProposedWidth, minW, maxW);
+            proposedH = Math.Clamp(ctx.ProposedHeight, minH, maxH);
+        }
+
+        tile.CustomWidth = Math.Round(proposedW);
+        tile.CustomHeight = Math.Round(proposedH);
+        if (left)
+        {
+            tile.FreeX = Math.Round(proposedLeft);
+            Canvas.SetLeft(card, tile.FreeX);
+        }
+        if (top)
+        {
+            tile.FreeY = Math.Round(proposedTop);
+            Canvas.SetTop(card, tile.FreeY);
+        }
+
+        ApplyTileCustomSize(card, tile);
+        SyncDockedWindows(force: false);
+    }
+
+    private void EndTileResize(TileResizeSession session)
+    {
+        ConfigService.Save(_config);
+        if (session.DetachedDuringResize)
+            RebuildGridUi();
+        else
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                SyncDockedWindows(force: true);
+                RaiseTopChrome();
+            });
+    }
+
+    private void AttachWindowResizeHandles(Grid outerGrid, Border card, TileItem tile)
+    {
+        AddResizeEdge(outerGrid, card, tile, TileResizeEdges.Left);
+        AddResizeEdge(outerGrid, card, tile, TileResizeEdges.Right);
+        AddResizeEdge(outerGrid, card, tile, TileResizeEdges.Top);
+        AddResizeEdge(outerGrid, card, tile, TileResizeEdges.Bottom);
+
+        AddResizeEdge(outerGrid, card, tile, TileResizeEdges.Left | TileResizeEdges.Top);
+        AddResizeEdge(outerGrid, card, tile, TileResizeEdges.Right | TileResizeEdges.Top);
+        AddResizeEdge(outerGrid, card, tile, TileResizeEdges.Left | TileResizeEdges.Bottom);
+        AddResizeEdge(outerGrid, card, tile, TileResizeEdges.Right | TileResizeEdges.Bottom);
+    }
+
+    private void AddResizeEdge(Grid outerGrid, Border card, TileItem tile, TileResizeEdges edges)
+    {
+        bool left = edges.HasFlag(TileResizeEdges.Left);
+        bool right = edges.HasFlag(TileResizeEdges.Right);
+        bool top = edges.HasFlag(TileResizeEdges.Top);
+        bool bottom = edges.HasFlag(TileResizeEdges.Bottom);
         bool isCorner = (left || right) && (top || bottom);
-        const double edgeThickness = 5;
-        const double cornerSize = 12;
+        const double edgeThickness = 7;
+        const double cornerSize = 14;
 
         var cursor = (left, right, top, bottom) switch
         {
@@ -1959,133 +2324,70 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         template.VisualTree = gridFactory;
         thumb.Template = template;
 
-        bool detachedDuringResize = false;
+        // Subtle glowing accent bar matching docked window resize handles
+        var glowBar = new Border
+        {
+            IsHitTestVisible = false,
+            Opacity = 0.0,
+            CornerRadius = new CornerRadius(isCorner ? 3 : 1.5),
+            HorizontalAlignment = left ? System.Windows.HorizontalAlignment.Left
+                                : right ? System.Windows.HorizontalAlignment.Right
+                                : System.Windows.HorizontalAlignment.Stretch,
+            VerticalAlignment = top ? VerticalAlignment.Top
+                              : bottom ? VerticalAlignment.Bottom
+                              : VerticalAlignment.Stretch,
+            Width = isCorner ? 9 : ((left || right) ? 2.5 : double.NaN),
+            Height = isCorner ? 9 : ((top || bottom) ? 2.5 : double.NaN),
+            Margin = isCorner ? new Thickness(2) : ((left || right) ? new Thickness(1, 4, 1, 4) : new Thickness(4, 1, 4, 1))
+        };
+        if (isCorner)
+        {
+            glowBar.BorderThickness = new Thickness(left ? 2.5 : 0, top ? 2.5 : 0, right ? 2.5 : 0, bottom ? 2.5 : 0);
+            glowBar.SetResourceReference(Border.BorderBrushProperty, "Overlay.Accent.Glow");
+        }
+        else
+        {
+            glowBar.SetResourceReference(Border.BackgroundProperty, "Overlay.Accent.Glow");
+        }
+
+        TileResizeSession? session = null;
         System.Windows.Point startMouse = default;
-        double startLeft = 0, startTop = 0, startWidth = 0, startHeight = 0;
+
+        thumb.MouseEnter += (_, _) => glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.8, TimeSpan.FromMilliseconds(110)));
+        thumb.MouseLeave += (_, _) =>
+        {
+            if (session == null)
+                glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(150)));
+        };
 
         thumb.DragStarted += (_, _) =>
         {
-            CloseActiveBubble();
-            detachedDuringResize = false;
-            System.Windows.Controls.Panel.SetZIndex(card, ++_zCounter);
-
             startMouse = Mouse.GetPosition(FreeBoardCanvas);
-            startWidth = Math.Max(120, Math.Round(card.ActualWidth));
-            startHeight = Math.Max(90, Math.Round(card.ActualHeight));
-
-            if (tile.IsFreePositioned)
-            {
-                startLeft = tile.FreeX;
-                startTop = tile.FreeY;
-            }
-            else
-            {
-                var pt = card.TranslatePoint(new System.Windows.Point(0, 0), FreeBoardCanvas);
-                startLeft = Math.Round(pt.X);
-                startTop = Math.Round(pt.Y);
-            }
-
-            if ((left || top) && !tile.IsFreePositioned)
-            {
-                detachedDuringResize = true;
-                DetachGridTileToBoard(tile, card, startLeft, startTop);
-            }
-            else
-            {
-                if (!tile.CustomWidth.HasValue) tile.CustomWidth = startWidth;
-                if (!tile.CustomHeight.HasValue) tile.CustomHeight = startHeight;
-                ApplyTileCustomSize(card, tile);
-            }
+            session = BeginTileResize(tile, card, edges);
         };
 
         thumb.DragDelta += (_, _) =>
         {
-            const double minW = 120;
-            const double minH = 90;
-            bool anchored = ActiveBoardModel.IsTileAnchored(tile);
-            double boardW = Math.Max(320, FreeBoardCanvas.ActualWidth);
-            double boardH = Math.Max(220, FreeBoardCanvas.ActualHeight);
-            double maxW = anchored ? boardW : boardW * 1.5;
-            double maxH = anchored ? boardH : boardH * 1.5;
-
+            if (session == null) return;
             var curMouse = Mouse.GetPosition(FreeBoardCanvas);
-            double dx = curMouse.X - startMouse.X;
-            double dy = curMouse.Y - startMouse.Y;
-
-            double proposedW = tile.CustomWidth ?? startWidth;
-            double proposedH = tile.CustomHeight ?? startHeight;
-            double proposedLeft = tile.FreeX;
-            double proposedTop = tile.FreeY;
-
-            if (right)
-            {
-                double limitW = anchored && tile.IsFreePositioned ? Math.Max(minW, boardW - startLeft) : maxW;
-                proposedW = Math.Clamp(startWidth + dx, minW, limitW);
-            }
-            else if (left)
-            {
-                double rightEdge = startLeft + startWidth;
-                double minLeft = anchored ? 0 : -(maxW - 60);
-                proposedLeft = Math.Clamp(startLeft + dx, minLeft, rightEdge - minW);
-                proposedW = Math.Clamp(rightEdge - proposedLeft, minW, maxW);
-            }
-
-            if (bottom)
-            {
-                double limitH = anchored && tile.IsFreePositioned ? Math.Max(minH, boardH - startTop) : maxH;
-                proposedH = Math.Clamp(startHeight + dy, minH, limitH);
-            }
-            else if (top)
-            {
-                double bottomEdge = startTop + startHeight;
-                double minTop = anchored ? 0 : -(maxH - 40);
-                proposedTop = Math.Clamp(startTop + dy, minTop, bottomEdge - minH);
-                proposedH = Math.Clamp(bottomEdge - proposedTop, minH, maxH);
-            }
-
-            if (PluginManager.Hooks.TileResizing.HasSubscribers)
-            {
-                var ctx = new TileResizeContext
-                {
-                    Tile = BuildTileSnapshot(tile),
-                    ProposedWidth = proposedW,
-                    ProposedHeight = proposedH,
-                    IsShiftPressed = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)
-                };
-                PluginManager.Hooks.TileResizing.Invoke(ctx);
-                if (ctx.Cancel) return;
-                proposedW = Math.Clamp(ctx.ProposedWidth, minW, maxW);
-                proposedH = Math.Clamp(ctx.ProposedHeight, minH, maxH);
-            }
-
-            tile.CustomWidth = Math.Round(proposedW);
-            tile.CustomHeight = Math.Round(proposedH);
-            if (left)
-            {
-                tile.FreeX = Math.Round(proposedLeft);
-                Canvas.SetLeft(card, tile.FreeX);
-            }
-            if (top)
-            {
-                tile.FreeY = Math.Round(proposedTop);
-                Canvas.SetTop(card, tile.FreeY);
-            }
-
-            ApplyTileCustomSize(card, tile);
-            SyncDockedWindows(force: false);
+            UpdateTileResize(session, edges, curMouse.X - startMouse.X, curMouse.Y - startMouse.Y);
         };
 
         thumb.DragCompleted += (_, _) =>
         {
-            ConfigService.Save(_config);
-            if (detachedDuringResize)
-                RebuildGridUi();
-            else
-                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SyncDockedWindows(force: true));
+            if (session == null) return;
+            var s = session;
+            session = null;
+            if (!thumb.IsMouseOver)
+                glowBar.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(150)));
+            EndTileResize(s);
         };
 
-        System.Windows.Controls.Panel.SetZIndex(thumb, isCorner ? 120 : 110);
+        System.Windows.Controls.Panel.SetZIndex(glowBar, isCorner ? 145 : 140);
+        System.Windows.Controls.Panel.SetZIndex(thumb, isCorner ? 160 : 150);
+        outerGrid.Children.Add(glowBar);
         outerGrid.Children.Add(thumb);
+        _openModeOnlyChrome.Add(glowBar);
         _openModeOnlyChrome.Add(thumb);
     }
 
@@ -2148,7 +2450,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             Owner = this
         };
 
-        if (picker.ShowDialog() != true || picker.SelectedWindow == null) return;
+        if (ShowTopModalDialog(picker) != true || picker.SelectedWindow == null) return;
 
         var win = picker.SelectedWindow;
         if (!_dockManager.DockWindow(ActiveBoardModel.Id, tile.Id, win.Handle, win.ProcessName, win.Title))
@@ -2221,7 +2523,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             Owner = this
         };
 
-        if (picker.ShowDialog() != true || picker.SelectedKind == null)
+        if (ShowTopModalDialog(picker) != true || picker.SelectedKind == null)
             return null;
 
         var kind = picker.SelectedKind.Value;
@@ -2332,14 +2634,33 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         _dockManager.SyncAll(_isOpen, globalOp, rects, perTileOpacities, perTileVis, force);
 
-        // Keep each docked window's full-width top drag strip + ⚙/✕ capsule positioned cleanly ON TOP!
+        // Keep each docked window's full-perimeter resize frame + ⚙/✕ capsule positioned cleanly around the cell
+        var topBarrier = (_isOpen && _dockBarWindow.IsVisible) ? _dockBarWindow.Hwnd : IntPtr.Zero;
         foreach (var (tileId, fc) in _floatingControls)
         {
-            if (_isOpen && rects.TryGetValue(tileId, out var r))
-                fc.UpdatePositionTopBar(r.Left, r.Top, r.Width);
+            if (_isOpen && _tileCards.TryGetValue(tileId, out var card) && card.ActualWidth > 4 && card.ActualHeight > 4)
+            {
+                try
+                {
+                    var tl = card.PointToScreen(new System.Windows.Point(0, 0));
+                    var br = card.PointToScreen(new System.Windows.Point(card.ActualWidth, card.ActualHeight));
+                    fc.UpdateFrameBounds(
+                        (int)Math.Round(tl.X),
+                        (int)Math.Round(tl.Y),
+                        (int)Math.Round(br.X - tl.X),
+                        (int)Math.Round(br.Y - tl.Y),
+                        topBarrier);
+                }
+                catch { }
+            }
             else
+            {
                 fc.HideControls();
+            }
         }
+
+        if (_isOpen)
+            RaiseTopChrome();
     }
 
     #endregion
@@ -2352,7 +2673,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         CloseHubDrawer(immediate: true);
         CloseActiveBubble();
         var win = new PluginManagerWindow(PluginManager) { Owner = this };
-        win.ShowDialog();
+        ShowTopModalDialog(win);
         UpdatePluginsSummary();
     }
 
@@ -2475,7 +2796,9 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         StatusHintText.Text = _isRecordingHotkey ? "Нажмите модификатор + клавишу (Esc — отмена)" : string.Empty;
     }
 
-    private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e) => HandleOverlayPreviewKeyDown(e);
+
+    internal void HandleOverlayPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
     {
         if (!_isRecordingHotkey)
         {
@@ -2483,6 +2806,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             {
                 if (_activeBubble != null) { CloseActiveBubble(); e.Handled = true; }
                 else if (_activeHubTab != null) { CloseHubDrawer(); e.Handled = true; }
+            }
+            else if (e.Key == Key.Space && Keyboard.FocusedElement is not System.Windows.Controls.Primitives.TextBoxBase)
+            {
+                // Prevent holding Space to drag a cell from accidentally clicking a previously focused WPF button
+                e.Handled = true;
             }
             return;
         }
@@ -2593,6 +2921,33 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         else
             Close();
     }
+
+    // Internal event forwarders used by the dedicated always-on-top DockBarWindow
+    internal void HandleTabBtnClick(object sender, RoutedEventArgs e) => TabBtn_Click(sender, e);
+    internal void HandleBtnAddStickerClick(object sender, RoutedEventArgs e) => BtnAddSticker_Click(sender, e);
+    internal void HandleBtnPinDockBarClick(object sender, RoutedEventArgs e) => BtnPinDockBar_Click(sender, e);
+    internal void HandleBtnHideClick(object sender, RoutedEventArgs e) => BtnHide_Click(sender, e);
+    internal void HandleBtnExitClick(object sender, RoutedEventArgs e) => BtnExit_Click(sender, e);
+    internal void HandleBtnNewBoardClick(object sender, RoutedEventArgs e) => BtnNewBoard_Click(sender, e);
+    internal void HandleBtnRenameBoardClick(object sender, RoutedEventArgs e) => BtnRenameBoard_Click(sender, e);
+    internal void HandleBtnDeleteBoardClick(object sender, RoutedEventArgs e) => BtnDeleteBoard_Click(sender, e);
+    internal void HandleBtnToggleBoardModeClick(object sender, RoutedEventArgs e) => BtnToggleBoardMode_Click(sender, e);
+    internal void HandleGridSizeBoxKeyDown(object sender, System.Windows.Input.KeyEventArgs e) => GridSizeBox_KeyDown(sender, e);
+    internal void HandleBtnApplyGridSizeClick(object sender, RoutedEventArgs e) => BtnApplyGridSize_Click(sender, e);
+    internal void HandleBtnResetGridClick(object sender, RoutedEventArgs e) => BtnResetGrid_Click(sender, e);
+    internal void HandleBtnAnchorDefaultClick(object sender, RoutedEventArgs e) => BtnAnchorDefault_Click(sender, e);
+    internal void HandleBtnBringAllInScreenClick(object sender, RoutedEventArgs e) => BtnBringAllInScreen_Click(sender, e);
+    internal void HandleHiddenOpacitySliderValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => HiddenOpacitySlider_ValueChanged(sender, e);
+    internal void HandleBtnHotkeyClick(object sender, RoutedEventArgs e) => BtnHotkey_Click(sender, e);
+    internal void HandleMonitorComboSelectionChanged(object sender, SelectionChangedEventArgs e) => MonitorCombo_SelectionChanged(sender, e);
+    internal void HandleDockEdgeComboSelectionChanged(object sender, SelectionChangedEventArgs e) => DockEdgeCombo_SelectionChanged(sender, e);
+    internal void HandleChkAutoHideBarChanged(object sender, RoutedEventArgs e) => ChkAutoHideBar_Changed(sender, e);
+    internal void HandleChkShowBackdropDotsChanged(object sender, RoutedEventArgs e) => ChkShowBackdropDots_Changed(sender, e);
+    internal void HandleBtnNotifyAlwaysClick(object sender, RoutedEventArgs e) => BtnNotifyAlways_Click(sender, e);
+    internal void HandleBtnNotifyOverlayOnlyClick(object sender, RoutedEventArgs e) => BtnNotifyOverlayOnly_Click(sender, e);
+    internal void HandleBtnTestNotificationClick(object sender, RoutedEventArgs e) => BtnTestNotification_Click(sender, e);
+    internal void HandleBtnPluginsClick(object sender, RoutedEventArgs e) => BtnPlugins_Click(sender, e);
+    internal void HandleBtnQuickResetPluginsClick(object sender, RoutedEventArgs e) => BtnQuickResetPlugins_Click(sender, e);
 
     #endregion
 
@@ -2744,9 +3099,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         _watchdogTimer.Stop();
         _edgeSensorTimer.Stop();
+        _globalInputHook.Dispose();
 
         CloseActiveBubble();
         DisposeAllFloatingControls();
+        try { _dockBarWindow.Close(); } catch { }
         try { _toastWindow.Close(); } catch { }
 
         if (_hwnd != IntPtr.Zero)

@@ -8,12 +8,43 @@ namespace GridOverlay;
 
 public partial class App : System.Windows.Application
 {
+    private const string SingleInstanceMutexName = @"Local\GridOverlay_SingleInstance_Mutex_v2";
+    private const string ActivateInstanceEventName = @"Local\GridOverlay_ActivateExisting_Event_v2";
+
+    private Mutex? _singleInstanceMutex;
+    private bool _ownsSingleInstanceMutex;
+    private EventWaitHandle? _activateInstanceEvent;
+    private ManualResetEvent? _shutdownSignalEvent;
+
     private OverlayWindow? _overlayWindow;
     private WinForms.NotifyIcon? _trayIcon;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        _singleInstanceMutex = new Mutex(initiallyOwned: true, name: SingleInstanceMutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            // Another instance is already running: wake it up and exit immediately
+            try
+            {
+                if (EventWaitHandle.TryOpenExisting(ActivateInstanceEventName, out var existingEvent))
+                {
+                    using (existingEvent)
+                        existingEvent.Set();
+                }
+            }
+            catch { }
+
+            _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
+            Shutdown(0);
+            return;
+        }
+
+        _ownsSingleInstanceMutex = true;
+        StartSingleInstanceListener();
 
         DispatcherUnhandledException += (_, _) => _overlayWindow?.ShutdownCleanly();
         AppDomain.CurrentDomain.UnhandledException += (_, _) => _overlayWindow?.ShutdownCleanly();
@@ -26,6 +57,78 @@ public partial class App : System.Windows.Application
         _overlayWindow.Show();
 
         SetupTrayIcon();
+    }
+
+    private void StartSingleInstanceListener()
+    {
+        try
+        {
+            _activateInstanceEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateInstanceEventName);
+            _shutdownSignalEvent = new ManualResetEvent(false);
+
+            var listenerThread = new Thread(() =>
+            {
+                var handles = new WaitHandle[] { _activateInstanceEvent, _shutdownSignalEvent };
+                while (true)
+                {
+                    int signaled;
+                    try
+                    {
+                        signaled = WaitHandle.WaitAny(handles);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+
+                    if (signaled == 1)
+                        break;
+
+                    if (signaled == 0)
+                    {
+                        try
+                        {
+                            Dispatcher.BeginInvoke(() =>
+                            {
+                                if (_overlayWindow == null) return;
+                                _overlayWindow.SetOverlayOpen(true);
+                                _overlayWindow.ShowNotification(
+                                    "GridOverlay уже запущен",
+                                    "Активирован текущий экземпляр приложения",
+                                    "ℹ");
+                            });
+                        }
+                        catch { }
+                    }
+                }
+            })
+            {
+                Name = "GridOverlay.SingleInstanceListener",
+                IsBackground = true
+            };
+            listenerThread.Start();
+        }
+        catch { }
+    }
+
+    private void ReleaseSingleInstanceResources()
+    {
+        try { _shutdownSignalEvent?.Set(); } catch { }
+        try { _activateInstanceEvent?.Dispose(); } catch { }
+        try { _shutdownSignalEvent?.Dispose(); } catch { }
+        _activateInstanceEvent = null;
+        _shutdownSignalEvent = null;
+
+        if (_singleInstanceMutex != null)
+        {
+            if (_ownsSingleInstanceMutex)
+            {
+                try { _singleInstanceMutex.ReleaseMutex(); } catch { }
+                _ownsSingleInstanceMutex = false;
+            }
+            try { _singleInstanceMutex.Dispose(); } catch { }
+            _singleInstanceMutex = null;
+        }
     }
 
     private void SetupTrayIcon()
@@ -80,6 +183,7 @@ public partial class App : System.Windows.Application
             _trayIcon.Dispose();
             _trayIcon = null;
         }
+        ReleaseSingleInstanceResources();
         Shutdown();
     }
 
@@ -104,6 +208,7 @@ public partial class App : System.Windows.Application
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
         }
+        ReleaseSingleInstanceResources();
         base.OnExit(e);
     }
 }

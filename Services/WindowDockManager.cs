@@ -35,15 +35,21 @@ public class WindowDockManager : IDisposable
         public bool OriginallyHadCaption { get; init; }
 
         public bool IsNativeResizeLocked { get; set; }
+        public bool IsSystemMenuLocked { get; set; }
+        public uint OrigMoveMenuState { get; set; }
+        public uint OrigSizeMenuState { get; set; }
+        public uint OrigMaximizeMenuState { get; set; }
+        public bool IsRegionClipped { get; set; }
+        public bool HasCachedShadows { get; set; }
+        public int ShadowLeft { get; set; }
+        public int ShadowTop { get; set; }
+        public int ShadowRight { get; set; }
+        public int ShadowBottom { get; set; }
         public bool IsDirectLayeredApplied { get; set; }
         public bool IsParkedAntiOcclusion { get; set; }
         public bool IsParkedForInactiveBoard { get; set; }
         public bool IsScaledPreview { get; set; }
         public bool IsFullscreenConfined { get; set; }
-        public bool TemporarilyPoppedOut { get; set; }
-
-        public int DetectedMinWidth { get; set; }
-        public int DetectedMinHeight { get; set; }
 
         public Win32.RECT? LastTargetRect { get; set; }
         public bool? LastOverlayOpen { get; set; }
@@ -52,6 +58,9 @@ public class WindowDockManager : IDisposable
         public int CurrentTileHiddenOpacity { get; set; } = 35;
         public bool CurrentTileVisibleWhenHidden { get; set; } = true;
         public DateTime IgnoreEventsUntilUtc { get; set; } = DateTime.MinValue;
+        public DateTime LastNativeSnapUtc { get; set; } = DateTime.MinValue;
+        public int RapidResizeFightCount { get; set; }
+        public DateTime LastFightCheckUtc { get; set; } = DateTime.MinValue;
 
         public DwmThumbnailWindow? ThumbnailHost { get; set; }
     }
@@ -61,14 +70,23 @@ public class WindowDockManager : IDisposable
     private readonly Win32.WinEventDelegate _winEventCallback;
     private readonly IntPtr _locationHook;
     private readonly IntPtr _foregroundHook;
+    private readonly IntPtr _moveSizeHook;
 
     private HostHookPipeline? _hooks;
     private Func<string, TileSnapshot?>? _tileSnapshotProvider;
 
     private string _activeBoardId = string.Empty;
+    private IntPtr _topBarrierHwnd = IntPtr.Zero;
     private bool _isApplyingPos;
     private bool _currentOverlayOpen = true;
     private int _currentHiddenOpacity = 35;
+
+    public void SetTopBarrierHwnd(IntPtr hwnd) => _topBarrierHwnd = hwnd;
+
+    private IntPtr GetOpenModeInsertAfter() =>
+        (_currentOverlayOpen && _topBarrierHwnd != IntPtr.Zero && Win32.IsWindow(_topBarrierHwnd) && Win32.IsWindowVisible(_topBarrierHwnd))
+            ? _topBarrierHwnd
+            : Win32.HWND_TOPMOST;
 
     public event Action<string>? DockedWindowClosed;
     public event Action<string, bool>? ScaledPreviewStateChanged;
@@ -94,6 +112,15 @@ public class WindowDockManager : IDisposable
             0,
             0,
             Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS);
+
+        _moveSizeHook = Win32.SetWinEventHook(
+            Win32.EVENT_SYSTEM_MOVESIZESTART,
+            Win32.EVENT_SYSTEM_MOVESIZEEND,
+            IntPtr.Zero,
+            _winEventCallback,
+            0,
+            0,
+            Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS);
     }
 
     public void AttachPluginHooks(HostHookPipeline hooks, Func<string, TileSnapshot?> tileSnapshotProvider)
@@ -103,6 +130,22 @@ public class WindowDockManager : IDisposable
     }
 
     public HashSet<IntPtr> GetDockedHandles() => _docked.Values.Select(d => d.Handle).ToHashSet();
+
+    public IntPtr GetActiveDockedHandle(string tileId)
+    {
+        if (!_docked.TryGetValue(tileId, out var state)) return IntPtr.Zero;
+        if (state.BoardId != _activeBoardId || state.IsParkedForInactiveBoard)
+            return IntPtr.Zero;
+        if (state.IsScaledPreview)
+        {
+            return (state.ThumbnailHost != null && !state.ThumbnailHost.IsDisposed && state.ThumbnailHost.Visible)
+                ? state.ThumbnailHost.Handle
+                : IntPtr.Zero;
+        }
+        if (state.IsParkedAntiOcclusion)
+            return IntPtr.Zero;
+        return Win32.IsWindow(state.Handle) ? state.Handle : IntPtr.Zero;
+    }
 
     public bool IsDocked(string tileId) => _docked.ContainsKey(tileId);
 
@@ -187,6 +230,7 @@ public class WindowDockManager : IDisposable
         _docked[tileId] = state;
         _byHwnd[hwnd] = state;
         LockNativeWindowsResize(state);
+        RefreshShadowMargins(state);
         return true;
     }
 
@@ -205,8 +249,46 @@ public class WindowDockManager : IDisposable
         {
             if (_currentOverlayOpen && _byHwnd.TryGetValue(hwnd, out var activeState) && activeState.BoardId == _activeBoardId)
             {
-                // Immediately notify OverlayWindow to keep floating ⚙/✕ & top drag strip ABOVE the focused window!
+                // Immediately notify OverlayWindow to keep floating controls & top hub bar ABOVE the focused window!
                 DockedWindowActivated?.Invoke(activeState.TileId);
+
+                // Guard against apps that expand/reset their size on activation/focus!
+                if (!activeState.IsParkedForInactiveBoard && !activeState.IsParkedAntiOcclusion && activeState.LastTargetRect != null)
+                {
+                    EvaluateWindowBoundsAndFullscreen(activeState, fromHook: true);
+                    RunAfterDelay(55, () =>
+                    {
+                        if (Win32.IsWindow(activeState.Handle) && activeState.BoardId == _activeBoardId && !activeState.IsParkedForInactiveBoard)
+                            EvaluateWindowBoundsAndFullscreen(activeState, fromHook: false);
+                    });
+                }
+            }
+            return;
+        }
+
+        if (eventType is Win32.EVENT_SYSTEM_MOVESIZESTART or Win32.EVENT_SYSTEM_MOVESIZEEND)
+        {
+            if (_isApplyingPos || !_byHwnd.TryGetValue(hwnd, out var moveState))
+                return;
+            if (moveState.BoardId != _activeBoardId || moveState.IsParkedForInactiveBoard)
+                return;
+            if (moveState.LastTargetRect == null || !Win32.IsWindow(hwnd) || Win32.IsIconic(hwnd))
+                return;
+
+            if (eventType == Win32.EVENT_SYSTEM_MOVESIZESTART)
+            {
+                // Immediately abort native Windows move/resize modal loop so window cannot leave its cell!
+                Win32.PostMessage(hwnd, Win32.WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+                SnapDockedWindowToCell(moveState, forceCancelMode: true);
+                RunAfterDelay(25, () =>
+                {
+                    if (Win32.IsWindow(moveState.Handle) && moveState.BoardId == _activeBoardId)
+                        SnapDockedWindowToCell(moveState, forceCancelMode: true);
+                });
+            }
+            else
+            {
+                SnapDockedWindowToCell(moveState, forceCancelMode: false);
             }
             return;
         }
@@ -258,18 +340,18 @@ public class WindowDockManager : IDisposable
         if (isFullscreenNow)
         {
             bool outsideCell =
-                Math.Abs(curRect.Left - cellRect.Left) > 12 ||
-                Math.Abs(curRect.Top - cellRect.Top) > 12 ||
-                Math.Abs(curRect.Width - cellRect.Width) > 16 ||
-                Math.Abs(curRect.Height - cellRect.Height) > 16;
+                Math.Abs(curRect.Left - cellRect.Left) > 4 ||
+                Math.Abs(curRect.Top - cellRect.Top) > 4 ||
+                Math.Abs(curRect.Width - cellRect.Width) > 8 ||
+                Math.Abs(curRect.Height - cellRect.Height) > 8;
+            bool lostTopMost = (Win32.GetWindowLong(state.Handle, Win32.GWL_EXSTYLE) & Win32.WS_EX_TOPMOST) == 0;
 
             if (state.IsParkedAntiOcclusion && state.IsFullscreenConfined)
                 return;
 
-            if (!state.IsFullscreenConfined || outsideCell)
+            if (!state.IsFullscreenConfined || outsideCell || lostTopMost)
             {
                 state.IsFullscreenConfined = true;
-                state.TemporarilyPoppedOut = false;
                 state.IsParkedAntiOcclusion = false;
                 if (state.IsScaledPreview)
                 {
@@ -296,10 +378,10 @@ public class WindowDockManager : IDisposable
         {
             state.IsFullscreenConfined = false;
             state.IsParkedAntiOcclusion = false;
-            state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(200);
+            state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(150);
             RunAfterDelay(60, () =>
             {
-                if (!Win32.IsWindow(state.Handle) || state.TemporarilyPoppedOut || state.BoardId != _activeBoardId) return;
+                if (!Win32.IsWindow(state.Handle) || state.BoardId != _activeBoardId) return;
                 LockNativeWindowsResize(state);
                 var target = state.LastTargetRect ?? cellRect;
                 if (_currentOverlayOpen)
@@ -312,43 +394,145 @@ public class WindowDockManager : IDisposable
             return;
         }
 
-        // Non-fullscreen docked window: enforce that it CANNOT be resized/dragged via native Windows edges!
-        if (_currentOverlayOpen && !state.TemporarilyPoppedOut && !state.IsParkedAntiOcclusion && !state.IsScaledPreview)
+        // Non-fullscreen docked window: enforce that it CANNOT be moved, resized, or protrude beyond the cell!
+        if (!state.IsParkedAntiOcclusion && !state.IsScaledPreview)
         {
-            // Keep WS_THICKFRAME / WS_MAXIMIZEBOX stripped in case the app re-added it
             LockNativeWindowsResize(state);
 
             var visible = GetVisibleRect(state.Handle);
-            bool userTriedNativeResizeOrMove =
-                Math.Abs(visible.Left - cellRect.Left) > 8 ||
-                Math.Abs(visible.Top - cellRect.Top) > 8 ||
-                Math.Abs(visible.Width - cellRect.Width) > 12 ||
-                Math.Abs(visible.Height - cellRect.Height) > 12;
+            var unclipped = GetUnclippedVisibleRect(state);
+            bool isZoomed = Win32.IsZoomed(state.Handle);
+            bool lostTopMost = (Win32.GetWindowLong(state.Handle, Win32.GWL_EXSTYLE) & Win32.WS_EX_TOPMOST) == 0;
 
-            if (userTriedNativeResizeOrMove)
+            bool outOfBounds;
+            if (state.IsRegionClipped)
             {
-                _isApplyingPos = true;
-                try
-                {
-                    state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(160);
-                    if (Win32.IsZoomed(state.Handle))
-                        Win32.ShowWindow(state.Handle, Win32.SW_RESTORE);
+                // Window is hard-clipped to cellRect: ensure its anchor hasn't drifted and its active window region still matches cellRect
+                bool anchorDrifted =
+                    Math.Abs(unclipped.Left - cellRect.Left) > 2 ||
+                    Math.Abs(unclipped.Top - cellRect.Top) > 2;
+                int rgnType = Win32.GetWindowRgnBox(state.Handle, out var rgnBox);
+                bool clipBroken =
+                    rgnType == 0 ||
+                    curRect.Left + rgnBox.Left < cellRect.Left - 2 ||
+                    curRect.Top + rgnBox.Top < cellRect.Top - 2 ||
+                    curRect.Left + rgnBox.Right > cellRect.Right + 2 ||
+                    curRect.Top + rgnBox.Bottom > cellRect.Bottom + 2;
+                outOfBounds = isZoomed || lostTopMost || anchorDrifted || clipBroken;
+            }
+            else
+            {
+                outOfBounds =
+                    isZoomed ||
+                    lostTopMost ||
+                    Math.Abs(visible.Left - cellRect.Left) > 2 ||
+                    Math.Abs(visible.Top - cellRect.Top) > 2 ||
+                    Math.Abs(visible.Width - cellRect.Width) > 4 ||
+                    Math.Abs(visible.Height - cellRect.Height) > 4;
+            }
 
-                    var adjusted = CompensateShadowMargins(state.Handle, cellRect);
-                    Win32.SetWindowPos(
-                        state.Handle,
-                        Win32.HWND_TOPMOST,
-                        adjusted.Left,
-                        adjusted.Top,
-                        Math.Max(60, adjusted.Width),
-                        Math.Max(50, adjusted.Height),
-                        Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
-                }
-                finally
+            if (outOfBounds)
+            {
+                if (fromHook && (DateTime.UtcNow - state.LastNativeSnapUtc).TotalMilliseconds < 16)
+                    return;
+
+                SnapDockedWindowToCell(state, forceCancelMode: fromHook);
+            }
+        }
+    }
+
+    private void SnapDockedWindowToCell(DockedState state, bool forceCancelMode)
+    {
+        if (state.LastTargetRect == null || !Win32.IsWindow(state.Handle)) return;
+        if (state.IsParkedAntiOcclusion || state.IsParkedForInactiveBoard || state.IsScaledPreview)
+            return;
+
+        var cellRect = state.LastTargetRect.Value;
+        var now = DateTime.UtcNow;
+        if ((now - state.LastFightCheckUtc).TotalMilliseconds < 650)
+            state.RapidResizeFightCount++;
+        else
+            state.RapidResizeFightCount = 1;
+        state.LastFightCheckUtc = now;
+        state.LastNativeSnapUtc = now;
+
+        if (forceCancelMode)
+            Win32.PostMessage(state.Handle, Win32.WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+
+        LockNativeWindowsResize(state);
+
+        bool shouldOnlyRepositionClipped = state.IsRegionClipped && state.RapidResizeFightCount >= 3;
+
+        _isApplyingPos = true;
+        try
+        {
+            if (Win32.IsZoomed(state.Handle))
+                Win32.ShowWindow(state.Handle, Win32.SW_RESTORE);
+
+            var adjusted = CompensateShadowMargins(state, cellRect);
+            uint swpFlags = Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW | Win32.SWP_NOSENDCHANGING;
+            if (shouldOnlyRepositionClipped)
+                swpFlags |= Win32.SWP_NOSIZE;
+
+            Win32.SetWindowPosTopMostBelow(
+                state.Handle,
+                GetOpenModeInsertAfter(),
+                adjusted.Left,
+                adjusted.Top,
+                Math.Max(60, adjusted.Width),
+                Math.Max(50, adjusted.Height),
+                swpFlags);
+        }
+        finally
+        {
+            _isApplyingPos = false;
+        }
+
+        // Verify the window actually fit inside cellRect; if the app enforces a fixed/minimum size, hard-clip it to the cell!
+        EnforceContainmentAfterPosition(state, cellRect, _currentOverlayOpen ? 100 : state.CurrentTileHiddenOpacity);
+
+        if (_currentOverlayOpen)
+            DockedWindowActivated?.Invoke(state.TileId);
+    }
+
+    private void EnforceContainmentAfterPosition(DockedState state, Win32.RECT cellRect, int opacityPercent)
+    {
+        var unclipped = GetUnclippedVisibleRect(state);
+        bool overflows =
+            unclipped.Width > cellRect.Width + 2 ||
+            unclipped.Height > cellRect.Height + 2 ||
+            unclipped.Left < cellRect.Left - 2 ||
+            unclipped.Top < cellRect.Top - 2 ||
+            unclipped.Right > cellRect.Right + 2 ||
+            unclipped.Bottom > cellRect.Bottom + 2;
+
+        if (overflows || state.RapidResizeFightCount >= 2)
+        {
+            if (ApplyCellClipRegion(state, cellRect))
+            {
+                state.ThumbnailHost?.HideHost();
+                state.IsParkedAntiOcclusion = false;
+                if (state.IsScaledPreview)
                 {
-                    _isApplyingPos = false;
+                    state.IsScaledPreview = false;
+                    ScaledPreviewStateChanged?.Invoke(state.TileId, false);
                 }
-                DockedWindowActivated?.Invoke(state.TileId);
+            }
+            else
+            {
+                // Only if Win32 SetWindowRgn itself is rejected by the target window, fall back to DWM scaled preview
+                EnterScaledPreview(state, cellRect, opacityPercent);
+            }
+        }
+        else
+        {
+            ClearCellClipRegion(state);
+            RefreshShadowMargins(state);
+            state.IsParkedAntiOcclusion = false;
+            if (state.IsScaledPreview)
+            {
+                state.IsScaledPreview = false;
+                ScaledPreviewStateChanged?.Invoke(state.TileId, false);
             }
         }
     }
@@ -376,14 +560,19 @@ public class WindowDockManager : IDisposable
         _isApplyingPos = true;
         try
         {
-            state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(120);
+            state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(90);
+
+            // Clear any pre-fullscreen clip region so fullscreen content fills the entire cell cleanly
+            ClearCellClipRegion(state);
 
             if (_currentOverlayOpen && opacity >= 100)
                 RestoreDirectTransparency(state);
 
-            Win32.SetWindowPos(
+            // Always promote back into TopMost (fullscreen transitions frequently drop WS_EX_TOPMOST!)
+            // and place directly below the top DockBarWindow barrier, filling the exact cell rect.
+            Win32.SetWindowPosTopMostBelow(
                 state.Handle,
-                Win32.HWND_TOPMOST,
+                GetOpenModeInsertAfter(),
                 target.Left,
                 target.Top,
                 Math.Max(80, target.Width),
@@ -400,13 +589,22 @@ public class WindowDockManager : IDisposable
 
         if (allowDwmFallback)
         {
-            var actual = GetVisibleRect(state.Handle);
-            bool stillTooBig = actual.Width > target.Width + 28 || actual.Height > target.Height + 28;
+            Win32.GetWindowRect(state.Handle, out var actual);
+            bool stillTooBig = actual.Width > target.Width + 16 || actual.Height > target.Height + 16;
             if (stillTooBig)
             {
+                // For stubborn fullscreen apps that refuse to shrink below monitor size, DWM thumbnail
+                // scales the entire fullscreen frame cleanly into the cell instead of cropping it.
                 EnterScaledPreview(state, target, opacity);
             }
+            else
+            {
+                ClearCellClipRegion(state);
+            }
         }
+
+        if (_currentOverlayOpen)
+            DockedWindowActivated?.Invoke(state.TileId);
     }
 
     private bool ApplyPositionHook(DockedState state, ref Win32.RECT target, bool isFullscreen, ref int opacity)
@@ -508,8 +706,8 @@ public class WindowDockManager : IDisposable
             if (!rectChanged && !modeChanged && !opacityChanged)
                 continue;
 
-            if (modeChanged)
-                state.TemporarilyPoppedOut = false;
+            if (rectChanged || modeChanged)
+                state.RapidResizeFightCount = 0;
 
             state.CurrentTileHiddenOpacity = effectiveHiddenOpacity;
             state.CurrentTileVisibleWhenHidden = visibleWhenHidden;
@@ -535,12 +733,12 @@ public class WindowDockManager : IDisposable
         if (Win32.GetWindowRect(state.Handle, out var curRect) && IsBorderlessFullscreen(state, curRect))
         {
             state.IsFullscreenConfined = true;
-            state.IsParkedAntiOcclusion = false;
             if (state.IsScaledPreview)
             {
-                state.IsScaledPreview = false;
-                ScaledPreviewStateChanged?.Invoke(state.TileId, false);
+                EnterScaledPreview(state, rect, opacityPercent: 100);
+                return;
             }
+            state.IsParkedAntiOcclusion = false;
             state.ThumbnailHost?.HideHost();
             ApplyFullscreenClamp(state, rect, allowDwmFallback: true);
             return;
@@ -552,36 +750,31 @@ public class WindowDockManager : IDisposable
         if (!ApplyPositionHook(state, ref rect, isFullscreen: false, ref opacity))
             return;
 
-        bool knownTooSmall =
-            (state.DetectedMinWidth > 0 && rect.Width < state.DetectedMinWidth - 10) ||
-            (state.DetectedMinHeight > 0 && rect.Height < state.DetectedMinHeight - 10);
-
-        if (knownTooSmall)
-        {
-            EnterScaledPreview(state, rect, opacityPercent: opacity);
-            return;
-        }
-
         state.ThumbnailHost?.HideHost();
+        LockNativeWindowsResize(state);
+
+        if (!state.IsRegionClipped)
+            RefreshShadowMargins(state);
 
         _isApplyingPos = true;
         try
         {
-            state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(200);
+            state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(50);
 
             if (Win32.IsIconic(state.Handle) || Win32.IsZoomed(state.Handle))
                 Win32.ShowWindow(state.Handle, Win32.SW_RESTORE);
 
-            var adjusted = CompensateShadowMargins(state.Handle, rect);
+            var adjusted = CompensateShadowMargins(state, rect);
 
-            Win32.SetWindowPos(
+            // SWP_NOSENDCHANGING bypasses WM_WINDOWPOSCHANGING / WM_GETMINMAXINFO so GridOverlay dictates exact size!
+            Win32.SetWindowPosTopMostBelow(
                 state.Handle,
-                Win32.HWND_TOPMOST,
+                GetOpenModeInsertAfter(),
                 adjusted.Left,
                 adjusted.Top,
                 Math.Max(60, adjusted.Width),
                 Math.Max(50, adjusted.Height),
-                Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
+                Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW | Win32.SWP_NOSENDCHANGING);
 
             if (opacity < 100)
                 ApplyDirectHiddenTransparency(state, opacity, clickThrough: false);
@@ -591,25 +784,8 @@ public class WindowDockManager : IDisposable
             _isApplyingPos = false;
         }
 
-        var actual = GetVisibleRect(state.Handle);
-        bool widthRefused = actual.Width > rect.Width + 14;
-        bool heightRefused = actual.Height > rect.Height + 14;
-
-        if (widthRefused || heightRefused)
-        {
-            if (widthRefused) state.DetectedMinWidth = actual.Width;
-            if (heightRefused) state.DetectedMinHeight = actual.Height;
-
-            EnterScaledPreview(state, rect, opacityPercent: opacity);
-            return;
-        }
-
-        state.IsParkedAntiOcclusion = false;
-        if (state.IsScaledPreview)
-        {
-            state.IsScaledPreview = false;
-            ScaledPreviewStateChanged?.Invoke(state.TileId, false);
-        }
+        // If the app STILL refused to shrink below its hardcoded size, hard-clip it strictly to cell bounds
+        EnforceContainmentAfterPosition(state, rect, opacity);
     }
 
     private void SyncHiddenMode(DockedState state, Win32.RECT rect, int hiddenOpacity)
@@ -647,9 +823,9 @@ public class WindowDockManager : IDisposable
             _isApplyingPos = true;
             try
             {
-                state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(200);
-                var target = isFs ? rect : CompensateShadowMargins(state.Handle, rect);
-                uint flags = Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW | (isFs ? Win32.SWP_NOSENDCHANGING : 0u);
+                state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(120);
+                var target = isFs ? rect : CompensateShadowMargins(state, rect);
+                uint flags = Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW | Win32.SWP_NOSENDCHANGING;
 
                 Win32.SetWindowPos(
                     state.Handle,
@@ -664,6 +840,8 @@ public class WindowDockManager : IDisposable
             {
                 _isApplyingPos = false;
             }
+
+            EnforceContainmentAfterPosition(state, rect, opacity);
         }
         else
         {
@@ -745,12 +923,16 @@ public class WindowDockManager : IDisposable
             state.IsScaledPreview = true;
             ScaledPreviewStateChanged?.Invoke(state.TileId, true);
         }
+
+        if (_currentOverlayOpen)
+            DockedWindowActivated?.Invoke(state.TileId);
     }
 
     private void ParkInactiveBoardWindow(DockedState state)
     {
         if (state.IsParkedForInactiveBoard) return;
         state.ThumbnailHost?.HideHost();
+        ClearCellClipRegion(state);
 
         var rightmost = WinForms.Screen.AllScreens.OrderByDescending(s => s.Bounds.Right).First().Bounds;
         _isApplyingPos = true;
@@ -773,6 +955,7 @@ public class WindowDockManager : IDisposable
 
     private void ParkTopMost1Px(DockedState state)
     {
+        ClearCellClipRegion(state);
         var rightmost = WinForms.Screen.AllScreens
             .OrderByDescending(s => s.Bounds.Right)
             .First().Bounds;
@@ -809,36 +992,29 @@ public class WindowDockManager : IDisposable
         if (!_docked.TryGetValue(tileId, out var state) || !Win32.IsWindow(state.Handle))
             return;
 
+        if (state.BoardId != _activeBoardId || state.IsParkedForInactiveBoard)
+            return;
+
+        // NEVER pop a docked window out of its cell! If it's in scaled-preview fallback, keep it confined in the cell.
+        if (state.IsScaledPreview || state.IsParkedAntiOcclusion)
+            return;
+
         RestoreDirectTransparency(state);
+        Win32.SetForegroundWindow(state.Handle);
 
-        if (state.IsParkedAntiOcclusion || state.IsParkedForInactiveBoard)
+        if (_currentOverlayOpen)
         {
-            state.TemporarilyPoppedOut = true;
-            state.IsParkedAntiOcclusion = false;
-            state.IsParkedForInactiveBoard = false;
-
-            int w = Math.Max(480, state.OriginalRect.Width);
-            int h = Math.Max(340, state.OriginalRect.Height);
-
-            _isApplyingPos = true;
-            try
+            DockedWindowActivated?.Invoke(tileId);
+            if (state.LastTargetRect != null)
             {
-                state.IgnoreEventsUntilUtc = DateTime.UtcNow.AddMilliseconds(220);
-                Win32.SetWindowPos(
-                    state.Handle,
-                    Win32.HWND_TOPMOST,
-                    Math.Max(40, state.OriginalRect.Left),
-                    Math.Max(40, state.OriginalRect.Top),
-                    w, h,
-                    Win32.SWP_SHOWWINDOW);
-            }
-            finally
-            {
-                _isApplyingPos = false;
+                EvaluateWindowBoundsAndFullscreen(state, fromHook: true);
+                RunAfterDelay(55, () =>
+                {
+                    if (Win32.IsWindow(state.Handle) && state.BoardId == _activeBoardId && !state.IsParkedForInactiveBoard)
+                        EvaluateWindowBoundsAndFullscreen(state, fromHook: false);
+                });
             }
         }
-
-        Win32.SetForegroundWindow(state.Handle);
     }
 
     public void UndockWindow(string tileId) => CleanupEntry(tileId, restoreWindow: true);
@@ -863,18 +1039,58 @@ public class WindowDockManager : IDisposable
                 Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
         }
         state.IsNativeResizeLocked = true;
+
+        // Disable SC_MOVE, SC_SIZE, SC_MAXIMIZE in the window's system menu to block native titlebar dragging & snapping
+        IntPtr hMenu = Win32.GetSystemMenu(state.Handle, false);
+        if (hMenu != IntPtr.Zero)
+        {
+            if (!state.IsSystemMenuLocked)
+            {
+                state.OrigMoveMenuState = Win32.GetMenuState(hMenu, Win32.SC_MOVE, Win32.MF_BYCOMMAND);
+                state.OrigSizeMenuState = Win32.GetMenuState(hMenu, Win32.SC_SIZE, Win32.MF_BYCOMMAND);
+                state.OrigMaximizeMenuState = Win32.GetMenuState(hMenu, Win32.SC_MAXIMIZE, Win32.MF_BYCOMMAND);
+                state.IsSystemMenuLocked = true;
+            }
+            const uint disabledFlags = Win32.MF_BYCOMMAND | Win32.MF_GRAYED | Win32.MF_DISABLED;
+            Win32.EnableMenuItem(hMenu, Win32.SC_MOVE, disabledFlags);
+            Win32.EnableMenuItem(hMenu, Win32.SC_SIZE, disabledFlags);
+            Win32.EnableMenuItem(hMenu, Win32.SC_MAXIMIZE, disabledFlags);
+        }
     }
 
     private static void RestoreNativeWindowsResize(DockedState state)
     {
-        if (!state.IsNativeResizeLocked || !Win32.IsWindow(state.Handle)) return;
-        state.IsNativeResizeLocked = false;
-        int curStyle = Win32.GetWindowLong(state.Handle, Win32.GWL_STYLE);
-        int restoreMask = state.OriginalStyle & (Win32.WS_THICKFRAME | Win32.WS_MAXIMIZEBOX);
-        Win32.SetWindowLong(state.Handle, Win32.GWL_STYLE, curStyle | restoreMask);
-        Win32.SetWindowPos(
-            state.Handle, IntPtr.Zero, 0, 0, 0, 0,
-            Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
+        if (!Win32.IsWindow(state.Handle)) return;
+
+        if (state.IsNativeResizeLocked)
+        {
+            state.IsNativeResizeLocked = false;
+            int curStyle = Win32.GetWindowLong(state.Handle, Win32.GWL_STYLE);
+            int restoreMask = state.OriginalStyle & (Win32.WS_THICKFRAME | Win32.WS_MAXIMIZEBOX);
+            Win32.SetWindowLong(state.Handle, Win32.GWL_STYLE, curStyle | restoreMask);
+            Win32.SetWindowPos(
+                state.Handle, IntPtr.Zero, 0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED);
+        }
+
+        if (state.IsSystemMenuLocked)
+        {
+            state.IsSystemMenuLocked = false;
+            IntPtr hMenu = Win32.GetSystemMenu(state.Handle, false);
+            if (hMenu != IntPtr.Zero)
+            {
+                RestoreMenuItemState(hMenu, Win32.SC_MOVE, state.OrigMoveMenuState);
+                RestoreMenuItemState(hMenu, Win32.SC_SIZE, state.OrigSizeMenuState);
+                RestoreMenuItemState(hMenu, Win32.SC_MAXIMIZE, state.OrigMaximizeMenuState);
+            }
+        }
+    }
+
+    private static void RestoreMenuItemState(IntPtr hMenu, uint command, uint origState)
+    {
+        if (origState == uint.MaxValue) return;
+        bool wasDisabled = (origState & (Win32.MF_GRAYED | Win32.MF_DISABLED)) != 0;
+        Win32.EnableMenuItem(hMenu, command, Win32.MF_BYCOMMAND | (wasDisabled ? (Win32.MF_GRAYED | Win32.MF_DISABLED) : Win32.MF_ENABLED));
     }
 
     private void CleanupEntry(string tileId, bool restoreWindow)
@@ -893,6 +1109,7 @@ public class WindowDockManager : IDisposable
 
         if (restoreWindow && Win32.IsWindow(state.Handle))
         {
+            ClearCellClipRegion(state);
             RestoreDirectTransparency(state);
             RestoreNativeWindowsResize(state);
 
@@ -931,6 +1148,73 @@ public class WindowDockManager : IDisposable
                Math.Abs(prev.Bottom - b.Bottom) > 2;
     }
 
+    private static bool ApplyCellClipRegion(DockedState state, Win32.RECT cellRect)
+    {
+        if (!Win32.IsWindow(state.Handle) || !Win32.GetWindowRect(state.Handle, out var winRect))
+            return false;
+
+        int rgnLeft = Math.Max(0, cellRect.Left - winRect.Left);
+        int rgnTop = Math.Max(0, cellRect.Top - winRect.Top);
+        int rgnRight = Math.Max(rgnLeft + 1, cellRect.Right - winRect.Left);
+        int rgnBottom = Math.Max(rgnTop + 1, cellRect.Bottom - winRect.Top);
+
+        IntPtr hRgn = Win32.CreateRectRgn(rgnLeft, rgnTop, rgnRight, rgnBottom);
+        if (hRgn == IntPtr.Zero)
+            return false;
+
+        int res = Win32.SetWindowRgn(state.Handle, hRgn, true);
+        if (res == 0)
+        {
+            Win32.DeleteObject(hRgn);
+            return false;
+        }
+
+        state.IsRegionClipped = true;
+        return true;
+    }
+
+    private static void ClearCellClipRegion(DockedState state)
+    {
+        if (!state.IsRegionClipped) return;
+        state.IsRegionClipped = false;
+        if (Win32.IsWindow(state.Handle))
+            Win32.SetWindowRgn(state.Handle, IntPtr.Zero, true);
+    }
+
+    private static void RefreshShadowMargins(DockedState state)
+    {
+        if (state.IsRegionClipped || !Win32.IsWindow(state.Handle)) return;
+
+        if (Win32.GetWindowRect(state.Handle, out var winRect) &&
+            Win32.DwmGetWindowAttribute(state.Handle, Win32.DWMWA_EXTENDED_FRAME_BOUNDS, out Win32.RECT extRect, Marshal.SizeOf<Win32.RECT>()) == 0)
+        {
+            state.ShadowLeft = Math.Clamp(extRect.Left - winRect.Left, 0, 16);
+            state.ShadowTop = Math.Clamp(extRect.Top - winRect.Top, 0, 16);
+            state.ShadowRight = Math.Clamp(winRect.Right - extRect.Right, 0, 16);
+            state.ShadowBottom = Math.Clamp(winRect.Bottom - extRect.Bottom, 0, 16);
+            state.HasCachedShadows = true;
+        }
+    }
+
+    private static Win32.RECT GetUnclippedVisibleRect(DockedState state)
+    {
+        if (Win32.GetWindowRect(state.Handle, out var winRect))
+        {
+            if (state.HasCachedShadows)
+            {
+                return new Win32.RECT
+                {
+                    Left = winRect.Left + state.ShadowLeft,
+                    Top = winRect.Top + state.ShadowTop,
+                    Right = winRect.Right - state.ShadowRight,
+                    Bottom = winRect.Bottom - state.ShadowBottom
+                };
+            }
+            return winRect;
+        }
+        return GetVisibleRect(state.Handle);
+    }
+
     private static Win32.RECT GetVisibleRect(IntPtr hwnd)
     {
         if (Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_EXTENDED_FRAME_BOUNDS, out Win32.RECT extRect, Marshal.SizeOf<Win32.RECT>()) == 0)
@@ -940,24 +1224,22 @@ public class WindowDockManager : IDisposable
         return rect;
     }
 
-    private static Win32.RECT CompensateShadowMargins(IntPtr hwnd, Win32.RECT target)
+    private static Win32.RECT CompensateShadowMargins(DockedState state, Win32.RECT target)
     {
-        if (Win32.GetWindowRect(hwnd, out var winRect) &&
-            Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_EXTENDED_FRAME_BOUNDS, out Win32.RECT extRect, Marshal.SizeOf<Win32.RECT>()) == 0)
-        {
-            int leftMargin = Math.Clamp(extRect.Left - winRect.Left, 0, 16);
-            int topMargin = Math.Clamp(extRect.Top - winRect.Top, 0, 16);
-            int rightMargin = Math.Clamp(winRect.Right - extRect.Right, 0, 16);
-            int bottomMargin = Math.Clamp(winRect.Bottom - extRect.Bottom, 0, 16);
+        if (!state.HasCachedShadows && !state.IsRegionClipped)
+            RefreshShadowMargins(state);
 
+        if (state.HasCachedShadows)
+        {
             return new Win32.RECT
             {
-                Left = target.Left - leftMargin,
-                Top = target.Top - topMargin,
-                Right = target.Right + rightMargin,
-                Bottom = target.Bottom + bottomMargin
+                Left = target.Left - state.ShadowLeft,
+                Top = target.Top - state.ShadowTop,
+                Right = target.Right + state.ShadowRight,
+                Bottom = target.Bottom + state.ShadowBottom
             };
         }
+
         return target;
     }
 
@@ -967,6 +1249,8 @@ public class WindowDockManager : IDisposable
             Win32.UnhookWinEvent(_locationHook);
         if (_foregroundHook != IntPtr.Zero)
             Win32.UnhookWinEvent(_foregroundHook);
+        if (_moveSizeHook != IntPtr.Zero)
+            Win32.UnhookWinEvent(_moveSizeHook);
         UndockAll();
     }
 }

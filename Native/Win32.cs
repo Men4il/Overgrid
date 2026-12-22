@@ -22,13 +22,43 @@ public static class Win32
     public const uint LWA_ALPHA = 0x00000002;
 
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    public const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
     public const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
     public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
     public const int OBJID_WINDOW = 0;
 
+    public const int WM_CANCELMODE = 0x001F;
     public const int WM_HOTKEY = 0x0312;
+
+    // System menu commands & enable flags
+    public const uint SC_SIZE = 0xF000;
+    public const uint SC_MOVE = 0xF010;
+    public const uint SC_MAXIMIZE = 0xF030;
+    public const uint MF_BYCOMMAND = 0x00000000;
+    public const uint MF_ENABLED = 0x00000000;
+    public const uint MF_GRAYED = 0x00000001;
+    public const uint MF_DISABLED = 0x00000002;
+
+    // Low-level hooks & messages
+    public const int WH_KEYBOARD_LL = 13;
+    public const int WH_MOUSE_LL = 14;
+    public const int WM_KEYDOWN = 0x0100;
+    public const int WM_KEYUP = 0x0101;
+    public const int WM_SYSKEYDOWN = 0x0104;
+    public const int WM_SYSKEYUP = 0x0105;
+    public const int WM_MOUSEMOVE = 0x0200;
+    public const int WM_LBUTTONDOWN = 0x0201;
+    public const int WM_LBUTTONUP = 0x0202;
+    public const uint LLMHF_INJECTED = 0x00000001;
+
+    public const int VK_ESCAPE = 0x1B;
+    public const int VK_SPACE = 0x20;
+    public const int VK_CONTROL = 0x11;
+    public const int VK_MENU = 0x12;
+
+    public const uint GW_HWNDPREV = 3;
 
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
@@ -79,6 +109,28 @@ public static class Win32
     public delegate void WinEventDelegate(
         IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
         int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+    public delegate IntPtr LowLevelHookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSLLHOOKSTRUCT
+    {
+        public POINT pt;
+        public uint mouseData;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KBDLLHOOKSTRUCT
+    {
+        public uint vkCode;
+        public uint scanCode;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT
@@ -225,6 +277,48 @@ public static class Win32
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnableMenuItem(IntPtr hMenu, uint uIDEnableItem, uint uEnable);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetMenuState(IntPtr hMenu, uint uId, uint uFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelHookProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
+
+    [DllImport("gdi32.dll")]
+    public static extern bool DeleteObject(IntPtr hObject);
+
+    [DllImport("user32.dll")]
+    public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+    [DllImport("user32.dll")]
+    public static extern int GetWindowRgnBox(IntPtr hWnd, out RECT lprc);
+
     [DllImport("dwmapi.dll")]
     public static extern int DwmRegisterThumbnail(IntPtr dest, IntPtr src, out IntPtr thumb);
 
@@ -282,5 +376,33 @@ public static class Win32
         int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
         exStyle |= WS_EX_TOOLWINDOW;
         SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
+    }
+
+    /// <summary>
+    /// Positions hwnd in the topmost Z-order band directly below insertAfterTopMost.
+    /// If hwnd has lost WS_EX_TOPMOST (e.g. newly docked or after a fullscreen transition),
+    /// promotes it to HWND_TOPMOST first because Win32 SetWindowPos will not promote a
+    /// non-topmost window when hWndInsertAfter is a specific HWND rather than HWND_TOPMOST.
+    /// </summary>
+    public static void SetWindowPosTopMostBelow(IntPtr hwnd, IntPtr insertAfterTopMost, int x, int y, int cx, int cy, uint flags)
+    {
+        bool hasValidBarrier = insertAfterTopMost != IntPtr.Zero
+                            && insertAfterTopMost != hwnd
+                            && IsWindow(insertAfterTopMost)
+                            && IsWindowVisible(insertAfterTopMost);
+
+        if (!hasValidBarrier)
+        {
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, cx, cy, flags);
+            return;
+        }
+
+        bool isAlreadyTopMost = (GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (!isAlreadyTopMost)
+        {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        SetWindowPos(hwnd, insertAfterTopMost, x, y, cx, cy, flags);
     }
 }
