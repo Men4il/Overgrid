@@ -1,0 +1,25 @@
+# Build outputs
+[Bb]in/
+[Oo]bj/
+[Dd]ist/
+artifacts/
+
+# Packaged releases & plugins
+*.goplugin
+*.zip
+*.nupkg
+
+# IDE & Editors
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# Logs & OS junk
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
