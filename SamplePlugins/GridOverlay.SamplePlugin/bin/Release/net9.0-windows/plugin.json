@@ -1,0 +1,15 @@
+{
+  "id": "demo.aspect-clock",
+  "name": "Aspect Lock 16:9 + Часы",
+  "version": "1.0.0",
+  "apiVersion": "2.0",
+  "author": "GridOverlay",
+  "description": "Добавляет виджет цифровых часов и фиксирует пропорции 16:9 при изменении размера любой ячейки с зажатым Shift.",
+  "kind": "bundle",
+  "entryAssembly": "GridOverlay.SamplePlugin.dll",
+  "entryType": "GridOverlay.SamplePlugin.AspectClockPlugin",
+  "activationEvents": ["onStartup"],
+  "capabilities": ["ui.widgets", "ui.dockbar", "hooks.tile"],
+  "exclusiveSlots": [],
+  "conflictsWith": []
+}

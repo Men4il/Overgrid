@@ -1,0 +1,14 @@
+{
+  "Overlay.Backdrop.Brush": "#C4120510",
+  "Overlay.Surface.Base": "#ED1B0917",
+  "Overlay.Surface.Card": "#E8240D20",
+  "Overlay.Surface.Header": "#F031122B",
+  "Overlay.Surface.Elevated": "#F73D1736",
+  "Overlay.Border.Subtle": "#4DF472B6",
+  "Overlay.Border.Accent": "#A8FB7185",
+  "Overlay.Accent.Primary": "#DB2777",
+  "Overlay.Accent.Hover": "#EC4899",
+  "Overlay.Accent.Pressed": "#BE185D",
+  "Overlay.Accent.Soft": "#36EC4899",
+  "Overlay.Accent.Glow": "#F9A8D4"
+}

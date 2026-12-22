@@ -1,0 +1,43 @@
+<UserControl x:Class="GridOverlay.Controls.TimerWidgetControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="Transparent">
+    <Grid Margin="10,8">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,6">
+            <Button x:Name="BtnModeStopwatch" Content="Секундомер" Padding="10,3" FontSize="11" Margin="2"
+                    Click="BtnModeStopwatch_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+            <Button x:Name="BtnModeCountdown" Content="Таймер" Padding="10,3" FontSize="11" Margin="2"
+                    Click="BtnModeCountdown_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+        </StackPanel>
+
+        <TextBlock x:Name="TimeDisplay" Grid.Row="1"
+                   Text="00:00"
+                   FontFamily="Consolas"
+                   FontSize="34"
+                   FontWeight="Bold"
+                   Foreground="{DynamicResource Overlay.Text.Primary}"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Center"/>
+
+        <WrapPanel x:Name="PresetsPanel" Grid.Row="2" HorizontalAlignment="Center" Margin="0,4,0,6" Visibility="Collapsed">
+            <Button Content="1м" Tag="60" Padding="7,2" FontSize="11" Margin="2" Click="Preset_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+            <Button Content="5м" Tag="300" Padding="7,2" FontSize="11" Margin="2" Click="Preset_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+            <Button Content="15м" Tag="900" Padding="7,2" FontSize="11" Margin="2" Click="Preset_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+            <Button Content="25м" Tag="1500" Padding="7,2" FontSize="11" Margin="2" Click="Preset_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+        </WrapPanel>
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Center">
+            <Button x:Name="BtnStartPause" Content="▶ Старт" Padding="14,5" FontSize="12" Margin="4,0"
+                    Click="BtnStartPause_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
+            <Button x:Name="BtnReset" Content="↺ Сброс" Padding="12,5" FontSize="12" Margin="4,0"
+                    Click="BtnReset_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+        </StackPanel>
+    </Grid>
+</UserControl>

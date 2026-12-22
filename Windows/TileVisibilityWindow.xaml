@@ -1,0 +1,63 @@
+<Window x:Class="GridOverlay.Windows.TileVisibilityWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Видимость окна при скрытии"
+        Width="350" Height="235"
+        WindowStartupLocation="CenterOwner"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ResizeMode="NoResize"
+        KeyDown="Window_KeyDown">
+
+    <Border Background="{DynamicResource Overlay.Surface.Base}"
+            BorderBrush="{DynamicResource Overlay.Border.Accent}"
+            BorderThickness="1" CornerRadius="18" Padding="18"
+            Effect="{DynamicResource Overlay.Shadow.Soft}">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <Grid Grid.Row="0" Margin="0,0,0,12">
+                <TextBlock x:Name="TitleText" Text="Видимость в скрытом режиме" FontSize="14" FontWeight="SemiBold"
+                           Foreground="{DynamicResource Overlay.Text.Primary}" TextTrimming="CharacterEllipsis" Margin="0,0,28,0"/>
+                <Button Content="✕" HorizontalAlignment="Right" Width="24" Height="22"
+                        Click="BtnCancel_Click" Style="{StaticResource DangerHeaderButtonStyle}"/>
+            </Grid>
+
+            <CheckBox x:Name="ChkVisibleWhenHidden" Grid.Row="1"
+                      Content="Показывать это окно при скрытом оверлее"
+                      FontSize="12.5" Margin="0,0,0,12"
+                      Checked="ChkVisibleWhenHidden_Changed"
+                      Unchecked="ChkVisibleWhenHidden_Changed"/>
+
+            <Border x:Name="OpacityCard" Grid.Row="2" Background="{DynamicResource Overlay.Surface.Card}"
+                    BorderBrush="{DynamicResource Overlay.Border.Subtle}" BorderThickness="1"
+                    CornerRadius="12" Padding="12,10">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,6">
+                        <TextBlock Text="Прозрачность (скрытый режим)" FontSize="11.5"
+                                   Foreground="{DynamicResource Overlay.Text.Secondary}" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="OpacityValueText" Text="Авто" FontSize="12" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource Overlay.Text.Primary}" DockPanel.Dock="Right" HorizontalAlignment="Right"/>
+                    </DockPanel>
+                    <Slider x:Name="OpacitySlider" Minimum="0" Maximum="100" Value="35"
+                            ValueChanged="OpacitySlider_ValueChanged"/>
+                </StackPanel>
+            </Border>
+
+            <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+                <Button Content="Сброс (общая)" Padding="11,6" FontSize="11.5" Margin="0,0,8,0"
+                        Click="BtnUseGlobal_Click" Style="{StaticResource WidgetActionButtonStyle}"/>
+                <Button Content="Сохранить" Padding="14,6" FontSize="12"
+                        Click="BtnSave_Click" Style="{StaticResource PrimaryAccentButtonStyle}"/>
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>

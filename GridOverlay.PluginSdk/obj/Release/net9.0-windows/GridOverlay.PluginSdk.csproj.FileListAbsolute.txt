@@ -1,0 +1,12 @@
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\bin\Release\net9.0-windows\GridOverlay.PluginSdk.deps.json
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\bin\Release\net9.0-windows\GridOverlay.PluginSdk.dll
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\obj\Release\net9.0-windows\GridOverlay.PluginSdk.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\obj\Release\net9.0-windows\GridOverlay.PluginSdk.AssemblyInfoInputs.cache
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\obj\Release\net9.0-windows\GridOverlay.PluginSdk.AssemblyInfo.cs
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\obj\Release\net9.0-windows\GridOverlay.PluginSdk.csproj.CoreCompileInputs.cache
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\obj\Release\net9.0-windows\GridOverlay.PluginSdk.dll
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\obj\Release\net9.0-windows\refint\GridOverlay.PluginSdk.dll
+C:\Users\andre\.gemini\antigravity\scratch\GridOverlay\GridOverlay.PluginSdk\obj\Release\net9.0-windows\ref\GridOverlay.PluginSdk.dll
+C:\Users\andre\AppData\Local\Temp\go_check_b478bb62083e49789f0657ffc4bcf94d\GridOverlay.PluginSdk.deps.json
+C:\Users\andre\AppData\Local\Temp\go_check_b478bb62083e49789f0657ffc4bcf94d\GridOverlay.PluginSdk.dll
+C:\Users\andre\AppData\Local\Temp\go_check_b478bb62083e49789f0657ffc4bcf94d\GridOverlay.PluginSdk.pdb

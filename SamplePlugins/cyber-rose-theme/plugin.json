@@ -1,0 +1,13 @@
+{
+  "id": "demo.cyber-rose-theme",
+  "name": "Cyber Rose Theme",
+  "version": "1.0.0",
+  "apiVersion": "2.0",
+  "author": "GridOverlay",
+  "description": "Zero-code тема оформления в розово-малиновых неоновых тонах (пример создания темы без программирования).",
+  "kind": "theme",
+  "themeFile": "theme.json",
+  "capabilities": ["ui.theme"],
+  "exclusiveSlots": ["theme.full"],
+  "conflictsWith": []
+}
