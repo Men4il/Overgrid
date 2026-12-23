@@ -2,6 +2,7 @@
 [Bb]in/
 [Oo]bj/
 [Dd]ist/
+build*/
 artifacts/
 
 # Packaged releases & plugins

@@ -1,0 +1,11 @@
+{
+  "id": "demo.aspect-clock",
+  "name": "Aspect Lock 16:9 & Digital Clock (Native)",
+  "version": "3.0.0",
+  "apiVersion": "3.0",
+  "author": "Overgrid Team",
+  "description": "Фиксирует соотношение сторон 16:9 при ресайзе с Shift, добавляет GPU-виджет часов и бейдж в док-бар.",
+  "kind": "bundle",
+  "nativeDll": "overgrid_aspect_clock.dll",
+  "capabilities": ["hooks.tile", "ui.widget", "ui.dockbar"]
+}

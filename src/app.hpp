@@ -1,0 +1,136 @@
+#pragma once
+
+#include "core/config_store.hpp"
+#include "core/models.hpp"
+#include "core/monitor_cache.hpp"
+#include "core/theme.hpp"
+#include "dock/global_input_hook.hpp"
+#include "dock/window_dock_manager.hpp"
+#include "plugins/hook_pipeline.hpp"
+#include "plugins/plugin_manager.hpp"
+#include "render/gpu_context.hpp"
+#include "ui/dock_bar_window.hpp"
+#include "ui/overlay_window.hpp"
+#include "ui/popups.hpp"
+#include "ui/tile_chrome_window.hpp"
+#include "ui/toast_window.hpp"
+#include "widgets/builtin_widgets.hpp"
+#include "widgets/core_audio.hpp"
+#include <windows.h>
+#include <shellapi.h>
+#include <memory>
+#include <string>
+
+namespace overgrid {
+
+/// Top-level application coordinator owning the GPU pipeline, event-driven message loop,
+/// global hotkeys, system tray, multi-board docking, Space+Drag, 8-edge resize, and plugins.
+class AppController {
+public:
+    AppController(HINSTANCE hinst, bool safe_mode, HANDLE activate_event);
+    ~AppController();
+
+    bool initialize();
+    int run_message_loop();
+    void shutdown_cleanly();
+
+private:
+    static constexpr int kHotkeyToggle = 0x9001;
+    static constexpr int kHotkeyCapture = 0x9002;
+    static constexpr UINT_PTR kAnimTimerId = 9001;
+    static constexpr UINT_PTR kSafetyAliveTimerId = 9002;
+    static constexpr UINT_PTR kWidgetTickTimerId = 9003;
+
+    void setup_tray_icon();
+    void remove_tray_icon();
+    void show_tray_menu();
+    void register_hotkeys();
+    void unregister_hotkeys();
+
+    void set_overlay_open(bool open, bool immediate = false);
+    void toggle_overlay();
+    void capture_focused_window();
+    void show_notification(const std::string& title, const std::string& msg, const std::string& icon = "ℹ");
+
+    void apply_monitor_bounds();
+    void sync_all_windows(bool force = false);
+    void raise_top_chrome();
+    void sync_tile_chrome();
+    void render_dirty_windows();
+    void update_animation_timer_state();
+
+    void open_picker_for_cell(int row, int col);
+    void open_picker_for_free(std::optional<PointF> pos_dip = std::nullopt);
+    void open_rebind_picker(const std::string& tile_id);
+    void add_tile_from_picker(const TilePickerPopup::Result& res, std::optional<std::pair<int, int>> grid_cell, std::optional<PointF> free_pos);
+    void remove_tile(const std::string& tile_id);
+    void switch_board(const std::string& board_id);
+    void bring_all_tiles_in_screen();
+    void reset_grid_weights();
+
+    void detach_grid_tile(TileItem& tile);
+    void clamp_free_position(const TileItem& tile, double raw_x, double raw_y, double w, double h, double& out_x, double& out_y);
+    OvergridTileSnapshot build_tile_snapshot(const TileItem& tile) const;
+    std::optional<OvergridTileSnapshot> build_tile_snapshot_by_id(const std::string& id) const;
+
+    // Space + Drag callbacks
+    bool on_space_drag_start(int sx, int sy);
+    void on_space_drag_move(int sx, int sy);
+    void on_space_drag_end();
+
+    // Unified TileChrome resize callbacks
+    void on_resize_start(const std::string& tile_id, uint32_t edges);
+    void on_resize_delta(const std::string& tile_id, uint32_t edges, int dx_px, int dy_px);
+    void on_resize_end();
+
+    HINSTANCE hinst_ = nullptr;
+    bool safe_mode_ = false;
+    HANDLE activate_event_ = nullptr;
+    bool is_open_ = true;
+    bool shutting_down_ = false;
+    bool anim_timer_running_ = false;
+    bool widget_timer_running_ = false;
+    int z_counter_ = 60;
+    int sticker_cascade_ = 0;
+
+    NOTIFYICONDATAW tray_nid_{};
+    bool tray_installed_ = false;
+
+    GpuContext gpu_;
+    MonitorCache monitors_;
+    ConfigStore config_store_;
+    OverlayConfig cfg_;
+    ThemePalette theme_;
+    HookPipeline hooks_;
+    CoreAudioController audio_;
+
+    std::unique_ptr<PluginManager> plugins_;
+    std::unique_ptr<BuiltinWidgets> widgets_;
+    std::unique_ptr<WindowDockManager> dock_;
+    std::unique_ptr<GlobalInputHook> input_hook_;
+
+    std::unique_ptr<OverlayWindow> overlay_;
+    std::unique_ptr<TileChromeWindow> chrome_;
+    std::unique_ptr<DockBarWindow> dock_bar_;
+    std::unique_ptr<ToastWindow> toast_;
+    std::unique_ptr<TileBubblePopup> bubble_;
+    std::unique_ptr<TilePickerPopup> picker_;
+    std::unique_ptr<PluginManagerPopup> plugin_mgr_ui_;
+    std::unique_ptr<BoardNamePopup> board_name_ui_;
+
+    // Space+Drag state
+    std::string drag_tile_id_;
+    int drag_start_mx_ = 0, drag_start_my_ = 0;
+    double drag_start_x_ = 0.0, drag_start_y_ = 0.0;
+    bool drag_moved_ = false;
+
+    // 8-edge Resize state
+    std::string resize_tile_id_;
+    double resize_start_x_ = 0.0, resize_start_y_ = 0.0;
+    double resize_start_w_ = 0.0, resize_start_h_ = 0.0;
+
+    // Snapshot string storage (keeps const char* alive during hook call)
+    mutable std::string snap_id_, snap_title_, snap_kind_, snap_pwt_, snap_proc_;
+};
+
+} // namespace overgrid

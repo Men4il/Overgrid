@@ -1,0 +1,121 @@
+#pragma once
+
+#include "core/models.hpp"
+#include "core/monitor_cache.hpp"
+#include "core/theme.hpp"
+#include "plugins/plugin_manager.hpp"
+#include "render/dcomp_window.hpp"
+#include "widgets/builtin_widgets.hpp"
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace overgrid {
+
+/// Full-monitor GPU DirectComposition window hosting backdrop, cached dot-grid,
+/// dynamic 1..10x1..10 splitters, empty cell slots, free board canvas, built-in widgets,
+/// and native plugin widgets. Zero WPF/AllowsTransparency overhead!
+class OverlayWindow final : public DCompWindow {
+public:
+    struct Callbacks {
+        std::function<void(int row, int col)> on_empty_cell_click;
+        std::function<void(float free_x, float free_y)> on_board_double_click;
+        std::function<void()> on_backdrop_click;
+        std::function<void(const std::string& tile_id)> on_rebind_window_click;
+        std::function<void()> on_splitter_dragged;
+        std::function<void()> on_splitter_drag_end;
+        std::function<void()> on_notes_changed;
+        std::function<void()> on_display_changed;
+        std::function<void(int hotkey_id)> on_hotkey;
+        std::function<void(UINT tray_msg)> on_tray_event;
+        std::function<void()> on_audio_changed;
+        std::function<void(WPARAM vk)> on_key_down;
+        std::function<void()> on_session_ending;
+    };
+
+    static constexpr UINT kMsgTray = WM_APP + 101;
+    static constexpr UINT kMsgAudioChanged = WM_APP + 102;
+
+    OverlayWindow(GpuContext& gpu, OverlayConfig& cfg, ThemePalette& theme,
+                  PluginManager& plugins, BuiltinWidgets& widgets, Callbacks cb);
+    ~OverlayWindow() override;
+
+    bool create(HINSTANCE hinst);
+    void position_on_monitor(const MonitorInfo& mon);
+    void set_overlay_open(bool open, bool immediate = false);
+    void set_drag_tile(const std::string& tile_id) { drag_tile_id_ = tile_id; invalidate(); }
+    void set_edge_indicator_visible(bool vis) {
+        if (show_edge_indicator_ != vis) {
+            show_edge_indicator_ = vis;
+            edge_ind_anim_ = true;
+            invalidate();
+        }
+    }
+
+    RectF workspace_rect_dip() const;
+    GridGeometry current_grid_geometry() const;
+    RectF compute_tile_rect_dip(const TileItem& tile) const;
+    RECT tile_rect_screen_px(const TileItem& tile) const;
+
+    // Syncs native Win32 EDIT child controls for NotesWidget tiles
+    void sync_notes_editors();
+
+    // Advances open/close transition animation; returns true while still animating
+    bool tick_animation(double now_sec);
+    bool is_animating() const { return anim_active_ || edge_ind_anim_; }
+    float transition_progress() const { return anim_value_; }
+
+protected:
+    void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
+    LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) override;
+
+private:
+    struct NotesEditor {
+        HWND hwnd = nullptr;
+        UINT ctrl_id = 0;
+        std::string tile_id;
+    };
+
+    void destroy_all_notes_editors();
+    void render_plugin_widget(ID2D1DeviceContext* dc, const TileItem& tile, RectF r);
+
+    OverlayConfig& cfg_;
+    ThemePalette& theme_;
+    PluginManager& plugins_;
+    BuiltinWidgets& widgets_;
+    Callbacks cb_;
+
+    HINSTANCE hinst_ = nullptr;
+    MonitorInfo monitor_{};
+    bool is_open_ = true;
+    bool show_edge_indicator_ = false;
+    std::string drag_tile_id_;
+
+    // Open/close transition animation state
+    bool anim_active_ = false;
+    double anim_start_ = 0.0;
+    float anim_from_ = 1.0f;
+    float anim_to_ = 1.0f;
+    float anim_value_ = 1.0f;
+    bool edge_ind_anim_ = false;
+    float edge_ind_alpha_ = 0.0f;
+    double last_tick_sec_ = 0.0;
+
+    // Interactive state
+    PointF mouse_dip_{ -1000, -1000 };
+    int drag_v_splitter_ = -1;
+    int drag_h_splitter_ = -1;
+    double drag_weight_a_ = 1.0;
+    double drag_weight_b_ = 1.0;
+    float drag_split_start_pos_ = 0.0f;
+    float drag_split_span_px_ = 100.0f;
+
+    std::unordered_map<std::string, NotesEditor> notes_editors_;
+    UINT next_note_ctrl_id_ = 5000;
+    HFONT notes_font_ = nullptr;
+    HBRUSH notes_bg_brush_ = nullptr;
+    bool suppress_edit_events_ = false;
+};
+
+} // namespace overgrid

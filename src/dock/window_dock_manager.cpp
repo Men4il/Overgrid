@@ -1,0 +1,882 @@
+#include "dock/window_dock_manager.hpp"
+#include <dwmapi.h>
+#include <algorithm>
+#include <cmath>
+
+namespace overgrid {
+
+WindowDockManager* WindowDockManager::s_instance_ = nullptr;
+
+WindowDockManager::WindowDockManager(HINSTANCE hinst, MonitorCache& monitors, HookPipeline& hooks, Callbacks cb)
+    : hinst_(hinst), monitors_(monitors), hooks_(hooks), cb_(std::move(cb)) {
+    s_instance_ = this;
+
+    // Only EVENT_SYSTEM_FOREGROUND is global (very low frequency); all heavy location/move/destroy
+    // hooks are installed strictly per-PID only for actively docked applications!
+    foreground_hook_ = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        nullptr,
+        &WindowDockManager::static_win_event_proc,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+}
+
+WindowDockManager::~WindowDockManager() {
+    if (foreground_hook_) {
+        UnhookWinEvent(foreground_hook_);
+        foreground_hook_ = nullptr;
+    }
+    undock_all();
+    for (auto& [pid, entry] : pid_hooks_) {
+        if (entry.loc_hook) UnhookWinEvent(entry.loc_hook);
+        if (entry.move_hook) UnhookWinEvent(entry.move_hook);
+        if (entry.destroy_hook) UnhookWinEvent(entry.destroy_hook);
+    }
+    pid_hooks_.clear();
+    if (s_instance_ == this) s_instance_ = nullptr;
+}
+
+void CALLBACK WindowDockManager::static_win_event_proc(
+    HWINEVENTHOOK, DWORD event, HWND hwnd, LONG id_object, LONG id_child, DWORD, DWORD) {
+    if (s_instance_) {
+        s_instance_->on_win_event(event, hwnd, id_object, id_child);
+    }
+}
+
+void WindowDockManager::add_pid_hook(DWORD pid) {
+    if (pid == 0) return;
+    auto& entry = pid_hooks_[pid];
+    entry.ref_count++;
+    if (entry.ref_count == 1) {
+        entry.loc_hook = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+            nullptr, &WindowDockManager::static_win_event_proc,
+            pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        entry.move_hook = SetWinEventHook(
+            EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+            nullptr, &WindowDockManager::static_win_event_proc,
+            pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        entry.destroy_hook = SetWinEventHook(
+            EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY,
+            nullptr, &WindowDockManager::static_win_event_proc,
+            pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+}
+
+void WindowDockManager::release_pid_hook(DWORD pid) {
+    auto it = pid_hooks_.find(pid);
+    if (it == pid_hooks_.end()) return;
+    it->second.ref_count--;
+    if (it->second.ref_count <= 0) {
+        if (it->second.loc_hook) UnhookWinEvent(it->second.loc_hook);
+        if (it->second.move_hook) UnhookWinEvent(it->second.move_hook);
+        if (it->second.destroy_hook) UnhookWinEvent(it->second.destroy_hook);
+        pid_hooks_.erase(it);
+    }
+}
+
+HWND WindowDockManager::get_open_insert_after() const {
+    if (current_overlay_open_ && top_barrier_hwnd_ && IsWindow(top_barrier_hwnd_) && IsWindowVisible(top_barrier_hwnd_)) {
+        return top_barrier_hwnd_;
+    }
+    return HWND_TOPMOST;
+}
+
+std::unordered_set<HWND> WindowDockManager::get_docked_handles() const {
+    std::unordered_set<HWND> s;
+    for (const auto& [hwnd, _] : by_hwnd_) s.insert(hwnd);
+    return s;
+}
+
+bool WindowDockManager::is_scaled_preview(const std::string& tile_id) const {
+    auto it = docked_.find(tile_id);
+    return it != docked_.end() && it->second->is_scaled_preview;
+}
+
+HWND WindowDockManager::get_active_docked_handle(const std::string& tile_id) const {
+    auto it = docked_.find(tile_id);
+    if (it == docked_.end()) return nullptr;
+    const auto& st = *it->second;
+    if (st.board_id != active_board_id_ || st.is_parked_inactive_board) return nullptr;
+    if (st.is_scaled_preview) {
+        return (st.thumb_host && st.thumb_host->is_visible()) ? st.thumb_host->hwnd() : nullptr;
+    }
+    if (st.is_parked_anti_occlusion) return nullptr;
+    return IsWindow(st.handle) ? st.handle : nullptr;
+}
+
+void WindowDockManager::set_active_board(const std::string& board_id) {
+    active_board_id_ = board_id;
+    for (auto& [_, st] : docked_) {
+        if (!IsWindow(st->handle)) continue;
+        if (st->board_id != active_board_id_) {
+            if (st->thumb_host) st->thumb_host->hide();
+            park_inactive_board(*st);
+        } else if (st->is_parked_inactive_board) {
+            st->is_parked_inactive_board = false;
+            st->has_last_rect = false;
+        }
+    }
+}
+
+bool WindowDockManager::dock_window(const std::string& board_id, const std::string& tile_id,
+                                    HWND hwnd, const std::string& process_name, const std::string& title) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+
+    if (hooks_.has_subscribers(OVERGRID_HOOK_WINDOW_DOCKING)) {
+        OvergridWindowDockCtx ctx{};
+        if (cb_.get_tile_snapshot) {
+            if (auto snap = cb_.get_tile_snapshot(tile_id)) ctx.tile = *snap;
+        }
+        ctx.window_handle = reinterpret_cast<uintptr_t>(hwnd);
+        ctx.process_name = process_name.c_str();
+        ctx.title = title.c_str();
+        ctx.cancel = 0;
+        hooks_.invoke(OVERGRID_HOOK_WINDOW_DOCKING, &ctx);
+        if (ctx.cancel) return false;
+    }
+
+    undock_window(tile_id);
+    if (auto it = by_hwnd_.find(hwnd); it != by_hwnd_.end()) {
+        undock_window(it->second->tile_id);
+    }
+
+    if (IsIconic(hwnd) || IsZoomed(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+
+    RECT orig_rc{};
+    GetWindowRect(hwnd, &orig_rc);
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+
+    auto st = std::make_unique<DockedState>();
+    st->board_id = board_id;
+    st->tile_id = tile_id;
+    st->handle = hwnd;
+    st->pid = pid;
+    st->original_rect = orig_rc;
+    st->original_style = style;
+    st->original_ex_style = ex_style;
+    st->was_topmost = (ex_style & WS_EX_TOPMOST) != 0;
+    st->had_layered_style = (ex_style & WS_EX_LAYERED) != 0;
+    st->originally_had_caption = (style & WS_CAPTION) == WS_CAPTION;
+
+    auto* raw = st.get();
+    docked_[tile_id] = std::move(st);
+    by_hwnd_[hwnd] = raw;
+
+    add_pid_hook(pid);
+    lock_native_resize(*raw);
+    refresh_shadow_margins(*raw);
+    return true;
+}
+
+void WindowDockManager::undock_window(const std::string& tile_id) {
+    cleanup_entry(tile_id, true);
+}
+
+void WindowDockManager::undock_board(const std::string& board_id) {
+    std::vector<std::string> ids;
+    for (const auto& [id, st] : docked_) {
+        if (st->board_id == board_id) ids.push_back(id);
+    }
+    for (const auto& id : ids) cleanup_entry(id, true);
+}
+
+void WindowDockManager::undock_all() {
+    std::vector<std::string> ids;
+    ids.reserve(docked_.size());
+    for (const auto& [id, _] : docked_) ids.push_back(id);
+    for (const auto& id : ids) cleanup_entry(id, true);
+}
+
+void WindowDockManager::cleanup_entry(const std::string& tile_id, bool restore_window) {
+    auto it = docked_.find(tile_id);
+    if (it == docked_.end()) return;
+    auto st = std::move(it->second);
+    docked_.erase(it);
+    by_hwnd_.erase(st->handle);
+    release_pid_hook(st->pid);
+
+    if (st->thumb_host) {
+        st->thumb_host->unregister();
+        st->thumb_host.reset();
+    }
+
+    if (restore_window && IsWindow(st->handle)) {
+        clear_clip_region(*st);
+        restore_direct_transparency(*st);
+        restore_native_resize(*st);
+
+        HWND insert_after = st->was_topmost ? HWND_TOPMOST : HWND_NOTOPMOST;
+        int w = std::max<int>(200, st->original_rect.right - st->original_rect.left);
+        int h = std::max<int>(150, st->original_rect.bottom - st->original_rect.top);
+        SetWindowPos(st->handle, insert_after,
+                     st->original_rect.left, st->original_rect.top, w, h,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+void WindowDockManager::check_alive_windows() {
+    std::vector<std::string> dead;
+    for (const auto& [id, st] : docked_) {
+        if (!IsWindow(st->handle)) dead.push_back(id);
+    }
+    for (const auto& id : dead) {
+        cleanup_entry(id, false);
+        if (cb_.on_window_closed) cb_.on_window_closed(id);
+    }
+}
+
+void WindowDockManager::on_win_event(DWORD event, HWND hwnd, LONG id_object, LONG id_child) {
+    if (event == EVENT_OBJECT_DESTROY) {
+        if (id_object == OBJID_WINDOW && id_child == 0) {
+            if (auto it = by_hwnd_.find(hwnd); it != by_hwnd_.end()) {
+                std::string tile_id = it->second->tile_id;
+                cleanup_entry(tile_id, false);
+                if (cb_.on_window_closed) cb_.on_window_closed(tile_id);
+            }
+        }
+        return;
+    }
+
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        if (current_overlay_open_) {
+            if (auto it = by_hwnd_.find(hwnd); it != by_hwnd_.end()) {
+                auto* st = it->second;
+                if (st->board_id == active_board_id_) {
+                    if (cb_.on_window_activated) cb_.on_window_activated(st->tile_id);
+                    if (!st->is_parked_inactive_board && !st->is_parked_anti_occlusion && st->has_last_rect) {
+                        evaluate_bounds_and_fullscreen(*st, true);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (event == EVENT_SYSTEM_MOVESIZESTART || event == EVENT_SYSTEM_MOVESIZEEND) {
+        if (is_applying_pos_) return;
+        auto it = by_hwnd_.find(hwnd);
+        if (it == by_hwnd_.end()) return;
+        auto* st = it->second;
+        if (st->board_id != active_board_id_ || st->is_parked_inactive_board || !st->has_last_rect || !IsWindow(hwnd) || IsIconic(hwnd))
+            return;
+
+        if (event == EVENT_SYSTEM_MOVESIZESTART) {
+            PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+            snap_to_cell(*st, true);
+        } else {
+            snap_to_cell(*st, false);
+        }
+        return;
+    }
+
+    if (is_applying_pos_ || id_object != OBJID_WINDOW || id_child != 0) return;
+    auto it = by_hwnd_.find(hwnd);
+    if (it == by_hwnd_.end()) return;
+    auto* st = it->second;
+    if (st->board_id != active_board_id_ || st->is_parked_inactive_board || !st->has_last_rect || !IsWindow(hwnd) || IsIconic(hwnd))
+        return;
+    if (now_seconds() < st->ignore_events_until) return;
+
+    evaluate_bounds_and_fullscreen(*st, true);
+}
+
+void WindowDockManager::sync_all(
+    bool is_overlay_open,
+    int default_hidden_opacity,
+    const std::unordered_map<std::string, RECT>& cell_rects,
+    const std::unordered_map<std::string, int>& per_tile_opacities,
+    const std::unordered_map<std::string, bool>& per_tile_visible_when_hidden,
+    bool force) {
+
+    current_overlay_open_ = is_overlay_open;
+    current_hidden_opacity_ = default_hidden_opacity;
+    check_alive_windows();
+
+    struct PendingMove {
+        DockedState* st;
+        RECT cell_rect;
+        RECT adjusted_rect;
+        HWND insert_after;
+        int opacity;
+        bool is_hidden;
+    };
+    std::vector<PendingMove> batch_moves;
+    batch_moves.reserve(docked_.size());
+
+    for (auto& [tile_id, st_ptr] : docked_) {
+        auto& st = *st_ptr;
+        if (st.board_id != active_board_id_) {
+            if (!st.is_parked_inactive_board) park_inactive_board(st);
+            continue;
+        }
+
+        bool vis_hidden = true;
+        if (auto it = per_tile_visible_when_hidden.find(tile_id); it != per_tile_visible_when_hidden.end())
+            vis_hidden = it->second;
+
+        int tile_op = default_hidden_opacity;
+        if (auto it = per_tile_opacities.find(tile_id); it != per_tile_opacities.end())
+            tile_op = it->second;
+        int eff_hidden_op = vis_hidden ? std::clamp(tile_op, 0, 100) : 0;
+
+        auto rect_it = cell_rects.find(tile_id);
+        if (rect_it == cell_rects.end()) {
+            if (!is_overlay_open && (!vis_hidden || eff_hidden_op <= 0)) {
+                st.cur_tile_hidden_opacity = eff_hidden_op;
+                st.cur_tile_visible_when_hidden = vis_hidden;
+                st.last_overlay_open = 0;
+                st.last_opacity = eff_hidden_op;
+                st.last_visible_when_hidden = vis_hidden;
+                park_inactive_board(st);
+            }
+            continue;
+        }
+
+        RECT rect = rect_it->second;
+        bool r_changed = force || st.is_parked_inactive_board || rect_changed(st.has_last_rect, st.last_target_rect, rect);
+        bool m_changed = force || (st.last_overlay_open != (is_overlay_open ? 1 : 0));
+        bool o_changed = force || (!is_overlay_open && (st.last_opacity != eff_hidden_op || st.last_visible_when_hidden != vis_hidden));
+
+        if (!r_changed && !m_changed && !o_changed) continue;
+
+        if (r_changed || m_changed) st.rapid_fight_count = 0;
+
+        st.cur_tile_hidden_opacity = eff_hidden_op;
+        st.cur_tile_visible_when_hidden = vis_hidden;
+        st.is_parked_inactive_board = false;
+        st.last_target_rect = rect;
+        st.has_last_rect = true;
+        st.last_overlay_open = is_overlay_open ? 1 : 0;
+        st.last_opacity = is_overlay_open ? 100 : eff_hidden_op;
+        st.last_visible_when_hidden = vis_hidden;
+
+        if (is_overlay_open) {
+            restore_direct_transparency(st);
+            RECT cur_rc{};
+            if (GetWindowRect(st.handle, &cur_rc) && is_borderless_fullscreen(st, cur_rc)) {
+                st.is_fullscreen_confined = true;
+                if (st.is_scaled_preview) {
+                    enter_scaled_preview(st, rect, 100);
+                } else {
+                    st.is_parked_anti_occlusion = false;
+                    if (st.thumb_host) st.thumb_host->hide();
+                    apply_fullscreen_clamp(st, rect, true);
+                }
+                continue;
+            }
+            st.is_fullscreen_confined = false;
+
+            int op = 100;
+            if (!apply_position_hook(st, rect, false, op)) continue;
+
+            if (st.thumb_host) st.thumb_host->hide();
+            if (!st.is_region_clipped && !st.has_cached_shadows) refresh_shadow_margins(st);
+            if (IsIconic(st.handle) || IsZoomed(st.handle)) ShowWindow(st.handle, SW_RESTORE);
+            if (op < 100) apply_direct_transparency(st, op, false);
+
+            batch_moves.push_back({ &st, rect, compensate_shadow_margins(st, rect), get_open_insert_after(), op, false });
+        } else if (!vis_hidden) {
+            park_inactive_board(st);
+        } else {
+            RECT cur_rc{};
+            bool is_fs = st.is_fullscreen_confined || (GetWindowRect(st.handle, &cur_rc) && is_borderless_fullscreen(st, cur_rc));
+            st.is_fullscreen_confined = is_fs;
+
+            int op = eff_hidden_op;
+            if (!apply_position_hook(st, rect, is_fs, op)) continue;
+
+            if (st.is_scaled_preview && !is_fs) {
+                park_topmost_1px(st);
+                if (op > 0) {
+                    if (!st.thumb_host) st.thumb_host = std::make_unique<DwmThumbnailHost>(hinst_);
+                    st.thumb_host->attach_source(st.handle);
+                    st.thumb_host->update_bounds_and_opacity(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, op);
+                } else if (st.thumb_host) {
+                    st.thumb_host->hide();
+                }
+                continue;
+            }
+
+            if (st.thumb_host) st.thumb_host->hide();
+            st.is_parked_anti_occlusion = false;
+
+            if (apply_direct_transparency(st, op, true)) {
+                RECT target = is_fs ? rect : compensate_shadow_margins(st, rect);
+                batch_moves.push_back({ &st, rect, target, HWND_TOPMOST, op, true });
+            } else {
+                park_topmost_1px(st);
+                if (op > 0) {
+                    if (!st.thumb_host) st.thumb_host = std::make_unique<DwmThumbnailHost>(hinst_);
+                    st.thumb_host->attach_source(st.handle);
+                    st.thumb_host->update_bounds_and_opacity(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, op);
+                }
+            }
+        }
+    }
+
+    // Atomic batched DeferWindowPos with SWP_ASYNCWINDOWPOS — eliminates sequential stalls!
+    if (!batch_moves.empty()) {
+        is_applying_pos_ = true;
+        double now = now_seconds();
+        HDWP hdwp = BeginDeferWindowPos(static_cast<int>(batch_moves.size()));
+        for (const auto& m : batch_moves) {
+            m.st->ignore_events_until = now + (m.is_hidden ? 0.12 : 0.05);
+            int w = std::max<int>(60, m.adjusted_rect.right - m.adjusted_rect.left);
+            int h = std::max<int>(50, m.adjusted_rect.bottom - m.adjusted_rect.top);
+            UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS;
+            if (hdwp) {
+                hdwp = DeferWindowPos(hdwp, m.st->handle, m.insert_after, m.adjusted_rect.left, m.adjusted_rect.top, w, h, flags);
+            } else {
+                SetWindowPos(m.st->handle, m.insert_after, m.adjusted_rect.left, m.adjusted_rect.top, w, h, flags);
+            }
+        }
+        if (hdwp) EndDeferWindowPos(hdwp);
+        is_applying_pos_ = false;
+
+        // Post-position containment check (clip stubborn minimum-size apps strictly to cell bounds)
+        for (const auto& m : batch_moves) {
+            enforce_containment(*m.st, m.cell_rect, m.opacity);
+        }
+    }
+}
+
+void WindowDockManager::evaluate_bounds_and_fullscreen(DockedState& st, bool from_hook) {
+    if (!st.has_last_rect) return;
+    RECT cur_rc{};
+    if (!GetWindowRect(st.handle, &cur_rc)) return;
+
+    const RECT& cell = st.last_target_rect;
+    bool is_fs = is_borderless_fullscreen(st, cur_rc);
+
+    if (is_fs) {
+        bool outside =
+            std::abs(cur_rc.left - cell.left) > 4 ||
+            std::abs(cur_rc.top - cell.top) > 4 ||
+            std::abs((cur_rc.right - cur_rc.left) - (cell.right - cell.left)) > 8 ||
+            std::abs((cur_rc.bottom - cur_rc.top) - (cell.bottom - cell.top)) > 8;
+        bool lost_topmost = (GetWindowLongPtrW(st.handle, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+
+        if (st.is_parked_anti_occlusion && st.is_fullscreen_confined) return;
+        if (!st.is_fullscreen_confined || outside || lost_topmost) {
+            st.is_fullscreen_confined = true;
+            st.is_parked_anti_occlusion = false;
+            if (st.is_scaled_preview) {
+                st.is_scaled_preview = false;
+                if (cb_.on_scaled_changed) cb_.on_scaled_changed(st.tile_id, false);
+            }
+            if (st.thumb_host) st.thumb_host->hide();
+            apply_fullscreen_clamp(st, cell, !from_hook);
+        }
+        return;
+    }
+
+    if (st.is_fullscreen_confined && !is_fs) {
+        st.is_fullscreen_confined = false;
+        st.is_parked_anti_occlusion = false;
+        st.ignore_events_until = now_seconds() + 0.12;
+        lock_native_resize(st);
+        st.has_last_rect = false;
+        return;
+    }
+
+    if (!st.is_parked_anti_occlusion && !st.is_scaled_preview) {
+        RECT visible = get_visible_rect(st.handle);
+        RECT unclipped = get_unclipped_visible_rect(st);
+        bool is_zoomed = IsZoomed(st.handle) != FALSE;
+        bool lost_topmost = (GetWindowLongPtrW(st.handle, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+
+        bool out_of_bounds = false;
+        if (st.is_region_clipped) {
+            bool drifted = std::abs(unclipped.left - cell.left) > 2 || std::abs(unclipped.top - cell.top) > 2;
+            RECT rgn_box{};
+            int rtype = GetWindowRgnBox(st.handle, &rgn_box);
+            bool broken = rtype == 0 ||
+                cur_rc.left + rgn_box.left < cell.left - 2 ||
+                cur_rc.top + rgn_box.top < cell.top - 2 ||
+                cur_rc.left + rgn_box.right > cell.right + 2 ||
+                cur_rc.top + rgn_box.bottom > cell.bottom + 2;
+            out_of_bounds = is_zoomed || lost_topmost || drifted || broken;
+        } else {
+            out_of_bounds = is_zoomed || lost_topmost ||
+                std::abs(visible.left - cell.left) > 2 ||
+                std::abs(visible.top - cell.top) > 2 ||
+                std::abs((visible.right - visible.left) - (cell.right - cell.left)) > 4 ||
+                std::abs((visible.bottom - visible.top) - (cell.bottom - cell.top)) > 4;
+        }
+
+        if (out_of_bounds) {
+            if (from_hook && (now_seconds() - st.last_native_snap) < 0.016) return;
+            snap_to_cell(st, from_hook);
+        }
+    }
+}
+
+void WindowDockManager::snap_to_cell(DockedState& st, bool force_cancel_mode) {
+    if (!st.has_last_rect || !IsWindow(st.handle)) return;
+    if (st.is_parked_anti_occlusion || st.is_parked_inactive_board || st.is_scaled_preview) return;
+
+    const RECT& cell = st.last_target_rect;
+    double now = now_seconds();
+    if ((now - st.last_fight_check) < 0.65) st.rapid_fight_count++;
+    else st.rapid_fight_count = 1;
+    st.last_fight_check = now;
+    st.last_native_snap = now;
+
+    if (force_cancel_mode) PostMessageW(st.handle, WM_CANCELMODE, 0, 0);
+
+    bool only_reposition = st.is_region_clipped && st.rapid_fight_count >= 3;
+
+    is_applying_pos_ = true;
+    if (IsZoomed(st.handle)) ShowWindow(st.handle, SW_RESTORE);
+    RECT adj = compensate_shadow_margins(st, cell);
+    UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS;
+    if (only_reposition) flags |= SWP_NOSIZE;
+    SetWindowPos(st.handle, get_open_insert_after(),
+                 adj.left, adj.top,
+                 std::max<int>(60, adj.right - adj.left),
+                 std::max<int>(50, adj.bottom - adj.top), flags);
+    is_applying_pos_ = false;
+
+    enforce_containment(st, cell, current_overlay_open_ ? 100 : st.cur_tile_hidden_opacity);
+    if (current_overlay_open_ && cb_.on_window_activated) cb_.on_window_activated(st.tile_id);
+}
+
+void WindowDockManager::enforce_containment(DockedState& st, const RECT& cell, int opacity) {
+    RECT unclipped = get_unclipped_visible_rect(st);
+    int cw = cell.right - cell.left;
+    int ch = cell.bottom - cell.top;
+    int uw = unclipped.right - unclipped.left;
+    int uh = unclipped.bottom - unclipped.top;
+
+    bool overflows = uw > cw + 2 || uh > ch + 2 ||
+                     unclipped.left < cell.left - 2 || unclipped.top < cell.top - 2 ||
+                     unclipped.right > cell.right + 2 || unclipped.bottom > cell.bottom + 2;
+
+    if (overflows || st.rapid_fight_count >= 2) {
+        if (apply_clip_region(st, cell)) {
+            if (st.thumb_host) st.thumb_host->hide();
+            st.is_parked_anti_occlusion = false;
+            if (st.is_scaled_preview) {
+                st.is_scaled_preview = false;
+                if (cb_.on_scaled_changed) cb_.on_scaled_changed(st.tile_id, false);
+            }
+        } else {
+            enter_scaled_preview(st, cell, opacity);
+        }
+    } else {
+        clear_clip_region(st);
+        st.is_parked_anti_occlusion = false;
+        if (st.is_scaled_preview) {
+            st.is_scaled_preview = false;
+            if (cb_.on_scaled_changed) cb_.on_scaled_changed(st.tile_id, false);
+        }
+    }
+}
+
+void WindowDockManager::apply_fullscreen_clamp(DockedState& st, const RECT& cell, bool allow_dwm_fallback) {
+    if (!IsWindow(st.handle) || st.board_id != active_board_id_) return;
+    RECT cur{};
+    if (GetWindowRect(st.handle, &cur) && !is_borderless_fullscreen(st, cur)) {
+        st.is_fullscreen_confined = false;
+        return;
+    }
+
+    RECT target = st.has_last_rect ? st.last_target_rect : cell;
+    int opacity = current_overlay_open_ ? 100 : (st.cur_tile_visible_when_hidden ? st.cur_tile_hidden_opacity : 0);
+    if (!current_overlay_open_ && !st.cur_tile_visible_when_hidden) {
+        park_inactive_board(st);
+        return;
+    }
+    if (!apply_position_hook(st, target, true, opacity)) return;
+
+    is_applying_pos_ = true;
+    st.ignore_events_until = now_seconds() + 0.09;
+    clear_clip_region(st);
+    if (current_overlay_open_ && opacity >= 100) restore_direct_transparency(st);
+
+    SetWindowPos(st.handle, get_open_insert_after(),
+                 target.left, target.top,
+                 std::max<int>(80, target.right - target.left),
+                 std::max<int>(60, target.bottom - target.top),
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+
+    if (!current_overlay_open_ || opacity < 100) {
+        apply_direct_transparency(st, opacity, !current_overlay_open_);
+    }
+    is_applying_pos_ = false;
+
+    if (allow_dwm_fallback) {
+        RECT actual{};
+        GetWindowRect(st.handle, &actual);
+        if ((actual.right - actual.left) > (target.right - target.left) + 16 ||
+            (actual.bottom - actual.top) > (target.bottom - target.top) + 16) {
+            enter_scaled_preview(st, target, opacity);
+        } else {
+            clear_clip_region(st);
+        }
+    }
+    if (current_overlay_open_ && cb_.on_window_activated) cb_.on_window_activated(st.tile_id);
+}
+
+void WindowDockManager::enter_scaled_preview(DockedState& st, const RECT& rect, int opacity) {
+    park_topmost_1px(st);
+    if (opacity > 0) {
+        if (!st.thumb_host) st.thumb_host = std::make_unique<DwmThumbnailHost>(hinst_);
+        st.thumb_host->attach_source(st.handle);
+        st.thumb_host->update_bounds_and_opacity(
+            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, opacity, get_open_insert_after());
+    } else if (st.thumb_host) {
+        st.thumb_host->hide();
+    }
+    if (!st.is_scaled_preview) {
+        st.is_scaled_preview = true;
+        if (cb_.on_scaled_changed) cb_.on_scaled_changed(st.tile_id, true);
+    }
+    if (current_overlay_open_ && cb_.on_window_activated) cb_.on_window_activated(st.tile_id);
+}
+
+void WindowDockManager::park_inactive_board(DockedState& st) {
+    if (st.is_parked_inactive_board) return;
+    if (st.thumb_host) st.thumb_host->hide();
+    clear_clip_region(st);
+
+    RECT rightmost = monitors_.virtual_rightmost_bounds();
+    is_applying_pos_ = true;
+    st.ignore_events_until = now_seconds() + 0.22;
+    apply_direct_transparency(st, 0, true);
+    SetWindowPos(st.handle, HWND_BOTTOM,
+                 rightmost.right + 100, rightmost.top + 40, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+    st.is_parked_inactive_board = true;
+    is_applying_pos_ = false;
+}
+
+void WindowDockManager::park_topmost_1px(DockedState& st) {
+    clear_clip_region(st);
+    RECT rightmost = monitors_.virtual_rightmost_bounds();
+    is_applying_pos_ = true;
+    st.ignore_events_until = now_seconds() + 0.22;
+    LONG_PTR ex = GetWindowLongPtrW(st.handle, GWL_EXSTYLE);
+    SetWindowLongPtrW(st.handle, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+    if (SetLayeredWindowAttributes(st.handle, 0, 255, LWA_ALPHA)) st.is_direct_layered_applied = true;
+    SetWindowPos(st.handle, HWND_TOPMOST,
+                 rightmost.right - 1, rightmost.top + 80, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+    st.is_parked_anti_occlusion = true;
+    is_applying_pos_ = false;
+}
+
+void WindowDockManager::bring_to_front(const std::string& tile_id) {
+    auto it = docked_.find(tile_id);
+    if (it == docked_.end()) return;
+    auto& st = *it->second;
+    if (!IsWindow(st.handle) || st.board_id != active_board_id_ || st.is_parked_inactive_board) return;
+    if (st.is_scaled_preview || st.is_parked_anti_occlusion) return;
+
+    restore_direct_transparency(st);
+    SetForegroundWindow(st.handle);
+    if (current_overlay_open_ && cb_.on_window_activated) cb_.on_window_activated(tile_id);
+}
+
+bool WindowDockManager::apply_position_hook(DockedState& st, RECT& target, bool is_fs, int& opacity) {
+    if (!hooks_.has_subscribers(OVERGRID_HOOK_WINDOW_POSITIONING)) return true;
+
+    OvergridWindowPosCtx ctx{};
+    if (cb_.get_tile_snapshot) {
+        if (auto snap = cb_.get_tile_snapshot(st.tile_id)) ctx.tile = *snap;
+    }
+    ctx.window_handle = reinterpret_cast<uintptr_t>(st.handle);
+    ctx.left = target.left;
+    ctx.top = target.top;
+    ctx.width = target.right - target.left;
+    ctx.height = target.bottom - target.top;
+    ctx.is_fullscreen = is_fs ? 1 : 0;
+    ctx.opacity = opacity;
+    ctx.cancel = 0;
+
+    hooks_.invoke(OVERGRID_HOOK_WINDOW_POSITIONING, &ctx);
+    if (ctx.cancel) return false;
+
+    target.left = ctx.left;
+    target.top = ctx.top;
+    target.right = ctx.left + std::max(60, ctx.width);
+    target.bottom = ctx.top + std::max(50, ctx.height);
+    opacity = std::clamp(ctx.opacity, 0, 100);
+    return true;
+}
+
+bool WindowDockManager::apply_direct_transparency(DockedState& st, int opacity_percent, bool click_through) {
+    LONG_PTR ex = GetWindowLongPtrW(st.handle, GWL_EXSTYLE);
+    LONG_PTR next = ex | WS_EX_LAYERED;
+    if (click_through) next |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    else next &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+    if (next != ex) SetWindowLongPtrW(st.handle, GWL_EXSTYLE, next);
+
+    BYTE alpha = opacity_percent <= 0
+        ? static_cast<BYTE>(1)
+        : static_cast<BYTE>(std::clamp<int>(static_cast<int>(std::lround(opacity_percent * 2.55)), 2, 255));
+    if (SetLayeredWindowAttributes(st.handle, 0, alpha, LWA_ALPHA)) {
+        st.is_direct_layered_applied = true;
+        return true;
+    }
+    return false;
+}
+
+void WindowDockManager::restore_direct_transparency(DockedState& st) {
+    if (!st.is_direct_layered_applied) return;
+    st.is_direct_layered_applied = false;
+    if (!IsWindow(st.handle)) return;
+    SetLayeredWindowAttributes(st.handle, 0, 255, LWA_ALPHA);
+    LONG_PTR ex = GetWindowLongPtrW(st.handle, GWL_EXSTYLE);
+    ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+    if (!st.had_layered_style) ex &= ~WS_EX_LAYERED;
+    SetWindowLongPtrW(st.handle, GWL_EXSTYLE, ex);
+}
+
+void WindowDockManager::lock_native_resize(DockedState& st) {
+    if (!IsWindow(st.handle)) return;
+    LONG_PTR cur = GetWindowLongPtrW(st.handle, GWL_STYLE);
+    LONG_PTR locked = cur & ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    if (locked != cur) {
+        SetWindowLongPtrW(st.handle, GWL_STYLE, locked);
+        SetWindowPos(st.handle, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+    }
+    st.is_native_resize_locked = true;
+
+    HMENU hmenu = GetSystemMenu(st.handle, FALSE);
+    if (hmenu) {
+        if (!st.is_system_menu_locked) {
+            st.orig_move_state = GetMenuState(hmenu, SC_MOVE, MF_BYCOMMAND);
+            st.orig_size_state = GetMenuState(hmenu, SC_SIZE, MF_BYCOMMAND);
+            st.orig_max_state = GetMenuState(hmenu, SC_MAXIMIZE, MF_BYCOMMAND);
+            st.is_system_menu_locked = true;
+        }
+        constexpr UINT dis = MF_BYCOMMAND | MF_GRAYED | MF_DISABLED;
+        EnableMenuItem(hmenu, SC_MOVE, dis);
+        EnableMenuItem(hmenu, SC_SIZE, dis);
+        EnableMenuItem(hmenu, SC_MAXIMIZE, dis);
+    }
+}
+
+void WindowDockManager::restore_native_resize(DockedState& st) {
+    if (!IsWindow(st.handle)) return;
+    if (st.is_native_resize_locked) {
+        st.is_native_resize_locked = false;
+        LONG_PTR cur = GetWindowLongPtrW(st.handle, GWL_STYLE);
+        LONG_PTR mask = st.original_style & (WS_THICKFRAME | WS_MAXIMIZEBOX);
+        SetWindowLongPtrW(st.handle, GWL_STYLE, cur | mask);
+        SetWindowPos(st.handle, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+    }
+    if (st.is_system_menu_locked) {
+        st.is_system_menu_locked = false;
+        HMENU hmenu = GetSystemMenu(st.handle, FALSE);
+        if (hmenu) {
+            auto restore_item = [&](UINT cmd, UINT orig) {
+                if (orig == UINT_MAX) return;
+                bool was_dis = (orig & (MF_GRAYED | MF_DISABLED)) != 0;
+                EnableMenuItem(hmenu, cmd, MF_BYCOMMAND | (was_dis ? (MF_GRAYED | MF_DISABLED) : MF_ENABLED));
+            };
+            restore_item(SC_MOVE, st.orig_move_state);
+            restore_item(SC_SIZE, st.orig_size_state);
+            restore_item(SC_MAXIMIZE, st.orig_max_state);
+        }
+    }
+}
+
+void WindowDockManager::refresh_shadow_margins(DockedState& st) {
+    if (st.is_region_clipped || !IsWindow(st.handle)) return;
+    RECT win_rc{}, ext_rc{};
+    if (GetWindowRect(st.handle, &win_rc) &&
+        SUCCEEDED(DwmGetWindowAttribute(st.handle, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rc, sizeof(ext_rc)))) {
+        st.shadow_left = std::clamp<int>(ext_rc.left - win_rc.left, 0, 16);
+        st.shadow_top = std::clamp<int>(ext_rc.top - win_rc.top, 0, 16);
+        st.shadow_right = std::clamp<int>(win_rc.right - ext_rc.right, 0, 16);
+        st.shadow_bottom = std::clamp<int>(win_rc.bottom - ext_rc.bottom, 0, 16);
+        st.has_cached_shadows = true;
+    }
+}
+
+RECT WindowDockManager::compensate_shadow_margins(DockedState& st, const RECT& target) {
+    if (!st.has_cached_shadows && !st.is_region_clipped) refresh_shadow_margins(st);
+    if (st.has_cached_shadows) {
+        return {
+            target.left - st.shadow_left,
+            target.top - st.shadow_top,
+            target.right + st.shadow_right,
+            target.bottom + st.shadow_bottom
+        };
+    }
+    return target;
+}
+
+RECT WindowDockManager::get_unclipped_visible_rect(const DockedState& st) const {
+    RECT wr{};
+    if (GetWindowRect(st.handle, &wr)) {
+        if (st.has_cached_shadows) {
+            return { wr.left + st.shadow_left, wr.top + st.shadow_top, wr.right - st.shadow_right, wr.bottom - st.shadow_bottom };
+        }
+        return wr;
+    }
+    return get_visible_rect(st.handle);
+}
+
+RECT WindowDockManager::get_visible_rect(HWND hwnd) const {
+    RECT ext{};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext, sizeof(ext)))) return ext;
+    RECT wr{};
+    GetWindowRect(hwnd, &wr);
+    return wr;
+}
+
+bool WindowDockManager::apply_clip_region(DockedState& st, const RECT& cell) {
+    RECT wr{};
+    if (!IsWindow(st.handle) || !GetWindowRect(st.handle, &wr)) return false;
+    int l = std::max<int>(0, cell.left - wr.left);
+    int t = std::max<int>(0, cell.top - wr.top);
+    int r = std::max<int>(l + 1, cell.right - wr.left);
+    int b = std::max<int>(t + 1, cell.bottom - wr.top);
+    HRGN rgn = CreateRectRgn(l, t, r, b);
+    if (!rgn) return false;
+    if (SetWindowRgn(st.handle, rgn, TRUE) == 0) {
+        DeleteObject(rgn);
+        return false;
+    }
+    st.is_region_clipped = true;
+    return true;
+}
+
+void WindowDockManager::clear_clip_region(DockedState& st) {
+    if (!st.is_region_clipped) return;
+    st.is_region_clipped = false;
+    if (IsWindow(st.handle)) SetWindowRgn(st.handle, nullptr, TRUE);
+}
+
+bool WindowDockManager::is_borderless_fullscreen(const DockedState& st, const RECT& cur_rc) const {
+    LONG_PTR style = GetWindowLongPtrW(st.handle, GWL_STYLE);
+    bool has_caption = (style & WS_CAPTION) == WS_CAPTION;
+    auto mon = monitors_.from_rect(cur_rc);
+    int mw = mon.bounds.right - mon.bounds.left;
+    int mh = mon.bounds.bottom - mon.bounds.top;
+    bool covers = (cur_rc.right - cur_rc.left) >= mw - 24 && (cur_rc.bottom - cur_rc.top) >= mh - 24;
+    return covers || (st.originally_had_caption && !has_caption);
+}
+
+bool WindowDockManager::rect_changed(bool has_prev, const RECT& prev, const RECT& cur) {
+    if (!has_prev) return true;
+    return std::abs(prev.left - cur.left) > 2 ||
+           std::abs(prev.top - cur.top) > 2 ||
+           std::abs(prev.right - cur.right) > 2 ||
+           std::abs(prev.bottom - cur.bottom) > 2;
+}
+
+} // namespace overgrid
