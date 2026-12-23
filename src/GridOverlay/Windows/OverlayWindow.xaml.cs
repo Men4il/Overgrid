@@ -37,7 +37,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private readonly Dictionary<string, Border> _windowHostBorders = new();
     private readonly Dictionary<string, Border> _tileCards = new();
     private readonly Dictionary<string, TileFloatingControlsWindow> _floatingControls = new();
-    private readonly List<FrameworkElement> _openModeOnlyChrome = new();
+    private readonly List<(FrameworkElement Element, double RestingOpacity)> _openModeOnlyChrome = new();
     private readonly Dictionary<int, Action> _pluginHotkeys = new();
     private readonly DispatcherTimer _watchdogTimer;
     private readonly DispatcherTimer _edgeSensorTimer;
@@ -84,6 +84,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private StackPanel HubPillStack => _dockBarWindow.HubPillStack;
     private Border ActiveBoardPillBorder => _dockBarWindow.ActiveBoardPillBorder;
     private TextBlock ActiveBoardPillText => _dockBarWindow.ActiveBoardPillText;
+    private Border HubNavBorder => _dockBarWindow.HubNavBorder;
     private StackPanel HubNavStack => _dockBarWindow.HubNavStack;
     private StackPanel HubActionsStack => _dockBarWindow.HubActionsStack;
     private StackPanel PluginDockStartSlot => _dockBarWindow.PluginDockStartSlot;
@@ -92,7 +93,10 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
     private System.Windows.Controls.Button TabBtnSettings => _dockBarWindow.TabBtnSettings;
     private System.Windows.Controls.Button TabBtnPlugins => _dockBarWindow.TabBtnPlugins;
     private Border PillDivider => _dockBarWindow.PillDivider;
+    private System.Windows.Controls.Button BtnAddQuick => _dockBarWindow.BtnAddQuick;
     private System.Windows.Controls.Button BtnPinQuick => _dockBarWindow.BtnPinQuick;
+    private System.Windows.Controls.Button BtnHideQuick => _dockBarWindow.BtnHideQuick;
+    private System.Windows.Controls.Button BtnExitQuick => _dockBarWindow.BtnExitQuick;
     private Border HubDrawerBorder => _dockBarWindow.HubDrawerBorder;
     private ScaleTransform DrawerScaleTransform => _dockBarWindow.DrawerScaleTransform;
     private TranslateTransform DrawerSlideTransform => _dockBarWindow.DrawerSlideTransform;
@@ -728,40 +732,67 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         ActiveBoardPillBorder.Visibility = isVertical ? Visibility.Collapsed : Visibility.Visible;
         ActiveBoardPillBorder.Margin = isVertical ? new Thickness(0, 0, 0, 8) : new Thickness(0, 0, 10, 0);
 
-        for (int i = 0; i < HubActionsStack.Children.Count; i++)
+        // Uniform, compact button scaling on vertical side rails (34x34 squares, 16px icons)
+        // vs generous horizontal dock pill buttons (42x38, 18-20px icons).
+        double btnW = isVertical ? 34 : 42;
+        double btnH = isVertical ? 34 : 38;
+        double navIconSize = isVertical ? 16 : 19;
+        double actionIconSize = isVertical ? 16 : 18;
+        double plusIconSize = isVertical ? 17 : 20;
+
+        HubNavBorder.Padding = isVertical ? new Thickness(3) : new Thickness(4);
+        HubNavBorder.CornerRadius = new CornerRadius(isVertical ? 13 : 14);
+
+        var navButtons = new[] { TabBtnBoard, TabBtnSettings, TabBtnPlugins };
+        for (int i = 0; i < navButtons.Length; i++)
         {
-            if (HubActionsStack.Children[i] is FrameworkElement fe)
-            {
-                bool isLast = i == HubActionsStack.Children.Count - 1;
-                fe.Margin = isLast
-                    ? new Thickness(0)
-                    : isVertical
-                        ? new Thickness(0, 0, 0, 6)
-                        : new Thickness(0, 0, 6, 0);
-            }
+            bool isLast = i == navButtons.Length - 1;
+            navButtons[i].Width = btnW;
+            navButtons[i].Height = btnH;
+            navButtons[i].FontSize = navIconSize;
+            navButtons[i].Margin = isLast
+                ? new Thickness(0)
+                : isVertical
+                    ? new Thickness(0, 0, 0, 3)
+                    : new Thickness(0, 0, 4, 0);
         }
 
-        PillDivider.Width = isVertical ? 34 : 1;
-        PillDivider.Height = isVertical ? 1 : 22;
-        PillDivider.Margin = isVertical ? new Thickness(0, 10, 0, 10) : new Thickness(12, 0, 12, 0);
+        var actionButtons = new[] { BtnAddQuick, BtnPinQuick, BtnHideQuick, BtnExitQuick };
+        for (int i = 0; i < actionButtons.Length; i++)
+        {
+            bool isLast = i == actionButtons.Length - 1;
+            actionButtons[i].Width = btnW;
+            actionButtons[i].Height = btnH;
+            actionButtons[i].FontSize = i == 0 ? plusIconSize : actionIconSize;
+            actionButtons[i].Margin = isLast
+                ? new Thickness(0)
+                : isVertical
+                    ? new Thickness(0, 0, 0, 5)
+                    : new Thickness(0, 0, 6, 0);
+        }
 
+        PillDivider.Width = isVertical ? 22 : 1;
+        PillDivider.Height = isVertical ? 1 : 22;
+        PillDivider.Margin = isVertical ? new Thickness(0, 8, 0, 8) : new Thickness(12, 0, 12, 0);
+
+        HubDrawerBorder.Width = isVertical ? 640 : 680;
         HubOuterStack.Orientation = isVertical ? System.Windows.Controls.Orientation.Horizontal : System.Windows.Controls.Orientation.Vertical;
         HubOuterStack.Children.Clear();
         if (edge is DockEdge.Bottom or DockEdge.Right)
         {
             HubOuterStack.Children.Add(HubDrawerBorder);
             HubOuterStack.Children.Add(HubPillStack);
-            HubDrawerBorder.Margin = edge == DockEdge.Bottom ? new Thickness(0, 4, 0, 12) : new Thickness(0, 0, 12, 0);
+            HubDrawerBorder.Margin = edge == DockEdge.Bottom ? new Thickness(0, 4, 0, 12) : new Thickness(0, 0, 10, 0);
             HubDrawerBorder.BorderThickness = edge == DockEdge.Bottom ? new Thickness(0, 0, 0, 1) : new Thickness(0, 0, 1, 0);
-            HubDrawerBorder.Padding = edge == DockEdge.Bottom ? new Thickness(2, 2, 2, 12) : new Thickness(2, 2, 12, 2);
+            HubDrawerBorder.Padding = edge == DockEdge.Bottom ? new Thickness(2, 2, 2, 12) : new Thickness(2, 2, 10, 2);
         }
         else
         {
             HubOuterStack.Children.Add(HubPillStack);
             HubOuterStack.Children.Add(HubDrawerBorder);
-            HubDrawerBorder.Margin = edge == DockEdge.Top ? new Thickness(0, 12, 0, 4) : new Thickness(12, 0, 0, 0);
+            HubDrawerBorder.Margin = edge == DockEdge.Top ? new Thickness(0, 12, 0, 4) : new Thickness(10, 0, 0, 0);
             HubDrawerBorder.BorderThickness = edge == DockEdge.Top ? new Thickness(0, 1, 0, 0) : new Thickness(1, 0, 0, 0);
-            HubDrawerBorder.Padding = edge == DockEdge.Top ? new Thickness(2, 12, 2, 2) : new Thickness(12, 2, 2, 2);
+            HubDrawerBorder.Padding = edge == DockEdge.Top ? new Thickness(2, 12, 2, 2) : new Thickness(10, 2, 2, 2);
         }
 
         HubDrawerBorder.RenderTransformOrigin = edge switch
@@ -844,9 +875,9 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 DockBarContainer.VerticalAlignment = VerticalAlignment.Center;
                 DockBarContainer.Margin = new Thickness(0);
 
-                UnifiedHubShell.CornerRadius = new CornerRadius(0, 24, 24, 0);
+                UnifiedHubShell.CornerRadius = new CornerRadius(0, 20, 20, 0);
                 UnifiedHubShell.BorderThickness = new Thickness(0, 1, 1, 1);
-                UnifiedHubShell.Padding = new Thickness(8, 14, 10, 14);
+                UnifiedHubShell.Padding = new Thickness(6, 10, 7, 10);
 
                 Grid.SetRow(EdgeHotzone, 0); Grid.SetColumn(EdgeHotzone, 0);
                 Grid.SetRowSpan(EdgeHotzone, 3); Grid.SetColumnSpan(EdgeHotzone, 1);
@@ -866,9 +897,9 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 DockBarContainer.VerticalAlignment = VerticalAlignment.Center;
                 DockBarContainer.Margin = new Thickness(0);
 
-                UnifiedHubShell.CornerRadius = new CornerRadius(24, 0, 0, 24);
+                UnifiedHubShell.CornerRadius = new CornerRadius(20, 0, 0, 20);
                 UnifiedHubShell.BorderThickness = new Thickness(1, 1, 0, 1);
-                UnifiedHubShell.Padding = new Thickness(10, 14, 8, 14);
+                UnifiedHubShell.Padding = new Thickness(7, 10, 6, 10);
 
                 Grid.SetRow(EdgeHotzone, 0); Grid.SetColumn(EdgeHotzone, 2);
                 Grid.SetRowSpan(EdgeHotzone, 3); Grid.SetColumnSpan(EdgeHotzone, 1);
@@ -1438,10 +1469,10 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             _dockManager.SetTopBarrierHwnd(_dockBarWindow.Hwnd);
             UpdateDockBarVisibilityState(immediate: false);
 
-            foreach (var el in _openModeOnlyChrome)
+            foreach (var (el, restingOpacity) in _openModeOnlyChrome)
             {
                 el.BeginAnimation(OpacityProperty, null);
-                el.Opacity = 1.0;
+                el.Opacity = restingOpacity;
                 el.Visibility = Visibility.Visible;
             }
 
@@ -1495,8 +1526,11 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 fc.HideControls();
 
             var closeDur = TimeSpan.FromMilliseconds(195);
-            foreach (var el in _openModeOnlyChrome)
-                UiMotion.AnimateOpacity(el, 0.0, 160, UiMotion.EaseInOutSmooth);
+            foreach (var (el, _) in _openModeOnlyChrome)
+            {
+                if (el.Opacity > 0.01)
+                    UiMotion.AnimateOpacity(el, 0.0, 160, UiMotion.EaseInOutSmooth);
+            }
 
             if (_dockBarWindow.IsVisible && DockBarContainer.Visibility == Visibility.Visible)
             {
@@ -1519,10 +1553,10 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 BackdropLayer.BeginAnimation(OpacityProperty, null);
                 BackdropLayer.Opacity = 1.0;
 
-                foreach (var el in _openModeOnlyChrome)
+                foreach (var (el, restingOpacity) in _openModeOnlyChrome)
                 {
                     el.BeginAnimation(OpacityProperty, null);
-                    el.Opacity = 1.0;
+                    el.Opacity = restingOpacity;
                 }
 
                 ApplyHiddenHudState(targetGlobalOpacity);
@@ -1554,8 +1588,12 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         BackdropLayer.Visibility = Visibility.Collapsed;
         BoardBackdrop.Visibility = Visibility.Collapsed;
 
-        foreach (var el in _openModeOnlyChrome)
+        foreach (var (el, restingOpacity) in _openModeOnlyChrome)
+        {
+            el.BeginAnimation(OpacityProperty, null);
+            el.Opacity = restingOpacity;
             el.Visibility = Visibility.Collapsed;
+        }
 
         RootContainer.BeginAnimation(OpacityProperty, null);
         RootContainer.Opacity = 1.0;
@@ -1775,7 +1813,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             Grid.SetRow(splitter, 0);
             Grid.SetRowSpan(splitter, rows * 2 - 1);
             OverlayGrid.Children.Add(splitter);
-            _openModeOnlyChrome.Add(splitter);
+            _openModeOnlyChrome.Add((splitter, 1.0));
         }
 
         for (int r = 0; r < rows - 1; r++)
@@ -1785,7 +1823,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             Grid.SetColumn(hSplitter, 0);
             Grid.SetColumnSpan(hSplitter, cols * 2 - 1);
             OverlayGrid.Children.Add(hSplitter);
-            _openModeOnlyChrome.Add(hSplitter);
+            _openModeOnlyChrome.Add((hSplitter, 1.0));
         }
 
         for (int r = 0; r < rows; r++)
@@ -1799,7 +1837,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
                 Grid.SetRow(emptyCell, r * 2);
                 Grid.SetColumn(emptyCell, c * 2);
                 OverlayGrid.Children.Add(emptyCell);
-                _openModeOnlyChrome.Add(emptyCell);
+                _openModeOnlyChrome.Add((emptyCell, 1.0));
             }
         }
 
@@ -1829,7 +1867,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
 
         if (!_isOpen)
         {
-            foreach (var el in _openModeOnlyChrome)
+            foreach (var (el, _) in _openModeOnlyChrome)
                 el.Visibility = Visibility.Collapsed;
         }
 
@@ -1987,7 +2025,7 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
             var pill = CreateInlineFloatingCapsule(tile, card);
             System.Windows.Controls.Panel.SetZIndex(pill, 200);
             outerGrid.Children.Add(pill);
-            _openModeOnlyChrome.Add(pill);
+            _openModeOnlyChrome.Add((pill, 0.42));
 
             // Full 8-direction window-like mouse resizing along all 4 edges & 4 corners
             AttachWindowResizeHandles(outerGrid, card, tile);
@@ -2701,8 +2739,8 @@ public partial class OverlayWindow : Window, IBoardService, IWindowService, IHot
         System.Windows.Controls.Panel.SetZIndex(thumb, isCorner ? 160 : 150);
         outerGrid.Children.Add(glowBar);
         outerGrid.Children.Add(thumb);
-        _openModeOnlyChrome.Add(glowBar);
-        _openModeOnlyChrome.Add(thumb);
+        _openModeOnlyChrome.Add((glowBar, 0.0));
+        _openModeOnlyChrome.Add((thumb, 1.0));
     }
 
     private Border CreateWindowHostArea(TileItem tile)

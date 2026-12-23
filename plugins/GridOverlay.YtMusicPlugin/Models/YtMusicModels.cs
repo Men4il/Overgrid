@@ -4,11 +4,8 @@ namespace GridOverlay.YtMusicPlugin.Models;
 
 public enum YtPlayerDesignStyle
 {
-    GlassDeck,
-    CompactCapsule,
-    VinylStudio,
-    NeonSplitDeck,
-    AppleCard
+    Studio,
+    Compact
 }
 
 public sealed class YtTrackItem
@@ -65,7 +62,7 @@ public sealed class YtPlaylistItem
     public bool IsBuiltIn { get; set; }
 
     [JsonPropertyName("badge")]
-    public string Badge { get; set; } = "🎵";
+    public string Badge { get; set; } = "playlist";
 }
 
 public sealed class YtPlayerState
@@ -123,4 +120,55 @@ public sealed class YtPluginSettings
     public List<YtPlaylistItem> CustomPlaylists { get; set; } = new();
     public string? LastPlaylistUrl { get; set; }
     public int LastVolume { get; set; } = 80;
+    public bool HasSignedInBefore { get; set; }
+
+    // Auth window browser selection & browser extensions support
+    public string SelectedBrowserId { get; set; } = "webview2";
+    public string? SelectedBrowserExePath { get; set; }
+    public bool EnableBrowserExtensions { get; set; }
+    public List<string> EnabledExtensionPaths { get; set; } = new();
+    public List<string> CustomExtensionFolders { get; set; } = new();
+    public Dictionary<string, string> LoadedExtensionIds { get; set; } = new();
+}
+
+public sealed class DetectedBrowserInfo
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string ShortName { get; set; } = string.Empty;
+    public string ExecutablePath { get; set; } = string.Empty;
+    public string? UserDataPath { get; set; }
+    public bool IsBuiltIn { get; set; }
+    public bool IsChromium { get; set; }
+    public int ExtensionCount { get; set; }
+
+    public string DisplayLabel =>
+        IsBuiltIn
+            ? Name
+            : ExtensionCount > 0
+                ? $"{Name} ({ExtensionCount} расш.)"
+                : Name;
+}
+
+public sealed class BrowserExtensionInfo
+{
+    public string Key { get; set; } = string.Empty;
+    public string ExtensionId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string Version { get; set; } = string.Empty;
+    public string BrowserId { get; set; } = string.Empty;
+    public string BrowserName { get; set; } = string.Empty;
+    public string ProfileName { get; set; } = string.Empty;
+    public string SourceFolderPath { get; set; } = string.Empty;
+    public string? PopupRelativePath { get; set; }
+    public string? OptionsRelativePath { get; set; }
+    public bool IsCustom { get; set; }
+    public bool IsEnabled { get; set; }
+    public string? LoadedWebViewId { get; set; }
+    public string? LastError { get; set; }
+
+    public string? BestUiPagePath =>
+        !string.IsNullOrWhiteSpace(PopupRelativePath)
+            ? PopupRelativePath
+            : OptionsRelativePath;
 }

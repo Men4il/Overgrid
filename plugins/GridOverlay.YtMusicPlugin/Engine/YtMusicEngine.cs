@@ -18,6 +18,7 @@ namespace GridOverlay.YtMusicPlugin.Engine;
 public sealed class YtMusicEngine : IDisposable
 {
     private const string YtMusicHomeUrl = "https://music.youtube.com/";
+    private const string YtMusicSignInUrl = "https://accounts.google.com/ServiceLogin?service=youtube&passive=false&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -38,7 +39,7 @@ public sealed class YtMusicEngine : IDisposable
             Subtitle = "Ваша коллекция YouTube Music",
             Url = "https://music.youtube.com/playlist?list=LM",
             IsBuiltIn = true,
-            Badge = "❤️"
+            Badge = "liked"
         },
         new YtPlaylistItem
         {
@@ -47,7 +48,7 @@ public sealed class YtMusicEngine : IDisposable
             Subtitle = "YouTube Music Official Mix",
             Url = "https://music.youtube.com/playlist?list=RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs",
             IsBuiltIn = true,
-            Badge = "🔥"
+            Badge = "hits"
         },
         new YtPlaylistItem
         {
@@ -56,7 +57,7 @@ public sealed class YtMusicEngine : IDisposable
             Subtitle = "Фоновая музыка для работы",
             Url = "https://music.youtube.com/playlist?list=RDCLAK5uy_n9Fbdw7e6ap-98_A-8JYBmPv64v-Uaq1g",
             IsBuiltIn = true,
-            Badge = "🎧"
+            Badge = "focus"
         },
         new YtPlaylistItem
         {
@@ -65,16 +66,21 @@ public sealed class YtMusicEngine : IDisposable
             Subtitle = "Энергичный плейлист",
             Url = "https://music.youtube.com/playlist?list=RDCLAK5uy_kb7EBi6y3GrtJri4_ek565kWOebpzXU2A",
             IsBuiltIn = true,
-            Badge = "⚡"
+            Badge = "synth"
         }
     ];
 
     private readonly IPluginStorage _storage;
     private readonly IPluginLogger _logger;
     private readonly string _pluginAssemblyDir;
+    private readonly IWindowService? _windowService;
     private readonly Dictionary<string, BitmapImage> _artworkCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _extensionErrors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _extensionsSyncLock = new(1, 1);
 
+    private List<DetectedBrowserInfo>? _cachedBrowsers;
     private YtMusicHostWindow? _hostWindow;
+    private CoreWebView2Environment? _webViewEnv;
     private CoreWebView2? _coreWebView;
     private bool _initStarted;
     private bool _disposed;
@@ -86,14 +92,25 @@ public sealed class YtMusicEngine : IDisposable
 
     public event Action<YtPlayerState>? StateChanged;
     public event Action<BitmapImage?>? ArtworkChanged;
+    public event Action? ExtensionsChanged;
 
-    public YtMusicEngine(IPluginStorage storage, IPluginLogger logger, string pluginAssemblyDir)
+    public YtMusicEngine(
+        IPluginStorage storage,
+        IPluginLogger logger,
+        string pluginAssemblyDir,
+        IWindowService? windowService = null)
     {
         _storage = storage;
         _logger = logger;
         _pluginAssemblyDir = pluginAssemblyDir;
+        _windowService = windowService;
         Settings = _storage.Load<YtPluginSettings>("ytmusic-settings.json");
         Settings.CustomPlaylists ??= new List<YtPlaylistItem>();
+        Settings.EnabledExtensionPaths ??= new List<string>();
+        Settings.CustomExtensionFolders ??= new List<string>();
+        Settings.LoadedExtensionIds ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(Settings.SelectedBrowserId))
+            Settings.SelectedBrowserId = BrowserDiscoveryService.BuiltInBrowserId;
     }
 
     public IReadOnlyList<YtPlaylistItem> GetAllPlaylists()
@@ -144,7 +161,9 @@ public sealed class YtMusicEngine : IDisposable
 
             ConfigureNativeLoaderPath();
 
-            _hostWindow = new YtMusicHostWindow();
+            _hostWindow = new YtMusicHostWindow(this, _windowService);
+            _hostWindow.SignInRequested += () => _coreWebView?.Navigate(YtMusicSignInUrl);
+            _hostWindow.HomeRequested += () => _coreWebView?.Navigate(YtMusicHomeUrl);
             _hostWindow.EnsureBackgroundCreated();
 
             string userDataFolder = Path.Combine(_storage.PluginDataDirectory, "WebView2Profile");
@@ -152,6 +171,7 @@ public sealed class YtMusicEngine : IDisposable
 
             var envOptions = new CoreWebView2EnvironmentOptions
             {
+                AreBrowserExtensionsEnabled = true,
                 AdditionalBrowserArguments =
                     "--autoplay-policy=no-user-gesture-required " +
                     "--disable-background-timer-throttling " +
@@ -165,6 +185,7 @@ public sealed class YtMusicEngine : IDisposable
                 options: envOptions);
 
             if (_disposed || _hostWindow == null) return;
+            _webViewEnv = env;
 
             await _hostWindow.WebView.EnsureCoreWebView2Async(env);
             if (_disposed || _hostWindow == null) return;
@@ -179,15 +200,27 @@ public sealed class YtMusicEngine : IDisposable
             _coreWebView.NewWindowRequested += OnNewWindowRequested;
 
             await _coreWebView.AddScriptToExecuteOnDocumentCreatedAsync(YtMusicBridgeScript.Script);
+            await SyncWebViewExtensionsAsync();
 
             State.IsEngineReady = true;
-            State.StatusText = "Подключение к YouTube Music...";
+
+            // Default to Google Sign-In page before opening music.youtube.com if user hasn't signed in yet,
+            // so users in restricted regions can log into their account first instead of hitting the region block screen.
+            string startUrl;
+            if (!Settings.HasSignedInBefore)
+            {
+                startUrl = YtMusicSignInUrl;
+                State.StatusText = "Требуется вход в аккаунт Google";
+            }
+            else
+            {
+                startUrl = !string.IsNullOrWhiteSpace(Settings.LastPlaylistUrl)
+                    ? Settings.LastPlaylistUrl
+                    : YtMusicHomeUrl;
+                State.StatusText = "Подключение к YouTube Music...";
+            }
+
             NotifyStateChanged();
-
-            string startUrl = !string.IsNullOrWhiteSpace(Settings.LastPlaylistUrl)
-                ? Settings.LastPlaylistUrl
-                : YtMusicHomeUrl;
-
             _coreWebView.Navigate(startUrl);
         }
         catch (Exception ex)
@@ -253,19 +286,31 @@ public sealed class YtMusicEngine : IDisposable
 
         if (State.CurrentUrl.Contains("music.youtube.com", StringComparison.OrdinalIgnoreCase))
         {
-            State.StatusText = State.IsSignedIn ? "YouTube Music подключён" : "Готово • можно войти в аккаунт (🌐)";
             try
             {
+                // Detect region-block page when not signed in ("YouTube Music is not available in your area")
+                string? blockedJson = await _coreWebView.ExecuteScriptAsync(
+                    "(function(){ var t=(document.body && document.body.innerText)||''; return /not available in your area|недоступен в вашей стране|недоступно в вашей стране/i.test(t); })()");
+                if (string.Equals(blockedJson?.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    State.IsSignedIn = false;
+                    State.StatusText = "Нужен вход в аккаунт Google";
+                    NotifyStateChanged();
+                    return;
+                }
+
                 // Re-inject idempotently in case SPA navigation skipped DocumentCreated
                 await _coreWebView.ExecuteScriptAsync(YtMusicBridgeScript.Script);
                 await _coreWebView.ExecuteScriptAsync("window.__gridOverlayYtm && window.__gridOverlayYtm.emitNow();");
             }
             catch { }
+
+            State.StatusText = State.IsSignedIn ? "YouTube Music" : "Готово · войдите в аккаунт";
         }
         else if (State.CurrentUrl.Contains("consent.", StringComparison.OrdinalIgnoreCase) ||
                  State.CurrentUrl.Contains("accounts.google.com", StringComparison.OrdinalIgnoreCase))
         {
-            State.StatusText = "Нажмите 🌐 для входа / подтверждения Google";
+            State.StatusText = "Откройте окно для входа в Google";
         }
 
         NotifyStateChanged();
@@ -286,6 +331,12 @@ public sealed class YtMusicEngine : IDisposable
 
             State.IsPageLoaded = true;
             State.IsSignedIn = msg.IsSignedIn;
+            if (msg.IsSignedIn && !Settings.HasSignedInBefore &&
+                (msg.CurrentUrl?.Contains("music.youtube.com", StringComparison.OrdinalIgnoreCase) == true))
+            {
+                Settings.HasSignedInBefore = true;
+                SaveSettings();
+            }
             State.IsPlaying = msg.IsPlaying;
             State.CurrentTimeSeconds = msg.CurrentTime;
             State.DurationSeconds = msg.Duration;
@@ -310,7 +361,7 @@ public sealed class YtMusicEngine : IDisposable
                 State.Title = "YouTube Music";
                 State.Artist = State.IsSignedIn
                     ? "Выберите плейлист или выполните поиск"
-                    : "Нажмите 🌐 чтобы войти, или выберите плейлист";
+                    : "Войдите в аккаунт или выберите плейлист";
             }
 
             if (msg.Queue != null)
@@ -417,11 +468,21 @@ public sealed class YtMusicEngine : IDisposable
     public Task PlayPauseAsync() => ExecAsync("playPause()");
     public Task NextAsync() => ExecAsync("next()");
     public Task PrevAsync() => ExecAsync("prev()");
-    public Task SeekAsync(double seconds) => ExecAsync($"seek({seconds.ToString(System.Globalization.CultureInfo.InvariantCulture)})");
+    public Task SeekAsync(double seconds)
+    {
+        if (double.IsNaN(seconds) || double.IsInfinity(seconds)) return Task.CompletedTask;
+        if (State.DurationSeconds > 0)
+            State.CurrentTimeSeconds = Math.Clamp(seconds, 0, Math.Max(0, State.DurationSeconds - 0.5));
+        return ExecAsync($"seek({State.CurrentTimeSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture)})");
+    }
+
     public Task SetVolumeAsync(int volume)
     {
-        Settings.LastVolume = Math.Clamp(volume, 0, 100);
-        return ExecAsync($"setVolume({Settings.LastVolume})");
+        int clamped = Math.Clamp(volume, 0, 100);
+        Settings.LastVolume = clamped;
+        State.Volume = clamped;
+        State.IsMuted = clamped == 0;
+        return ExecAsync($"setVolume({clamped})");
     }
     public Task ToggleMuteAsync() => ExecAsync("toggleMute()");
     public Task ToggleLikeAsync() => ExecAsync("toggleLike()");
@@ -501,10 +562,11 @@ public sealed class YtMusicEngine : IDisposable
 
         app.Dispatcher.Invoke(() =>
         {
+            _hostWindow?.RefreshBrowserAndExtensionsUi();
             _hostWindow?.ShowInteractive();
-            if (goToSignIn && _coreWebView != null)
+            if (_coreWebView != null && (goToSignIn || (!State.IsSignedIn && !State.CurrentUrl.Contains("accounts.google.com", StringComparison.OrdinalIgnoreCase))))
             {
-                _coreWebView.Navigate("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F");
+                _coreWebView.Navigate(YtMusicSignInUrl);
             }
         });
     }
@@ -512,6 +574,300 @@ public sealed class YtMusicEngine : IDisposable
     public void HideInteractiveWindow()
     {
         Application.Current?.Dispatcher.Invoke(() => _hostWindow?.HideToBackground());
+    }
+
+    // =========================================================================
+    // BROWSER SELECTION & WEBVIEW2 BROWSER EXTENSIONS MANAGEMENT
+    // =========================================================================
+
+    public IReadOnlyList<DetectedBrowserInfo> GetInstalledBrowsers(bool refresh = false)
+    {
+        if (_cachedBrowsers == null || refresh)
+            _cachedBrowsers = BrowserDiscoveryService.DetectInstalledBrowsers();
+        return _cachedBrowsers;
+    }
+
+    public DetectedBrowserInfo GetSelectedBrowser()
+    {
+        var browsers = GetInstalledBrowsers();
+        var match = browsers.FirstOrDefault(b =>
+            string.Equals(b.Id, Settings.SelectedBrowserId, StringComparison.OrdinalIgnoreCase));
+        if (match != null) return match;
+
+        if (!string.IsNullOrWhiteSpace(Settings.SelectedBrowserExePath))
+        {
+            match = browsers.FirstOrDefault(b =>
+                string.Equals(b.ExecutablePath, Settings.SelectedBrowserExePath, StringComparison.OrdinalIgnoreCase));
+            if (match != null) return match;
+        }
+
+        return browsers[0];
+    }
+
+    public void SelectBrowser(DetectedBrowserInfo browser)
+    {
+        Settings.SelectedBrowserId = browser.Id;
+        Settings.SelectedBrowserExePath = browser.IsBuiltIn ? null : browser.ExecutablePath;
+        SaveSettings();
+    }
+
+    public (bool Ok, string Message) LaunchCurrentUrlInSelectedBrowser(bool preferSignIn = false)
+    {
+        var browser = GetSelectedBrowser();
+        string targetUrl;
+        if (preferSignIn)
+            targetUrl = YtMusicSignInUrl;
+        else if (!string.IsNullOrWhiteSpace(State.CurrentUrl) &&
+                 (State.CurrentUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                  State.CurrentUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)))
+            targetUrl = State.CurrentUrl;
+        else
+            targetUrl = State.IsSignedIn ? YtMusicHomeUrl : YtMusicSignInUrl;
+
+        if (browser.IsBuiltIn)
+        {
+            _coreWebView?.Navigate(targetUrl);
+            return (true, "Страница открыта во встроенном окне WebView2.");
+        }
+
+        return BrowserDiscoveryService.LaunchUrlInBrowser(browser, targetUrl);
+    }
+
+    public DetectedBrowserInfo? GetDefaultExtensionSourceBrowser()
+    {
+        var selected = GetSelectedBrowser();
+        if (!selected.IsBuiltIn && selected.IsChromium && !string.IsNullOrWhiteSpace(selected.UserDataPath))
+            return selected;
+
+        return GetInstalledBrowsers()
+            .FirstOrDefault(b => !b.IsBuiltIn && b.IsChromium && b.ExtensionCount > 0)
+            ?? GetInstalledBrowsers().FirstOrDefault(b => !b.IsBuiltIn && b.IsChromium);
+    }
+
+    public List<BrowserExtensionInfo> GetExtensionsForBrowser(DetectedBrowserInfo? sourceBrowser)
+    {
+        var list = BrowserDiscoveryService.DiscoverExtensions(sourceBrowser, Settings.CustomExtensionFolders);
+        var enabledSet = new HashSet<string>(
+            Settings.EnabledExtensionPaths.Select(BrowserDiscoveryService.NormalizePath),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (var ext in list)
+        {
+            ext.IsEnabled = enabledSet.Contains(ext.Key);
+            if (Settings.LoadedExtensionIds.TryGetValue(ext.Key, out var webViewId))
+                ext.LoadedWebViewId = webViewId;
+            if (_extensionErrors.TryGetValue(ext.Key, out var err))
+                ext.LastError = err;
+        }
+
+        return list;
+    }
+
+    public async Task<(bool Ok, string Message)> SetBrowserExtensionsEnabledAsync(bool enabled)
+    {
+        Settings.EnableBrowserExtensions = enabled;
+        SaveSettings();
+        return await SyncWebViewExtensionsAsync();
+    }
+
+    public async Task<(bool Ok, string Message)> ToggleExtensionAsync(BrowserExtensionInfo ext, bool enable)
+    {
+        string key = BrowserDiscoveryService.NormalizePath(ext.SourceFolderPath);
+        _extensionErrors.Remove(key);
+
+        if (enable)
+        {
+            if (!Settings.EnabledExtensionPaths.Any(p => string.Equals(BrowserDiscoveryService.NormalizePath(p), key, StringComparison.OrdinalIgnoreCase)))
+                Settings.EnabledExtensionPaths.Add(key);
+
+            if (!Settings.EnableBrowserExtensions)
+                Settings.EnableBrowserExtensions = true;
+        }
+        else
+        {
+            Settings.EnabledExtensionPaths.RemoveAll(p =>
+                string.Equals(BrowserDiscoveryService.NormalizePath(p), key, StringComparison.OrdinalIgnoreCase));
+        }
+
+        SaveSettings();
+        var res = await SyncWebViewExtensionsAsync();
+
+        if (_extensionErrors.TryGetValue(key, out var specificErr))
+            return (false, $"Не удалось загрузить «{ext.Name}»: {specificErr}");
+
+        return res;
+    }
+
+    public async Task<(bool Ok, string Message)> AddCustomExtensionFolderAsync(string folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
+            return (false, "Выбранная папка не существует.");
+
+        string? resolved = BrowserDiscoveryService.ResolveManifestFolder(folderPath);
+        if (resolved == null)
+            return (false, "В папке не найден файл manifest.json (выберите папку распакованного расширения Chromium).");
+
+        string key = BrowserDiscoveryService.NormalizePath(resolved);
+        if (!Settings.CustomExtensionFolders.Any(p => string.Equals(BrowserDiscoveryService.NormalizePath(p), key, StringComparison.OrdinalIgnoreCase)))
+            Settings.CustomExtensionFolders.Add(key);
+        if (!Settings.EnabledExtensionPaths.Any(p => string.Equals(BrowserDiscoveryService.NormalizePath(p), key, StringComparison.OrdinalIgnoreCase)))
+            Settings.EnabledExtensionPaths.Add(key);
+
+        Settings.EnableBrowserExtensions = true;
+        SaveSettings();
+
+        var res = await SyncWebViewExtensionsAsync();
+        if (_extensionErrors.TryGetValue(key, out var err))
+            return (false, $"Ошибка загрузки расширения: {err}");
+
+        return res.Ok ? (true, "Расширение добавлено и включено.") : res;
+    }
+
+    public async Task RemoveCustomExtensionFolderAsync(string folderPath)
+    {
+        string key = BrowserDiscoveryService.NormalizePath(folderPath);
+        Settings.CustomExtensionFolders.RemoveAll(p => string.Equals(BrowserDiscoveryService.NormalizePath(p), key, StringComparison.OrdinalIgnoreCase));
+        Settings.EnabledExtensionPaths.RemoveAll(p => string.Equals(BrowserDiscoveryService.NormalizePath(p), key, StringComparison.OrdinalIgnoreCase));
+        SaveSettings();
+        await SyncWebViewExtensionsAsync();
+    }
+
+    public async Task<(bool Ok, string Message)> SyncWebViewExtensionsAsync()
+    {
+        if (_disposed || _coreWebView == null)
+            return (true, "Настройки расширений сохранены и применятся после запуска WebView2.");
+
+        await _extensionsSyncLock.WaitAsync();
+        try
+        {
+            var profile = _coreWebView.Profile;
+            var existing = await profile.GetBrowserExtensionsAsync();
+            var existingById = existing.ToDictionary(e => e.Id, StringComparer.OrdinalIgnoreCase);
+
+            if (!Settings.EnableBrowserExtensions)
+            {
+                foreach (var ext in existing)
+                {
+                    try
+                    {
+                        if (ext.IsEnabled)
+                            await ext.EnableAsync(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Warn($"Не удалось отключить расширение {ext.Name}: {ex.Message}");
+                    }
+                }
+                ExtensionsChanged?.Invoke();
+                return (true, "Расширения браузера отключены.");
+            }
+
+            string stagingRoot = Path.Combine(_storage.PluginDataDirectory, "StagedExtensions");
+            var activeWebViewIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int enabledCount = 0;
+            int errorCount = 0;
+
+            foreach (string rawSource in Settings.EnabledExtensionPaths.ToList())
+            {
+                string key = BrowserDiscoveryService.NormalizePath(rawSource);
+                if (!Directory.Exists(key))
+                {
+                    _extensionErrors[key] = "Папка расширения не найдена.";
+                    errorCount++;
+                    continue;
+                }
+
+                try
+                {
+                    if (Settings.LoadedExtensionIds.TryGetValue(key, out var savedId) &&
+                        existingById.TryGetValue(savedId, out var alreadyInstalled))
+                    {
+                        if (!alreadyInstalled.IsEnabled)
+                            await alreadyInstalled.EnableAsync(true);
+
+                        activeWebViewIds.Add(alreadyInstalled.Id);
+                        _extensionErrors.Remove(key);
+                        enabledCount++;
+                        continue;
+                    }
+
+                    string stagedDir = BrowserDiscoveryService.StageExtensionForWebView2(key, stagingRoot);
+                    var added = await profile.AddBrowserExtensionAsync(stagedDir);
+                    Settings.LoadedExtensionIds[key] = added.Id;
+                    activeWebViewIds.Add(added.Id);
+                    _extensionErrors.Remove(key);
+                    enabledCount++;
+                    _logger.Info($"Загружено расширение WebView2: {added.Name} ({added.Id})");
+                }
+                catch (Exception ex)
+                {
+                    errorCount++;
+                    _extensionErrors[key] = ex.Message;
+                    _logger.Warn($"Не удалось загрузить расширение из {key}: {ex.Message}");
+                }
+            }
+
+            // Disable any previously installed extension that the user unchecked
+            foreach (var ext in existing)
+            {
+                if (!activeWebViewIds.Contains(ext.Id) && ext.IsEnabled)
+                {
+                    try { await ext.EnableAsync(false); } catch { }
+                }
+            }
+
+            SaveSettings();
+            ExtensionsChanged?.Invoke();
+
+            if (errorCount > 0)
+                return (enabledCount > 0, $"Включено расширений: {enabledCount}, ошибок: {errorCount}.");
+
+            return (true, enabledCount > 0
+                ? $"Активных расширений: {enabledCount}. Нажмите «Применить» для обновления страницы."
+                : "Расширения включены. Отметьте нужные расширения в списке.");
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Ошибка синхронизации расширений WebView2: {ex.Message}");
+            return (false, $"Ошибка расширений WebView2: {ex.Message}");
+        }
+        finally
+        {
+            _extensionsSyncLock.Release();
+        }
+    }
+
+    public async Task<(bool Ok, string Message)> OpenExtensionPopupAsync(BrowserExtensionInfo ext)
+    {
+        if (_webViewEnv == null || _coreWebView == null)
+            return (false, "WebView2 ещё не инициализирован.");
+
+        string key = BrowserDiscoveryService.NormalizePath(ext.SourceFolderPath);
+        if (!Settings.LoadedExtensionIds.TryGetValue(key, out var webViewId) || string.IsNullOrWhiteSpace(webViewId))
+            return (false, "Сначала включите это расширение.");
+
+        string? pagePath = ext.BestUiPagePath;
+        if (string.IsNullOrWhiteSpace(pagePath))
+            return (false, "У этого расширения нет всплывающего окна или страницы настроек.");
+
+        string extUrl = $"chrome-extension://{webViewId}/{pagePath.TrimStart('/')}";
+        try
+        {
+            var popupWin = new YtExtensionPopupWindow(ext.Name, extUrl, _webViewEnv, _hostWindow);
+            _hostWindow?.RegisterChildPopup(popupWin);
+            popupWin.Show();
+            await popupWin.InitializeAsync();
+            return (true, $"Открыто окно расширения «{ext.Name}».");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Не удалось открыть интерфейс расширения: {ex.Message}");
+        }
+    }
+
+    public void ReloadWebView()
+    {
+        try { _coreWebView?.Reload(); } catch { }
     }
 
     public (bool Ok, string Message, YtPlaylistItem? Item) AddCustomPlaylist(string rawUrlOrId, string? customTitle = null)
@@ -558,7 +914,7 @@ public sealed class YtMusicEngine : IDisposable
             Subtitle = "Сохранённый плейлист",
             Url = url,
             IsCustom = true,
-            Badge = "⭐"
+            Badge = "custom"
         };
 
         Settings.CustomPlaylists.RemoveAll(p => string.Equals(p.Id, item.Id, StringComparison.OrdinalIgnoreCase));

@@ -89,51 +89,53 @@
                             </StackPanel>
                         </Border>
 
-                        <StackPanel x:Name="PluginDockStartSlot" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center"/>
+                        <StackPanel x:Name="PluginDockStartSlot" x:FieldModifier="internal" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"/>
 
-                        <!-- Zone 2: Recessed Navigation Segmented Pill (3 large 42x38 icon-only tabs) -->
-                        <Border Background="{DynamicResource Overlay.Surface.Header}"
+                        <!-- Zone 2: Recessed Navigation Segmented Pill -->
+                        <Border x:Name="HubNavBorder" x:FieldModifier="internal"
+                                Background="{DynamicResource Overlay.Surface.Header}"
                                 BorderBrush="{DynamicResource Overlay.Border.Subtle}"
                                 BorderThickness="1"
                                 CornerRadius="14"
                                 Padding="4"
+                                HorizontalAlignment="Center"
                                 VerticalAlignment="Center">
-                            <StackPanel x:Name="HubNavStack" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center">
+                            <StackPanel x:Name="HubNavStack" x:FieldModifier="internal" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
                                 <Button x:Name="TabBtnBoard" x:FieldModifier="internal"
                                         Content="{StaticResource Icon.Grid}"
-                                        Margin="2" Click="TabBtn_Click" Tag="Board"
+                                        Margin="0,0,4,0" Click="TabBtn_Click" Tag="Board"
                                         Style="{StaticResource HubTabButtonStyle}"
                                         ToolTip="Доски, сетка и границы экрана"/>
                                 <Button x:Name="TabBtnSettings" x:FieldModifier="internal"
                                         Content="{StaticResource Icon.Settings}"
-                                        Margin="2" Click="TabBtn_Click" Tag="Settings"
+                                        Margin="0,0,4,0" Click="TabBtn_Click" Tag="Settings"
                                         Style="{StaticResource HubTabButtonStyle}"
                                         ToolTip="Настройки, горячие клавиши и видимость"/>
                                 <Button x:Name="TabBtnPlugins" x:FieldModifier="internal"
                                         Content="{StaticResource Icon.Plugins}"
-                                        Margin="2" Click="TabBtn_Click" Tag="Plugins"
+                                        Margin="0" Click="TabBtn_Click" Tag="Plugins"
                                         Style="{StaticResource HubTabButtonStyle}"
                                         ToolTip="Плагины и темы"/>
                             </StackPanel>
                         </Border>
 
-                        <StackPanel x:Name="PluginDockEndSlot" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center"/>
+                        <StackPanel x:Name="PluginDockEndSlot" x:FieldModifier="internal" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"/>
 
                         <!-- Subtle Spatial Rhythm Divider -->
-                        <Border x:Name="PillDivider" x:FieldModifier="internal" Width="1" Height="22" Background="{DynamicResource Overlay.Border.Subtle}" Margin="12,0"/>
+                        <Border x:Name="PillDivider" x:FieldModifier="internal" Width="1" Height="22" Background="{DynamicResource Overlay.Border.Subtle}" Margin="12,0" HorizontalAlignment="Center" VerticalAlignment="Center"/>
 
-                        <!-- Zone 3: Workspace & System Actions (uniform 42x38 icon-only controls) -->
-                        <StackPanel x:Name="HubActionsStack" x:FieldModifier="internal" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button Content="{StaticResource Icon.Plus}" Width="42" Height="38" FontSize="20" Margin="0,0,6,0"
+                        <!-- Zone 3: Workspace & System Actions (uniform icon-only controls) -->
+                        <StackPanel x:Name="HubActionsStack" x:FieldModifier="internal" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Button x:Name="BtnAddQuick" x:FieldModifier="internal" Content="{StaticResource Icon.Plus}" Width="42" Height="38" FontSize="20" Margin="0,0,6,0"
                                     Click="BtnAddSticker_Click" Style="{StaticResource PrimaryAccentButtonStyle}"
                                     ToolTip="Добавить окно или виджет"/>
                             <Button x:Name="BtnPinQuick" x:FieldModifier="internal" Content="{StaticResource Icon.Pin}" Width="42" Height="38" FontSize="18" Margin="0,0,6,0"
                                     Click="BtnPinDockBar_Click" Style="{StaticResource WidgetActionButtonStyle}"
                                     ToolTip="Закрепить панель / Включить автоскрытие"/>
-                            <Button Content="{StaticResource Icon.EyeOff}" Width="42" Height="38" FontSize="18" Margin="0,0,6,0"
+                            <Button x:Name="BtnHideQuick" x:FieldModifier="internal" Content="{StaticResource Icon.EyeOff}" Width="42" Height="38" FontSize="18" Margin="0,0,6,0"
                                     Click="BtnHide_Click" Style="{StaticResource WidgetActionButtonStyle}"
                                     ToolTip="Скрыть оверлей (click-through HUD)"/>
-                            <Button Content="{StaticResource Icon.Power}" Width="42" Height="38" FontSize="18"
+                            <Button x:Name="BtnExitQuick" x:FieldModifier="internal" Content="{StaticResource Icon.Power}" Width="42" Height="38" FontSize="18"
                                     Click="BtnExit_Click" Style="{StaticResource DangerActionButtonStyle}"
                                     ToolTip="Закрыть GridOverlay и вернуть все окна"/>
                         </StackPanel>

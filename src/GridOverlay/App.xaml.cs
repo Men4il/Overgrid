@@ -135,8 +135,8 @@ public partial class App : System.Windows.Application
     {
         _trayIcon = new WinForms.NotifyIcon
         {
-            Icon = CreateGridIcon(),
-            Text = "GridOverlay v2.0",
+            Icon = LoadAppTrayIcon(),
+            Text = "Overgrid",
             Visible = true
         };
 
@@ -187,16 +187,31 @@ public partial class App : System.Windows.Application
         Shutdown();
     }
 
-    private static Icon CreateGridIcon()
+    private static Icon LoadAppTrayIcon()
+    {
+        try
+        {
+            var res = GetResourceStream(new Uri("pack://application:,,,/Assets/Overgrid.ico", UriKind.Absolute));
+            if (res?.Stream != null)
+            {
+                using var stream = res.Stream;
+                return new Icon(stream, WinForms.SystemInformation.SmallIconSize);
+            }
+        }
+        catch { }
+
+        return CreateFallbackGridIcon();
+    }
+
+    private static Icon CreateFallbackGridIcon()
     {
         using var bmp = new Bitmap(32, 32);
         using var g = Graphics.FromImage(bmp);
-        g.Clear(Color.FromArgb(28, 28, 28));
-        using var pen = new Pen(Color.FromArgb(228, 228, 231), 2);
+        g.Clear(Color.FromArgb(28, 18, 52));
+        using var pen = new Pen(Color.FromArgb(192, 132, 252), 2);
         g.DrawRectangle(pen, 2, 2, 27, 27);
-        g.DrawLine(pen, 11, 2, 11, 29);
-        g.DrawLine(pen, 20, 2, 20, 29);
-        g.DrawLine(pen, 2, 16, 29, 16);
+        g.DrawLine(pen, 15, 2, 15, 29);
+        g.DrawLine(pen, 15, 16, 29, 16);
         return Icon.FromHandle(bmp.GetHicon());
     }
 

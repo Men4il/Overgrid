@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "2.4",
+    [string]$Version = "2.5",
     [string]$Configuration = "Release",
     [string]$OutputRoot = "dist"
 )

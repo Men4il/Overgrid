@@ -1,4 +1,4 @@
-# Overgrid (GridOverlay v2.4)
+# Overgrid (GridOverlay v2.5)
 
 Системный оверлей поверх приложений Windows (.NET 9 WPF) с гибкой сеткой/доской окон, настраиваемой прозрачностью и системой плагинов.
 
@@ -30,14 +30,14 @@ dotnet build Overgrid.sln
 dotnet run --project src/GridOverlay/GridOverlay.csproj
 
 # Собрать portable-релиз (результат появится в dist/)
-.\scripts\publish-portable.ps1 -Version 2.4
+.\scripts\publish-portable.ps1 -Version 2.5
 ```
 
 > Внутренние имена сборок (`GridOverlay`, `GridOverlay.PluginSdk`) и папка конфигов `%APPDATA%\GridOverlay` сохранены для обратной совместимости с существующими настройками и `.goplugin`-плагинами.
 
 ---
 
-## Возможности (v2.4)
+## Возможности (v2.5)
 
 ### Запуск
 - Повторный запуск не создаёт дубликатов — вместо этого активирует уже открытый экземпляр программы.

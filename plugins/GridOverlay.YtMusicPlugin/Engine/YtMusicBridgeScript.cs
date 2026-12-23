@@ -32,6 +32,10 @@ public static class YtMusicBridgeScript
             document.querySelector('video.html5-main-video') ||
             document.querySelector('video');
 
+        const getPlayer = () =>
+            document.querySelector('#movie_player') ||
+            document.getElementById('movie_player');
+
         const textOf = (el) => (el && el.textContent ? el.textContent.trim() : '');
 
         const extractListId = (href) => {
@@ -71,7 +75,7 @@ public static class YtMusicBridgeScript
                     thumbnailUrl: upgradeThumb(thumb || ''),
                     isCustom: false,
                     isBuiltIn: id === 'LM',
-                    badge: badge || (id === 'LM' ? '❤️' : '🎶')
+                    badge: badge || (id === 'LM' ? 'liked' : 'playlist')
                 });
             };
 
@@ -90,11 +94,11 @@ public static class YtMusicBridgeScript
                 if (listId) {
                     const fullUrl = new URL(href, window.location.origin).href;
                     const img = entry.querySelector('img');
-                    pushItem(listId, title, sub, fullUrl, img ? img.src : '', listId === 'LM' ? '❤️' : '🎶');
+                    pushItem(listId, title, sub, fullUrl, img ? img.src : '', listId === 'LM' ? 'liked' : 'playlist');
                 } else if (title && sub && /плейлист|playlist|автоплейлист|liked|понравивш/i.test(sub + ' ' + title)) {
                     // Some guide entries use Polymer click handlers without explicit href
                     const entryId = 'guide:' + title;
-                    pushItem(entryId, title, sub, '', '', /liked|понравивш/i.test(title) ? '❤️' : '🎶');
+                    pushItem(entryId, title, sub, '', '', /liked|понравивш/i.test(title) ? 'liked' : 'playlist');
                 }
             }
 
@@ -114,7 +118,7 @@ public static class YtMusicBridgeScript
                 const sub = textOf(card.querySelector('.subtitle, yt-formatted-string.subtitle'));
                 const img = card.querySelector('img');
                 const fullUrl = `https://music.youtube.com/playlist?list=${encodeURIComponent(listId)}`;
-                pushItem(listId, title, sub, fullUrl, img ? img.src : '', listId === 'LM' ? '❤️' : '💿');
+                pushItem(listId, title, sub, fullUrl, img ? img.src : '', listId === 'LM' ? 'liked' : 'disc');
             }
 
             return list;
@@ -217,6 +221,7 @@ public static class YtMusicBridgeScript
 
         const collectState = () => {
             const video = getVideo();
+            const player = getPlayer();
             const bar = document.querySelector('ytmusic-player-bar');
             const ms = navigator.mediaSession && navigator.mediaSession.metadata ? navigator.mediaSession.metadata : null;
 
@@ -252,10 +257,39 @@ public static class YtMusicBridgeScript
                 isPlaying = /pause|пауза|приостановить/i.test(label);
             }
 
-            const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
-            const duration = video && Number.isFinite(video.duration) ? video.duration : 0;
-            const volume = video && Number.isFinite(video.volume) ? Math.round(video.volume * 100) : 80;
-            const isMuted = video ? !!video.muted : false;
+            let currentTime = 0;
+            let duration = 0;
+            if (player && typeof player.getCurrentTime === 'function' && typeof player.getDuration === 'function') {
+                try {
+                    const pt = player.getCurrentTime();
+                    const pd = player.getDuration();
+                    if (Number.isFinite(pt) && pt >= 0) currentTime = pt;
+                    if (Number.isFinite(pd) && pd > 0) duration = pd;
+                } catch (_) {}
+            }
+            if (duration <= 0 && video) {
+                if (Number.isFinite(video.currentTime) && video.currentTime >= 0) currentTime = video.currentTime;
+                if (Number.isFinite(video.duration) && video.duration > 0) duration = video.duration;
+            }
+
+            let volume = 80;
+            let isMuted = false;
+            if (player && typeof player.getVolume === 'function') {
+                try {
+                    const pv = player.getVolume();
+                    if (Number.isFinite(pv)) volume = Math.max(0, Math.min(100, Math.round(pv)));
+                    isMuted = typeof player.isMuted === 'function' ? !!player.isMuted() : (video ? !!video.muted : false);
+                } catch (_) {}
+            } else {
+                const volSlider = bar && bar.querySelector('#volume-slider');
+                if (volSlider && Number.isFinite(Number(volSlider.value))) {
+                    volume = Math.max(0, Math.min(100, Math.round(Number(volSlider.value))));
+                    isMuted = video ? !!video.muted : (volume === 0);
+                } else if (video) {
+                    volume = Number.isFinite(video.volume) ? Math.round(video.volume * 100) : 80;
+                    isMuted = !!video.muted;
+                }
+            }
 
             const likeRenderer = bar && bar.querySelector('#like-button-renderer');
             const likeStatus = (likeRenderer && likeRenderer.getAttribute('like-status')) || 'INDIFFERENT';
@@ -426,36 +460,92 @@ public static class YtMusicBridgeScript
             },
 
             seek: (seconds) => {
+                if (!Number.isFinite(seconds)) return;
+                const player = getPlayer();
                 const v = getVideo();
-                if (v && Number.isFinite(seconds) && Number.isFinite(v.duration) && v.duration > 0) {
-                    v.currentTime = Math.max(0, Math.min(seconds, v.duration - 0.5));
-                    setTimeout(() => emitState(true), 120);
+                let dur = 0;
+                if (player && typeof player.getDuration === 'function') {
+                    try {
+                        const pd = player.getDuration();
+                        if (Number.isFinite(pd) && pd > 0) dur = pd;
+                    } catch (_) {}
                 }
+                if (dur <= 0 && v && Number.isFinite(v.duration) && v.duration > 0) {
+                    dur = v.duration;
+                }
+                if (dur <= 0) return;
+
+                const target = Math.max(0, Math.min(seconds, Math.max(0, dur - 0.5)));
+                let sought = false;
+                if (player && typeof player.seekTo === 'function') {
+                    try {
+                        player.seekTo(target, true);
+                        sought = true;
+                    } catch (_) {}
+                }
+                if (!sought && v) {
+                    v.currentTime = target;
+                }
+                const prog = document.querySelector('ytmusic-player-bar #progress-bar');
+                if (prog) {
+                    try { prog.value = Math.round(target); } catch (_) {}
+                }
+                setTimeout(() => emitState(true), 140);
             },
 
             setVolume: (vol) => {
+                if (!Number.isFinite(vol)) return;
                 const clamped = Math.max(0, Math.min(100, Math.round(vol)));
+                const player = getPlayer();
                 const v = getVideo();
-                if (v) {
+                let appliedViaPlayer = false;
+
+                if (player && typeof player.setVolume === 'function') {
+                    try {
+                        if (clamped === 0) {
+                            player.setVolume(0);
+                            if (typeof player.mute === 'function') player.mute();
+                        } else {
+                            if (typeof player.isMuted === 'function' && player.isMuted() && typeof player.unMute === 'function') {
+                                player.unMute();
+                            }
+                            player.setVolume(clamped);
+                        }
+                        appliedViaPlayer = true;
+                    } catch (_) {}
+                }
+
+                if (!appliedViaPlayer && v) {
                     v.muted = clamped === 0;
                     v.volume = clamped / 100;
                 }
+
                 const slider = document.querySelector('ytmusic-player-bar #volume-slider');
                 if (slider) {
                     try {
                         slider.value = clamped;
-                        slider.dispatchEvent(new Event('change', { bubbles: true }));
-                        slider.dispatchEvent(new CustomEvent('immediate-value-changed', { detail: { value: clamped }, bubbles: true }));
-                        slider.dispatchEvent(new CustomEvent('value-changed', { detail: { value: clamped }, bubbles: true }));
+                        if ('immediateValue' in slider) slider.immediateValue = clamped;
+                        if (!appliedViaPlayer) {
+                            slider.dispatchEvent(new Event('change', { bubbles: true }));
+                            slider.dispatchEvent(new CustomEvent('immediate-value-changed', { detail: { value: clamped }, bubbles: true }));
+                            slider.dispatchEvent(new CustomEvent('value-changed', { detail: { value: clamped }, bubbles: true }));
+                        }
                     } catch (_) {}
                 }
                 setTimeout(() => emitState(true), 100);
             },
 
             toggleMute: () => {
+                const player = getPlayer();
                 const btn = document.querySelector('ytmusic-player-bar .volume');
-                if (btn) btn.click();
-                else {
+                if (btn) {
+                    btn.click();
+                } else if (player && typeof player.isMuted === 'function') {
+                    try {
+                        if (player.isMuted()) player.unMute();
+                        else player.mute();
+                    } catch (_) {}
+                } else {
                     const v = getVideo();
                     if (v) v.muted = !v.muted;
                 }

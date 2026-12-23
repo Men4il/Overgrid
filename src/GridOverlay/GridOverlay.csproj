@@ -10,7 +10,13 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>GridOverlay</AssemblyName>
     <RootNamespace>GridOverlay</RootNamespace>
+    <ApplicationIcon>Assets\Overgrid.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\Overgrid.ico" />
+    <Resource Include="Assets\Overgrid.png" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\GridOverlay.PluginSdk\GridOverlay.PluginSdk.csproj" />
