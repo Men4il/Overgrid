@@ -40,6 +40,8 @@ private:
     static constexpr UINT_PTR kAnimTimerId = 9001;
     static constexpr UINT_PTR kSafetyAliveTimerId = 9002;
     static constexpr UINT_PTR kWidgetTickTimerId = 9003;
+    static constexpr UINT_PTR kDockSettleTimerId = 9004;
+    static constexpr UINT_PTR kInteractiveFlushTimerId = 9005;
 
     void setup_tray_icon();
     void remove_tray_icon();
@@ -53,7 +55,8 @@ private:
     void show_notification(const std::string& title, const std::string& msg, const std::string& icon = "ℹ");
 
     void apply_monitor_bounds();
-    void sync_all_windows(bool force = false);
+    void sync_all_windows(bool force = false, bool interactive = false);
+    void schedule_dock_settle(UINT delay_ms = 110);
     void raise_top_chrome();
     void sync_tile_chrome();
     void render_dirty_windows();
@@ -128,6 +131,9 @@ private:
     std::string resize_tile_id_;
     double resize_start_x_ = 0.0, resize_start_y_ = 0.0;
     double resize_start_w_ = 0.0, resize_start_h_ = 0.0;
+    double last_interactive_sync_sec_ = 0.0;
+    bool pending_interactive_sync_ = false;
+    bool interactive_flush_armed_ = false;
 
     // Snapshot string storage (keeps const char* alive during hook call)
     mutable std::string snap_id_, snap_title_, snap_kind_, snap_pwt_, snap_proc_;

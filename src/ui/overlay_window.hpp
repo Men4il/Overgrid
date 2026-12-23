@@ -36,6 +36,7 @@ public:
 
     static constexpr UINT kMsgTray = WM_APP + 101;
     static constexpr UINT kMsgAudioChanged = WM_APP + 102;
+    static constexpr UINT kMsgClearHover = WM_APP + 103;
 
     OverlayWindow(GpuContext& gpu, OverlayConfig& cfg, ThemePalette& theme,
                   PluginManager& plugins, BuiltinWidgets& widgets, Callbacks cb);
@@ -44,6 +45,7 @@ public:
     bool create(HINSTANCE hinst);
     void position_on_monitor(const MonitorInfo& mon);
     void set_overlay_open(bool open, bool immediate = false);
+    void on_global_mouse_move(int sx, int sy);
     void set_drag_tile(const std::string& tile_id) { drag_tile_id_ = tile_id; invalidate(); }
     void set_edge_indicator_visible(bool vis) {
         if (show_edge_indicator_ != vis) {
@@ -104,6 +106,8 @@ private:
 
     // Interactive state
     PointF mouse_dip_{ -1000, -1000 };
+    bool tracking_mouse_ = false;
+    bool hover_clear_posted_ = false;
     int drag_v_splitter_ = -1;
     int drag_h_splitter_ = -1;
     double drag_weight_a_ = 1.0;

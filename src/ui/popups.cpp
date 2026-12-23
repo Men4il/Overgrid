@@ -896,32 +896,27 @@ BoardNamePopup::BoardNamePopup(GpuContext& gpu, const ThemePalette& theme)
     : DCompWindow(gpu), theme_(theme) {}
 
 BoardNamePopup::~BoardNamePopup() {
-    if (edit_font_) DeleteObject(edit_font_);
-    if (edit_bg_brush_) DeleteObject(edit_bg_brush_);
+    if (hwnd_) KillTimer(hwnd_, kCaretTimerId);
 }
 
 bool BoardNamePopup::create(HINSTANCE hinst) {
-    hinst_ = hinst;
-    if (!create_window(hinst, L"OvergridNativeBoardName", L"Имя доски",
-                       WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, 0, 0, 360, 150)) {
-        return false;
-    }
-    edit_hwnd_ = CreateWindowExW(
-        0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-        20, 56, 320, 26,
-        hwnd_, reinterpret_cast<HMENU>(201), hinst_, nullptr);
-    edit_font_ = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    if (edit_hwnd_ && edit_font_) SendMessageW(edit_hwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
-    edit_bg_brush_ = CreateSolidBrush(RGB(29, 29, 29));
-    return true;
+    return create_window(hinst, L"OvergridNativeBoardName", L"Имя доски",
+                         WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, 0, 0, 360, 154);
 }
 
 void BoardNamePopup::open(const MonitorInfo& mon, const std::string& title, const std::string& initial_value,
                           std::function<void(std::optional<std::string>)> on_done) {
     title_ = title;
     on_done_ = std::move(on_done);
+
+    text_ = utf8_to_wide(initial_value);
+    if (text_.size() > kMaxNameLength) text_.resize(kMaxNameLength);
+    caret_ = text_.size();
+    sel_anchor_ = 0;
+    scroll_x_ = 0.0f;
+    focused_ = true;
+    dragging_text_ = false;
+    reset_caret_blink();
 
     float w_dip = 360.0f, h_dip = 154.0f;
     int pw = static_cast<int>(std::lround(w_dip * mon.dpi_scale));
@@ -930,21 +925,14 @@ void BoardNamePopup::open(const MonitorInfo& mon, const std::string& title, cons
     int py = mon.bounds.top + ((mon.bounds.bottom - mon.bounds.top) - ph) / 2;
 
     set_bounds(px, py, pw, ph, mon.dpi_scale, HWND_TOPMOST);
-    if (edit_hwnd_) {
-        MoveWindow(edit_hwnd_,
-                   static_cast<int>(std::lround(22.0f * dpi_scale_)),
-                   static_cast<int>(std::lround(56.0f * dpi_scale_)),
-                   static_cast<int>(std::lround((w_dip - 44.0f) * dpi_scale_)),
-                   static_cast<int>(std::lround(26.0f * dpi_scale_)), TRUE);
-        SetWindowTextW(edit_hwnd_, utf8_to_wide(initial_value).c_str());
-        SendMessageW(edit_hwnd_, EM_SETSEL, 0, -1);
-    }
+    input_rect_ = { 18.0f, 52.0f, w_dip - 36.0f, 34.0f };
     anim_active_ = true;
     anim_start_ = now_seconds();
     anim_t_ = 0.0f;
     show(true);
     SetForegroundWindow(hwnd_);
-    if (edit_hwnd_) SetFocus(edit_hwnd_);
+    SetFocus(hwnd_);
+    SetTimer(hwnd_, kCaretTimerId, 530, nullptr);
     invalidate();
 }
 
@@ -959,6 +947,9 @@ bool BoardNamePopup::tick(double now_sec) {
 
 void BoardNamePopup::close_dialog(bool emit_cancel) {
     if (!is_visible()) return;
+    KillTimer(hwnd_, kCaretTimerId);
+    dragging_text_ = false;
+    if (GetCapture() == hwnd_) ReleaseCapture();
     hide();
     auto cb = std::move(on_done_);
     on_done_ = nullptr;
@@ -966,16 +957,114 @@ void BoardNamePopup::close_dialog(bool emit_cancel) {
 }
 
 void BoardNamePopup::confirm() {
-    std::string val;
-    if (edit_hwnd_) {
-        wchar_t buf[128]{};
-        GetWindowTextW(edit_hwnd_, buf, 128);
-        val = wide_to_utf8(buf);
-    }
+    KillTimer(hwnd_, kCaretTimerId);
+    dragging_text_ = false;
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    std::string val = wide_to_utf8(text_);
     auto cb = std::move(on_done_);
     on_done_ = nullptr;
     hide();
     if (cb) cb(val);
+}
+
+void BoardNamePopup::delete_selection() {
+    if (!has_selection()) return;
+    size_t s0 = std::min(caret_, sel_anchor_);
+    size_t s1 = std::max(caret_, sel_anchor_);
+    text_.erase(s0, s1 - s0);
+    caret_ = s0;
+    sel_anchor_ = s0;
+}
+
+void BoardNamePopup::copy_to_clipboard() const {
+    if (!has_selection() || !OpenClipboard(hwnd_)) return;
+    EmptyClipboard();
+    size_t s0 = std::min(caret_, sel_anchor_);
+    size_t s1 = std::max(caret_, sel_anchor_);
+    std::wstring sub = text_.substr(s0, s1 - s0);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (sub.size() + 1) * sizeof(wchar_t));
+    if (mem) {
+        if (auto* dst = static_cast<wchar_t*>(GlobalLock(mem))) {
+            memcpy(dst, sub.c_str(), (sub.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, mem);
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+
+void BoardNamePopup::paste_from_clipboard() {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(hwnd_)) return;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        if (const auto* src = static_cast<const wchar_t*>(GlobalLock(h))) {
+            std::wstring cleaned;
+            for (const wchar_t* p = src; *p; ++p) {
+                if (*p == L'\r' || *p == L'\n') break;
+                if (*p >= 32 && *p != 0x7F) cleaned.push_back(*p);
+            }
+            GlobalUnlock(h);
+            if (!cleaned.empty()) {
+                delete_selection();
+                size_t avail = text_.size() < kMaxNameLength ? (kMaxNameLength - text_.size()) : 0;
+                if (cleaned.size() > avail) cleaned.resize(avail);
+                if (!cleaned.empty()) {
+                    text_.insert(caret_, cleaned);
+                    caret_ += cleaned.size();
+                    sel_anchor_ = caret_;
+                }
+            }
+        }
+    }
+    CloseClipboard();
+}
+
+ComPtr<IDWriteTextLayout> BoardNamePopup::build_text_layout() const {
+    auto* dw = gpu_.dwrite_factory();
+    auto* fmt = gpu_.text_format(13.5f, FontStyleKey::Regular,
+                                 DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    if (!dw || !fmt) return nullptr;
+    ComPtr<IDWriteTextLayout> layout;
+    float h = input_rect_.h > 4.0f ? input_rect_.h : 34.0f;
+    if (FAILED(dw->CreateTextLayout(text_.c_str(), static_cast<UINT32>(text_.size()),
+                                    fmt, 4096.0f, h, &layout))) {
+        return nullptr;
+    }
+    return layout;
+}
+
+size_t BoardNamePopup::hit_test_text_pos(float dip_x) const {
+    auto layout = build_text_layout();
+    if (!layout) return text_.size();
+    float local_x = (dip_x - (input_rect_.x + 10.0f)) + scroll_x_;
+    float local_y = input_rect_.h * 0.5f;
+    BOOL is_trailing = FALSE, is_inside = FALSE;
+    DWRITE_HIT_TEST_METRICS m{};
+    if (FAILED(layout->HitTestPoint(local_x, local_y, &is_trailing, &is_inside, &m))) {
+        return text_.size();
+    }
+    size_t pos = static_cast<size_t>(m.textPosition) + (is_trailing ? static_cast<size_t>(m.length) : 0);
+    return std::min(pos, text_.size());
+}
+
+void BoardNamePopup::ensure_caret_visible(IDWriteTextLayout* layout, float view_w) {
+    if (!layout || view_w <= 4.0f) return;
+    float cx = 0.0f, cy = 0.0f;
+    DWRITE_HIT_TEST_METRICS m{};
+    if (FAILED(layout->HitTestTextPosition(static_cast<UINT32>(caret_), FALSE, &cx, &cy, &m))) return;
+    if (cx < scroll_x_) {
+        scroll_x_ = std::max(0.0f, cx - 8.0f);
+    } else if (cx > scroll_x_ + view_w - 4.0f) {
+        scroll_x_ = cx - (view_w - 8.0f);
+    }
+    if (text_.empty()) scroll_x_ = 0.0f;
+}
+
+void BoardNamePopup::reset_caret_blink() {
+    caret_blink_start_ = now_seconds();
 }
 
 void BoardNamePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
@@ -987,9 +1076,57 @@ void BoardNamePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t_));
     ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t_));
 
-    ui_draw::draw_text(dc, gpu_, title_, { 18.0f, 14.0f, W - 36.0f, 24.0f }, 14.0f, theme_.text_primary, FontStyleKey::SemiBold);
-    ui_draw::fill_rounded_rect(dc, { 18.0f, 52.0f, W - 36.0f, 34.0f }, 9.0f, theme_.input_bg);
-    ui_draw::stroke_rounded_rect(dc, { 18.0f, 52.0f, W - 36.0f, 34.0f }, 9.0f, 1.0f, theme_.border_subtle);
+    ui_draw::draw_text(dc, gpu_, title_, { 18.0f, 14.0f, W - 36.0f, 24.0f }, 14.0f, theme_.text_primary.with_alpha(anim_t_), FontStyleKey::SemiBold);
+
+    input_rect_ = { 18.0f, 52.0f, W - 36.0f, 34.0f };
+    ui_draw::fill_rounded_rect(dc, input_rect_, 9.0f, theme_.input_bg.with_alpha(theme_.input_bg.a * anim_t_));
+    ColorF border = focused_ ? theme_.border_accent : theme_.border_subtle;
+    ui_draw::stroke_rounded_rect(dc, input_rect_, 9.0f, focused_ ? 1.5f : 1.0f, border.with_alpha(border.a * anim_t_));
+
+    // GPU-rendered Direct2D text field (works seamlessly inside WS_EX_NOREDIRECTIONBITMAP!)
+    RectF text_clip = input_rect_.inset(10.0f, 2.0f);
+    dc->PushAxisAlignedClip(text_clip.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    auto layout = build_text_layout();
+    ensure_caret_visible(layout.Get(), text_clip.w);
+
+    if (has_selection() && layout) {
+        size_t s0 = std::min(caret_, sel_anchor_);
+        size_t s1 = std::max(caret_, sel_anchor_);
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        DWRITE_HIT_TEST_METRICS m0{}, m1{};
+        if (SUCCEEDED(layout->HitTestTextPosition(static_cast<UINT32>(s0), FALSE, &x0, &y0, &m0)) &&
+            SUCCEEDED(layout->HitTestTextPosition(static_cast<UINT32>(s1), FALSE, &x1, &y1, &m1))) {
+            RectF sel_r{ text_clip.x + x0 - scroll_x_, input_rect_.y + 6.0f,
+                         std::max(2.0f, x1 - x0), input_rect_.h - 12.0f };
+            ui_draw::fill_rounded_rect(dc, sel_r, 4.0f, theme_.accent_primary.with_alpha(0.45f * anim_t_));
+        }
+    }
+
+    if (text_.empty()) {
+        ui_draw::draw_text(dc, gpu_, "Введите название доски...", text_clip, 13.0f,
+                           theme_.text_muted.with_alpha(theme_.text_muted.a * anim_t_));
+    } else if (layout) {
+        ComPtr<ID2D1SolidColorBrush> text_brush;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(theme_.text_primary.with_alpha(anim_t_).d2d(), &text_brush))) {
+            dc->DrawTextLayout(D2D1::Point2F(text_clip.x - scroll_x_, input_rect_.y),
+                               layout.Get(), text_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    if (focused_ && layout) {
+        bool caret_visible = (static_cast<int>(std::floor((now_seconds() - caret_blink_start_) / 0.53)) % 2) == 0;
+        if (caret_visible) {
+            float cx = 0.0f, cy = 0.0f;
+            DWRITE_HIT_TEST_METRICS m{};
+            if (SUCCEEDED(layout->HitTestTextPosition(static_cast<UINT32>(caret_), FALSE, &cx, &cy, &m))) {
+                RectF caret_r{ text_clip.x + cx - scroll_x_, input_rect_.y + 7.0f, 1.5f, input_rect_.h - 14.0f };
+                ui_draw::fill_rounded_rect(dc, caret_r, 0.75f, theme_.text_primary.with_alpha(anim_t_));
+            }
+        }
+    }
+
+    dc->PopAxisAlignedClip();
 
     btn_ok_ = { W - 200.0f, H - 46.0f, 92.0f, 32.0f };
     btn_cancel_ = { W - 100.0f, H - 46.0f, 82.0f, 32.0f };
@@ -1000,17 +1137,49 @@ void BoardNamePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
 LRESULT BoardNamePopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) {
     switch (msg) {
-        case WM_CTLCOLOREDIT: {
+        case WM_TIMER: {
+            if (wparam == kCaretTimerId) {
+                handled = true;
+                invalidate();
+                return 0;
+            }
+            break;
+        }
+        case WM_SETFOCUS: {
             handled = true;
-            HDC hdc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(hdc, RGB(240, 240, 240));
-            SetBkColor(hdc, RGB(29, 29, 29));
-            return reinterpret_cast<LRESULT>(edit_bg_brush_);
+            focused_ = true;
+            reset_caret_blink();
+            invalidate();
+            return 0;
+        }
+        case WM_KILLFOCUS: {
+            handled = true;
+            focused_ = false;
+            invalidate();
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lparam) == HTCLIENT) {
+                handled = true;
+                if (input_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                } else if (btn_ok_.contains(mouse_dip_.x, mouse_dip_.y) || btn_cancel_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                } else {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                }
+                return TRUE;
+            }
+            break;
         }
         case WM_MOUSEMOVE: {
             handled = true;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+            if (dragging_text_) {
+                caret_ = hit_test_text_pos(mouse_dip_.x);
+                reset_caret_blink();
+            }
             invalidate();
             return 0;
         }
@@ -1018,14 +1187,166 @@ LRESULT BoardNamePopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, b
             handled = true;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
-            if (btn_ok_.contains(mouse_dip_.x, mouse_dip_.y)) confirm();
-            else if (btn_cancel_.contains(mouse_dip_.x, mouse_dip_.y)) close_dialog(true);
+            if (btn_ok_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                confirm();
+                return 0;
+            }
+            if (btn_cancel_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                close_dialog(true);
+                return 0;
+            }
+            if (input_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                SetFocus(hwnd_);
+                focused_ = true;
+                caret_ = hit_test_text_pos(mouse_dip_.x);
+                if ((GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+                    sel_anchor_ = caret_;
+                }
+                dragging_text_ = true;
+                SetCapture(hwnd_);
+                reset_caret_blink();
+                invalidate();
+                return 0;
+            }
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            handled = true;
+            mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
+                           static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+            if (input_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                SetFocus(hwnd_);
+                focused_ = true;
+                sel_anchor_ = 0;
+                caret_ = text_.size();
+                reset_caret_blink();
+                invalidate();
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED: {
+            if (dragging_text_) {
+                handled = true;
+                dragging_text_ = false;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return 0;
+            }
+            break;
+        }
+        case WM_CHAR: {
+            handled = true;
+            wchar_t ch = static_cast<wchar_t>(wparam);
+            if (ch >= 32 && ch != 0x7F) {
+                delete_selection();
+                if (text_.size() < kMaxNameLength) {
+                    text_.insert(text_.begin() + static_cast<ptrdiff_t>(caret_), ch);
+                    caret_++;
+                    sel_anchor_ = caret_;
+                }
+                reset_caret_blink();
+                invalidate();
+            }
             return 0;
         }
         case WM_KEYDOWN: {
-            if (wparam == VK_ESCAPE) { handled = true; close_dialog(true); return 0; }
-            if (wparam == VK_RETURN) { handled = true; confirm(); return 0; }
-            break;
+            handled = true;
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+            switch (wparam) {
+                case VK_ESCAPE:
+                    close_dialog(true);
+                    return 0;
+                case VK_RETURN:
+                    confirm();
+                    return 0;
+                case VK_BACK:
+                    if (has_selection()) {
+                        delete_selection();
+                    } else if (caret_ > 0) {
+                        if (ctrl) {
+                            size_t pos = caret_;
+                            while (pos > 0 && text_[pos - 1] == L' ') pos--;
+                            while (pos > 0 && text_[pos - 1] != L' ') pos--;
+                            text_.erase(pos, caret_ - pos);
+                            caret_ = pos;
+                            sel_anchor_ = pos;
+                        } else {
+                            text_.erase(caret_ - 1, 1);
+                            caret_--;
+                            sel_anchor_ = caret_;
+                        }
+                    }
+                    break;
+                case VK_DELETE:
+                    if (has_selection()) {
+                        delete_selection();
+                    } else if (caret_ < text_.size()) {
+                        text_.erase(caret_, 1);
+                    }
+                    break;
+                case VK_LEFT:
+                    if (!shift && has_selection()) {
+                        caret_ = std::min(caret_, sel_anchor_);
+                        sel_anchor_ = caret_;
+                    } else if (caret_ > 0) {
+                        if (ctrl) {
+                            while (caret_ > 0 && text_[caret_ - 1] == L' ') caret_--;
+                            while (caret_ > 0 && text_[caret_ - 1] != L' ') caret_--;
+                        } else {
+                            caret_--;
+                        }
+                        if (!shift) sel_anchor_ = caret_;
+                    }
+                    break;
+                case VK_RIGHT:
+                    if (!shift && has_selection()) {
+                        caret_ = std::max(caret_, sel_anchor_);
+                        sel_anchor_ = caret_;
+                    } else if (caret_ < text_.size()) {
+                        if (ctrl) {
+                            while (caret_ < text_.size() && text_[caret_] != L' ') caret_++;
+                            while (caret_ < text_.size() && text_[caret_] == L' ') caret_++;
+                        } else {
+                            caret_++;
+                        }
+                        if (!shift) sel_anchor_ = caret_;
+                    }
+                    break;
+                case VK_HOME:
+                    caret_ = 0;
+                    if (!shift) sel_anchor_ = caret_;
+                    break;
+                case VK_END:
+                    caret_ = text_.size();
+                    if (!shift) sel_anchor_ = caret_;
+                    break;
+                case 'A':
+                    if (ctrl) {
+                        sel_anchor_ = 0;
+                        caret_ = text_.size();
+                    }
+                    break;
+                case 'C':
+                    if (ctrl) copy_to_clipboard();
+                    break;
+                case 'X':
+                    if (ctrl && has_selection()) {
+                        copy_to_clipboard();
+                        delete_selection();
+                    }
+                    break;
+                case 'V':
+                    if (ctrl) paste_from_clipboard();
+                    break;
+                default:
+                    handled = false;
+                    return DCompWindow::handle_message(msg, wparam, lparam, handled);
+            }
+            reset_caret_blink();
+            invalidate();
+            return 0;
         }
     }
     return DCompWindow::handle_message(msg, wparam, lparam, handled);

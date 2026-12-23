@@ -92,7 +92,9 @@ void DCompWindow::set_bounds(int x, int y, int w, int h, float dpi_scale, HWND i
 void DCompWindow::set_click_through(bool click_through) {
     if (!hwnd_) return;
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
-    LONG_PTR next = click_through ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+    // WS_EX_TRANSPARENT requires WS_EX_LAYERED for cross-process click-through on Win32/DComp windows
+    LONG_PTR mask = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    LONG_PTR next = click_through ? (ex | mask) : (ex & ~mask);
     if (next != ex) {
         SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, next);
     }

@@ -51,8 +51,10 @@ public:
         const std::unordered_map<std::string, RECT>& cell_rects,
         const std::unordered_map<std::string, int>& per_tile_opacities,
         const std::unordered_map<std::string, bool>& per_tile_visible_when_hidden,
-        bool force = false);
+        bool force = false,
+        bool interactive = false);
 
+    void settle_bounds();
     void bring_to_front(const std::string& tile_id);
     void check_alive_windows();
 
@@ -123,6 +125,7 @@ private:
 
     void evaluate_bounds_and_fullscreen(DockedState& st, bool from_hook);
     void snap_to_cell(DockedState& st, bool force_cancel_mode);
+    void calibrate_and_enforce_containment(DockedState& st, const RECT& cell_rect, int opacity);
     void enforce_containment(DockedState& st, const RECT& cell_rect, int opacity);
     void apply_fullscreen_clamp(DockedState& st, const RECT& cell_rect, bool allow_dwm_fallback);
     void enter_scaled_preview(DockedState& st, const RECT& rect, int opacity);

@@ -178,17 +178,32 @@ protected:
 
 private:
     void confirm();
+    bool has_selection() const { return caret_ != sel_anchor_; }
+    void delete_selection();
+    void copy_to_clipboard() const;
+    void paste_from_clipboard();
+    ComPtr<IDWriteTextLayout> build_text_layout() const;
+    size_t hit_test_text_pos(float dip_x) const;
+    void ensure_caret_visible(IDWriteTextLayout* layout, float view_w);
+    void reset_caret_blink();
+
+    static constexpr UINT_PTR kCaretTimerId = 4301;
+    static constexpr size_t kMaxNameLength = 64;
 
     const ThemePalette& theme_;
-    HINSTANCE hinst_ = nullptr;
-    HWND edit_hwnd_ = nullptr;
-    HFONT edit_font_ = nullptr;
-    HBRUSH edit_bg_brush_ = nullptr;
     std::string title_;
+    std::wstring text_;
+    size_t caret_ = 0;
+    size_t sel_anchor_ = 0;
+    float scroll_x_ = 0.0f;
+    bool focused_ = false;
+    bool dragging_text_ = false;
+    double caret_blink_start_ = 0.0;
     PointF mouse_dip_{ -1000, -1000 };
     bool anim_active_ = false;
     double anim_start_ = 0.0;
     float anim_t_ = 1.0f;
+    RectF input_rect_{};
     RectF btn_ok_{};
     RectF btn_cancel_{};
     std::function<void(std::optional<std::string>)> on_done_;

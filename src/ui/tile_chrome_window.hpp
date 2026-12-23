@@ -43,6 +43,8 @@ public:
     bool create(HINSTANCE hinst);
     void position_on_monitor(const MonitorInfo& mon);
     void set_items(std::vector<TileChromeItem> items);
+    void set_alt_held(bool alt_held);
+    void on_global_mouse_move(int sx, int sy);
 
     bool tick(double now_sec);
     bool is_animating() const { return animating_; }
@@ -52,6 +54,8 @@ protected:
     LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) override;
 
 private:
+    static constexpr UINT kMsgSyncHover = WM_APP + 301;
+
     enum class HitKind { None, ResizeEdge, GearBtn, CloseBtn };
 
     struct HitResult {
@@ -60,19 +64,25 @@ private:
         uint32_t edges = EDGE_NONE;
         RectF pill_rect;
         RectF btn_rect;
+
+        bool same_target(const HitResult& o) const {
+            return kind == o.kind && tile_id == o.tile_id && edges == o.edges;
+        }
     };
 
-    static constexpr float kEdgeThickness = 9.0f;
-    static constexpr float kCornerSize = 15.0f;
+    static constexpr float kEdgeThickness = 8.0f;
+    static constexpr float kCornerSize = 14.0f;
 
     RectF pill_rect_for(const RectF& tile_r) const;
     RectF gear_rect_for(const RectF& pill) const;
     RectF close_rect_for(const RectF& pill) const;
     HitResult hit_test_dip(float x, float y) const;
     HCURSOR cursor_for_hit(const HitResult& hit) const;
+    void update_hover_from_screen_point(int sx, int sy, bool post_wake);
+    void update_hit_region();
 
     struct TileAnimState {
-        float pill_alpha = 0.48f;
+        float pill_alpha = 0.0f;
         float edge_alpha = 0.0f;
         float drag_alpha = 0.0f;
         uint32_t last_edges = EDGE_NONE;
@@ -85,6 +95,9 @@ private:
     std::unordered_map<std::string, TileAnimState> anim_states_;
     bool animating_ = false;
     double last_tick_sec_ = 0.0;
+    bool alt_held_ = false;
+    bool wake_posted_ = false;
+    bool region_is_full_ = false;
 
     HitResult hover_;
     bool is_resizing_ = false;

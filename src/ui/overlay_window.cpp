@@ -76,6 +76,20 @@ bool OverlayWindow::create(HINSTANCE hinst) {
         0, 0, 1920, 1080);
 }
 
+void OverlayWindow::on_global_mouse_move(int sx, int sy) {
+    if (!is_open_ || !hwnd_ || drag_v_splitter_ >= 0 || drag_h_splitter_ >= 0) return;
+    if (mouse_dip_.x < -500.0f) return;
+    HWND under = WindowFromPoint(POINT{ sx, sy });
+    if (under != hwnd_) {
+        mouse_dip_ = { -1000.0f, -1000.0f };
+        invalidate();
+        if (!hover_clear_posted_) {
+            hover_clear_posted_ = true;
+            PostMessageW(hwnd_, kMsgClearHover, 0, 0);
+        }
+    }
+}
+
 void OverlayWindow::position_on_monitor(const MonitorInfo& mon) {
     monitor_ = mon;
     set_bounds(mon.bounds.left, mon.bounds.top,
@@ -88,6 +102,10 @@ void OverlayWindow::position_on_monitor(const MonitorInfo& mon) {
 void OverlayWindow::set_overlay_open(bool open, bool immediate) {
     is_open_ = open;
     set_click_through(!open);
+    if (!open) {
+        mouse_dip_ = { -1000.0f, -1000.0f };
+        tracking_mouse_ = false;
+    }
 
     if (immediate) {
         anim_active_ = false;
@@ -430,6 +448,11 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             invalidate();
             return 0;
         }
+        case kMsgClearHover: {
+            handled = true;
+            hover_clear_posted_ = false;
+            return 0;
+        }
         case WM_DISPLAYCHANGE: {
             if (cb_.on_display_changed) cb_.on_display_changed();
             break;
@@ -501,6 +524,11 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
         case WM_MOUSEMOVE: {
             if (!is_open_) break;
             handled = true;
+            if (!tracking_mouse_) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+                TrackMouseEvent(&tme);
+                tracking_mouse_ = true;
+            }
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
 
@@ -537,6 +565,15 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 }
             }
             invalidate();
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            handled = true;
+            tracking_mouse_ = false;
+            if (drag_v_splitter_ < 0 && drag_h_splitter_ < 0 && mouse_dip_.x > -500.0f) {
+                mouse_dip_ = { -1000.0f, -1000.0f };
+                invalidate();
+            }
             return 0;
         }
         case WM_LBUTTONDOWN: {

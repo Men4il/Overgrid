@@ -83,7 +83,7 @@ void DwmThumbnailHost::update_bounds_and_opacity(int x, int y, int w, int h, int
 
     SetWindowPos(hwnd_, insert_after ? insert_after : HWND_TOPMOST,
                  draw_x, draw_y, draw_w, draw_h,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     BYTE alpha = static_cast<BYTE>(std::clamp<int>(static_cast<int>(std::lround(opacity_percent * 2.55)), 0, 255));
     if (last_alpha_ != alpha) {

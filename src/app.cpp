@@ -89,11 +89,24 @@ bool AppController::initialize() {
     dock_->set_active_board(cfg_.active_board().id);
 
     input_hook_ = std::make_unique<GlobalInputHook>(GlobalInputHook::Callbacks{
+        .can_intercept_space = [this]() {
+            if (!is_open_ || shutting_down_) return false;
+            if (dock_bar_ && dock_bar_->is_recording_hotkey()) return false;
+            if (picker_ && picker_->is_visible()) return false;
+            if (plugin_mgr_ui_ && plugin_mgr_ui_->is_visible()) return false;
+            if (board_name_ui_ && board_name_ui_->is_visible()) return false;
+            return true;
+        },
         .try_start_drag = [this](int sx, int sy) { return on_space_drag_start(sx, sy); },
         .on_drag_move = [this](int sx, int sy) { on_space_drag_move(sx, sy); },
         .on_drag_end = [this] { on_space_drag_end(); },
         .on_mouse_move = [this](int sx, int sy) {
             if (dock_bar_) dock_bar_->on_global_mouse_move(sx, sy);
+            if (chrome_) chrome_->on_global_mouse_move(sx, sy);
+            if (overlay_) overlay_->on_global_mouse_move(sx, sy);
+        },
+        .on_alt_changed = [this](bool alt_down) {
+            if (chrome_) chrome_->set_alt_held(alt_down);
         }
     });
 
@@ -106,11 +119,11 @@ bool AppController::initialize() {
         },
         .on_rebind_window_click = [this](const std::string& tid) { open_rebind_picker(tid); },
         .on_splitter_dragged = [this] {
-            sync_all_windows(false);
+            sync_all_windows(false, true);
         },
         .on_splitter_drag_end = [this] {
             config_store_.save_async(cfg_);
-            sync_all_windows(true);
+            sync_all_windows(true, false);
         },
         .on_notes_changed = [this] { config_store_.save_async(cfg_); },
         .on_display_changed = [this] {
@@ -223,7 +236,10 @@ bool AppController::initialize() {
             board_name_ui_->open(monitors_.get(cfg_.monitor_index), "Новая чистая доска",
                                  "Доска " + std::to_string(cfg_.boards.size() + 1),
                                  [this](std::optional<std::string> name) {
-                if (!name || name->empty()) return;
+                if (!name || name->empty()) {
+                    raise_top_chrome();
+                    return;
+                }
                 BoardConfig b;
                 b.name = *name;
                 b.ensure_valid();
@@ -231,16 +247,24 @@ bool AppController::initialize() {
                 cfg_.boards.push_back(std::move(b));
                 switch_board(bid);
             });
+            raise_top_chrome();
+            update_animation_timer_state();
         },
         .on_rename_board = [this] {
             board_name_ui_->open(monitors_.get(cfg_.monitor_index), "Переименовать доску",
                                  cfg_.active_board().name,
                                  [this](std::optional<std::string> name) {
-                if (!name || name->empty()) return;
+                if (!name || name->empty()) {
+                    raise_top_chrome();
+                    return;
+                }
                 cfg_.active_board().name = *name;
                 config_store_.save_async(cfg_);
                 dock_bar_->invalidate();
+                raise_top_chrome();
             });
+            raise_top_chrome();
+            update_animation_timer_state();
         },
         .on_duplicate_board = [this] {
             auto copy = cfg_.active_board().clone_as_new(cfg_.active_board().name + " (копия)");
@@ -396,7 +420,7 @@ bool AppController::initialize() {
     // Lightweight 1.5s dead-window check only (0% overhead when no windows docked)
     SetTimer(overlay_->hwnd(), kSafetyAliveTimerId, 1500, nullptr);
 
-    show_notification("Overgrid v3.0 Native готов", "DirectComposition GPU • Клавиша: " + cfg_.hotkey_display, "✦");
+    show_notification("Overgrid v3.0.1 Native готов", "DirectComposition GPU • Клавиша: " + cfg_.hotkey_display, "✦");
     return true;
 }
 
@@ -408,7 +432,7 @@ void AppController::setup_tray_icon() {
     tray_nid_.uCallbackMessage = OverlayWindow::kMsgTray;
     tray_nid_.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
     if (!tray_nid_.hIcon) tray_nid_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0 Native");
+    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0.1 Native");
     tray_installed_ = Shell_NotifyIconW(NIM_ADD, &tray_nid_) != FALSE;
 }
 
@@ -571,8 +595,42 @@ void AppController::sync_tile_chrome() {
     chrome_->set_items(std::move(items));
 }
 
-void AppController::sync_all_windows(bool force) {
+void AppController::schedule_dock_settle(UINT delay_ms) {
+    if (!overlay_ || !overlay_->hwnd() || shutting_down_) return;
+    SetTimer(overlay_->hwnd(), kDockSettleTimerId, delay_ms, nullptr);
+}
+
+void AppController::sync_all_windows(bool force, bool interactive) {
     if (shutting_down_) return;
+
+    if (interactive) {
+        // Always update GPU chrome & overlay immediately so cell border tracks cursor at 0ms lag!
+        sync_tile_chrome();
+        overlay_->invalidate();
+
+        double now = now_seconds();
+        if (!force && (now - last_interactive_sync_sec_) < 0.014) {
+            pending_interactive_sync_ = true;
+            if (!interactive_flush_armed_ && overlay_ && overlay_->hwnd()) {
+                SetTimer(overlay_->hwnd(), kInteractiveFlushTimerId, 16, nullptr);
+                interactive_flush_armed_ = true;
+            }
+            return;
+        }
+        last_interactive_sync_sec_ = now;
+        pending_interactive_sync_ = false;
+        if (interactive_flush_armed_ && overlay_ && overlay_->hwnd()) {
+            KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
+            interactive_flush_armed_ = false;
+        }
+    } else {
+        pending_interactive_sync_ = false;
+        if (interactive_flush_armed_ && overlay_ && overlay_->hwnd()) {
+            KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
+            interactive_flush_armed_ = false;
+        }
+    }
+
     const auto& board = cfg_.active_board();
 
     std::unordered_map<std::string, RECT> rects;
@@ -588,19 +646,33 @@ void AppController::sync_all_windows(bool force) {
     }
 
     dock_->set_top_barrier_hwnd(is_open_ && chrome_->is_visible() ? chrome_->hwnd() : nullptr);
-    dock_->sync_all(is_open_, cfg_.hidden_opacity, rects, opacities, vis_hidden, force);
-    sync_tile_chrome();
-    if (is_open_) raise_top_chrome();
-    overlay_->invalidate();
+    dock_->sync_all(is_open_, cfg_.hidden_opacity, rects, opacities, vis_hidden, force, interactive);
+    if (!interactive) {
+        sync_tile_chrome();
+        if (is_open_) raise_top_chrome();
+        overlay_->invalidate();
+        if (force && is_open_ && !rects.empty()) {
+            schedule_dock_settle(110);
+        }
+    }
 }
 
 void AppController::raise_top_chrome() {
     if (!is_open_ || shutting_down_) return;
 
-    // Clean top-down Z-order barrier: Toast -> Modal -> DockBar -> Bubble -> Unified TileChrome -> Docked Windows -> Overlay
+    // Clean top-down Z-order barrier: Toast -> Modal -> DockBar -> EdgeTrigger -> Bubble -> Unified TileChrome -> Docked Windows -> Overlay
     HWND prev = HWND_TOPMOST;
     auto place = [&](HWND h) {
         if (!h || !IsWindowVisible(h)) return;
+        if (prev != HWND_TOPMOST) {
+            if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if (GetWindow(h, GW_HWNDPREV) == prev) {
+                prev = h;
+                return;
+            }
+        }
         SetWindowPos(h, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         prev = h;
     };
@@ -900,8 +972,8 @@ void AppController::on_space_drag_move(int sx, int sy) {
     double w = tile->custom_width.value_or(420.0);
     double h = tile->custom_height.value_or(300.0);
     clamp_free_position(*tile, prop_x, prop_y, w, h, tile->free_x, tile->free_y);
-    overlay_->sync_notes_editors();
-    sync_all_windows(false);
+    if (tile->kind == TileKind::NotesWidget) overlay_->sync_notes_editors();
+    sync_all_windows(false, true);
 }
 
 void AppController::on_space_drag_end() {
@@ -911,7 +983,7 @@ void AppController::on_space_drag_end() {
     overlay_->set_drag_tile("");
     if (moved) {
         config_store_.save_async(cfg_);
-        sync_all_windows(true);
+        sync_all_windows(true, false);
     } else {
         sync_tile_chrome();
         raise_top_chrome();
@@ -1001,14 +1073,15 @@ void AppController::on_resize_delta(const std::string& tile_id, uint32_t edges, 
     if (edges & EDGE_LEFT) tile->free_x = std::round(pl);
     if (edges & EDGE_TOP) tile->free_y = std::round(pt);
 
-    overlay_->sync_notes_editors();
-    sync_all_windows(false);
+    if (tile->kind == TileKind::NotesWidget) overlay_->sync_notes_editors();
+    sync_all_windows(false, true);
 }
 
 void AppController::on_resize_end() {
     resize_tile_id_.clear();
     config_store_.save_async(cfg_);
-    sync_all_windows(true);
+    overlay_->sync_notes_editors();
+    sync_all_windows(true, false);
 }
 
 void AppController::update_animation_timer_state() {
@@ -1090,6 +1163,18 @@ int AppController::run_message_loop() {
                     update_animation_timer_state();
                 } else if (msg.wParam == kSafetyAliveTimerId) {
                     dock_->check_alive_windows();
+                } else if (msg.wParam == kInteractiveFlushTimerId) {
+                    KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
+                    interactive_flush_armed_ = false;
+                    if (pending_interactive_sync_) {
+                        sync_all_windows(true, true);
+                    }
+                } else if (msg.wParam == kDockSettleTimerId) {
+                    KillTimer(overlay_->hwnd(), kDockSettleTimerId);
+                    if (is_open_ && resize_tile_id_.empty() && drag_tile_id_.empty()) {
+                        dock_->settle_bounds();
+                        raise_top_chrome();
+                    }
                 }
             }
             TranslateMessage(&msg);
@@ -1109,6 +1194,8 @@ void AppController::shutdown_cleanly() {
         KillTimer(overlay_->hwnd(), kAnimTimerId);
         KillTimer(overlay_->hwnd(), kWidgetTickTimerId);
         KillTimer(overlay_->hwnd(), kSafetyAliveTimerId);
+        KillTimer(overlay_->hwnd(), kDockSettleTimerId);
+        KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
     }
     unregister_hotkeys();
     remove_tray_icon();
