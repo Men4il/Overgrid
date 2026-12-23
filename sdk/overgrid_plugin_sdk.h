@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 #define OVERGRID_PLUGIN_ABI_VERSION 3
+#define OVERGRID_PLUGIN_ABI_VERSION_V4 4
 
 typedef enum OvergridDockEdge {
     OVERGRID_DOCK_TOP = 0,
@@ -105,7 +106,53 @@ typedef struct OvergridDrawApi {
     void (*draw_text)(void* ctx, const char* utf8_text, float x, float y, float w, float h,
                       float font_size, int bold, int monospace, int center_h, int center_v, uint32_t argb);
     uint32_t (*get_theme_color)(void* ctx, const char* token_name);
+
+    // v3.1 extended primitives & live hover/animation context (appended for ABI compatibility)
+    float hover_x;   // Local DIP cursor X (-10000 when cursor is outside)
+    float hover_y;   // Local DIP cursor Y (-10000 when cursor is outside)
+    double now_sec;  // High-precision monotonic clock in seconds
+    void (*request_anim_frame)(void* ctx);
+    void (*draw_line)(void* ctx, float x1, float y1, float x2, float y2, float thickness, uint32_t argb);
+    void (*fill_circle)(void* ctx, float cx, float cy, float r, uint32_t argb);
+    void (*stroke_circle)(void* ctx, float cx, float cy, float r, float thickness, uint32_t argb);
+    void (*fill_polygon)(void* ctx, const float* xy_points, int count, uint32_t argb);
+    void (*fill_gradient_rounded_rect)(void* ctx, float x, float y, float w, float h, float r,
+                                       uint32_t argb_start, uint32_t argb_end, int horizontal);
+    void (*draw_bgra_image)(void* ctx, uint64_t cache_key, const uint8_t* bgra, int img_w, int img_h,
+                            float x, float y, float w, float h, float corner_radius, float opacity);
 } OvergridDrawApi;
+
+typedef void (*OvergridDockIconRenderFn)(
+    float width,
+    float height,
+    int is_active,
+    int is_hovered,
+    const OvergridDrawApi* draw,
+    void* user_data);
+
+typedef void (*OvergridDockDrawerRenderFn)(
+    float width,
+    float height,
+    const OvergridDrawApi* draw,
+    void* user_data);
+
+typedef int (*OvergridDockDrawerClickFn)(
+    float local_x,
+    float local_y,
+    float width,
+    float height,
+    void* user_data);
+
+typedef struct OvergridDockTabDesc {
+    const char* id;
+    const char* tooltip_utf8;
+    float drawer_width;
+    float drawer_height;
+    OvergridDockIconRenderFn on_render_icon;
+    OvergridDockDrawerRenderFn on_render_drawer;
+    OvergridDockDrawerClickFn on_click_drawer;
+    void* user_data;
+} OvergridDockTabDesc;
 
 typedef void (*OvergridWidgetRenderFn)(
     const char* tile_id,
@@ -167,6 +214,10 @@ typedef struct OvergridHostApi {
                                OvergridSimpleActionFn on_click, void* user_data);
     void (*push_theme_token)(void* host, const char* plugin_id, const char* token_name, const char* hex_argb, int priority);
     void (*request_redraw)(void* host);
+
+    // v3.1 host extensions (appended for ABI compatibility)
+    void (*resize_tile)(void* host, const char* tile_id, double width_dip, double height_dip);
+    void (*register_dock_tab)(void* host, const char* plugin_id, const OvergridDockTabDesc* desc);
 } OvergridHostApi;
 
 // Exported entry points implemented by native plugins:

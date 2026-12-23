@@ -4,6 +4,7 @@
 #include "core/theme.hpp"
 #include "plugins/plugin_manager.hpp"
 #include "render/dcomp_window.hpp"
+#include "render/plugin_draw_bridge.hpp"
 #include "widgets/builtin_widgets.hpp"
 #include <functional>
 #include <string>
@@ -19,6 +20,7 @@ public:
     struct Callbacks {
         std::function<void(const std::string& tile_id)> on_activated;
         std::function<void()> on_notes_changed;
+        std::function<void()> on_anim_needed;
     };
 
     WidgetTileWindow(GpuContext& gpu, OverlayConfig& cfg, ThemePalette& theme,
@@ -31,6 +33,13 @@ public:
                     bool is_open, float alpha, bool is_drag);
 
     const std::string& tile_id() const { return tile_id_; }
+    bool is_animating() const { return plugin_anim_requested_; }
+    void tick_animation() {
+        if (plugin_anim_requested_) {
+            plugin_anim_requested_ = false;
+            invalidate();
+        }
+    }
 
 protected:
     void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
@@ -55,9 +64,11 @@ private:
     bool is_drag_ = false;
     int last_x_ = -99999, last_y_ = -99999, last_w_ = 0, last_h_ = 0;
 
-    PointF mouse_dip_{ -1000.0f, -1000.0f };
+    PointF mouse_dip_{ -10000.0f, -10000.0f };
     int last_hover_id_ = 0;
     bool tracking_mouse_ = false;
+    bool plugin_anim_requested_ = false;
+    PluginDrawCache plugin_draw_cache_;
 
     HWND notes_edit_ = nullptr;
     HFONT notes_font_ = nullptr;

@@ -8,41 +8,6 @@ namespace overgrid {
 
 namespace {
 
-struct WidgetPluginDrawBridge {
-    ID2D1DeviceContext* dc;
-    GpuContext* gpu;
-    const ThemePalette* theme;
-    float origin_x;
-    float origin_y;
-};
-
-void wpdraw_fill_rr(void* ctx, float x, float y, float w, float h, float r, uint32_t argb) {
-    auto* b = static_cast<WidgetPluginDrawBridge*>(ctx);
-    ui_draw::fill_rounded_rect(b->dc, { b->origin_x + x, b->origin_y + y, w, h }, r, ColorF::from_argb(argb));
-}
-
-void wpdraw_stroke_rr(void* ctx, float x, float y, float w, float h, float r, float t, uint32_t argb) {
-    auto* b = static_cast<WidgetPluginDrawBridge*>(ctx);
-    ui_draw::stroke_rounded_rect(b->dc, { b->origin_x + x, b->origin_y + y, w, h }, r, t, ColorF::from_argb(argb));
-}
-
-void wpdraw_text(void* ctx, const char* txt, float x, float y, float w, float h,
-                 float sz, int bold, int mono, int ch, int cv, uint32_t argb) {
-    if (!txt) return;
-    auto* b = static_cast<WidgetPluginDrawBridge*>(ctx);
-    FontStyleKey fs = mono ? (bold ? FontStyleKey::MonoBold : FontStyleKey::MonoRegular)
-                           : (bold ? FontStyleKey::Bold : FontStyleKey::Regular);
-    DWRITE_TEXT_ALIGNMENT ha = ch ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING;
-    DWRITE_PARAGRAPH_ALIGNMENT va = cv ? DWRITE_PARAGRAPH_ALIGNMENT_CENTER : DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
-    ui_draw::draw_text(b->dc, *b->gpu, txt, { b->origin_x + x, b->origin_y + y, w, h },
-                       sz, ColorF::from_argb(argb), fs, ha, va, false);
-}
-
-uint32_t wpdraw_theme_color(void* ctx, const char* token) {
-    auto* b = static_cast<WidgetPluginDrawBridge*>(ctx);
-    return b->theme->get_token(token ? token : "").to_argb();
-}
-
 void call_widget_render_seh(OvergridWidgetRenderFn fn, const char* id, float w, float h,
                             const OvergridDrawApi* api, void* ud) {
     __try {
@@ -176,17 +141,21 @@ void WidgetTileWindow::render_plugin_widget(ID2D1DeviceContext* dc, const TileIt
         return;
     }
 
-    WidgetPluginDrawBridge bridge{ dc, &gpu_, &theme_, r.x, r.y };
-    OvergridDrawApi api{};
-    api.internal_ctx = &bridge;
-    api.fill_rounded_rect = &wpdraw_fill_rr;
-    api.stroke_rounded_rect = &wpdraw_stroke_rr;
-    api.draw_text = &wpdraw_text;
-    api.get_theme_color = &wpdraw_theme_color;
+    plugin_draw_cache_.ensure_valid(gpu_.device_generation());
+    PluginDrawBridge bridge{ dc, &gpu_, &theme_, &plugin_draw_cache_, r.x, r.y, false };
+    float lx = (mouse_dip_.x > -5000.0f) ? (mouse_dip_.x - r.x) : -10000.0f;
+    float ly = (mouse_dip_.y > -5000.0f) ? (mouse_dip_.y - r.y) : -10000.0f;
+    OvergridDrawApi api = bridge.build_api(lx, ly, now_seconds());
 
     dc->PushAxisAlignedClip(r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     call_widget_render_seh(w->on_render, tile.id.c_str(), r.w, r.h, &api, w->user_data);
     dc->PopAxisAlignedClip();
+
+    bool prev = plugin_anim_requested_;
+    plugin_anim_requested_ = bridge.anim_requested;
+    if (plugin_anim_requested_ && !prev && cb_.on_anim_needed) {
+        cb_.on_anim_needed();
+    }
 }
 
 void WidgetTileWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
@@ -275,11 +244,16 @@ LRESULT WidgetTileWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             if (auto* tile = cfg_.active_board().find_tile(tile_id_)) {
                 RectF r{ 0.5f, 0.5f, std::max(1.0f, dip_width() - 1.0f), std::max(1.0f, dip_height() - 1.0f) };
-                bool dragged = (tile->kind == TileKind::MediaWidget) && widgets_.handle_mouse_move(*tile, r, mouse_dip_);
-                int hid = widgets_.hit_test_hover_id(*tile, r, mouse_dip_);
-                if (dragged || hid != last_hover_id_) {
-                    last_hover_id_ = hid;
+                if (tile->kind == TileKind::PluginWidget) {
                     invalidate();
+                    if (cb_.on_anim_needed) cb_.on_anim_needed();
+                } else {
+                    bool dragged = (tile->kind == TileKind::MediaWidget) && widgets_.handle_mouse_move(*tile, r, mouse_dip_);
+                    int hid = widgets_.hit_test_hover_id(*tile, r, mouse_dip_);
+                    if (dragged || hid != last_hover_id_) {
+                        last_hover_id_ = hid;
+                        invalidate();
+                    }
                 }
             }
             return 0;
@@ -287,8 +261,11 @@ LRESULT WidgetTileWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam,
         case WM_MOUSELEAVE: {
             handled = true;
             tracking_mouse_ = false;
-            mouse_dip_ = { -1000.0f, -1000.0f };
-            if (last_hover_id_ != 0) {
+            mouse_dip_ = { -10000.0f, -10000.0f };
+            if (auto* tile = cfg_.active_board().find_tile(tile_id_); tile && tile->kind == TileKind::PluginWidget) {
+                invalidate();
+                if (cb_.on_anim_needed) cb_.on_anim_needed();
+            } else if (last_hover_id_ != 0) {
                 last_hover_id_ = 0;
                 invalidate();
             }

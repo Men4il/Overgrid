@@ -5,13 +5,14 @@
 #include "core/theme.hpp"
 #include "plugins/plugin_manager.hpp"
 #include "render/dcomp_window.hpp"
+#include "render/plugin_draw_bridge.hpp"
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace overgrid {
 
-enum class DockTab { None, Board, Settings, Plugins };
+enum class DockTab { None, Board, Settings, Plugins, PluginTab };
 enum class HotkeyRecordTarget { None, ToggleOverlay, CaptureWindow };
 
 /// Compact GPU DirectComposition configuration hub bar & 3-section drawer.
@@ -68,7 +69,7 @@ public:
     void on_autohide_toggled();
 
     bool tick(double now_sec);
-    bool is_animating() const { return reveal_anim_active_ || drawer_anim_active_ || tab_anim_active_; }
+    bool is_animating() const { return reveal_anim_active_ || drawer_anim_active_ || tab_anim_active_ || plugin_drawer_anim_requested_; }
     bool is_auto_revealed() const { return auto_revealed_; }
 
     void raise_above_all();
@@ -97,7 +98,7 @@ private:
     void schedule_auto_hide_check();
     void cancel_auto_hide_check();
     void start_reveal_anim(bool target_visible, bool immediate = false);
-    void start_drawer_anim(DockTab target_tab, bool immediate = false);
+    void start_drawer_anim(DockTab target_tab, bool immediate = false, const std::string& plugin_tab_id = "");
     void compute_window_rect(int& x, int& y, int& w, int& h);
     void handle_hotkey_keydown(WPARAM vk);
     int hit_test_hover_key(PointF pt) const;
@@ -116,6 +117,11 @@ private:
     bool reveal_posted_ = false;
     DockTab active_tab_ = DockTab::None;
     DockTab rendered_tab_ = DockTab::None;
+    std::string active_plugin_tab_id_;
+    std::string rendered_plugin_tab_id_;
+    RectF plugin_drawer_rect_{};
+    bool plugin_drawer_anim_requested_ = false;
+    PluginDrawCache plugin_draw_cache_;
     HotkeyRecordTarget record_target_ = HotkeyRecordTarget::None;
     std::string status_hint_;
 

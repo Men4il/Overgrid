@@ -40,7 +40,7 @@ bool AppController::initialize() {
             if (overlay_) overlay_->invalidate();
             invalidate_widget_windows();
             if (chrome_) chrome_->invalidate();
-            if (dock_bar_) dock_bar_->update_placement(is_open_);
+            if (dock_bar_) dock_bar_->invalidate();
             if (toast_) toast_->invalidate();
             update_animation_timer_state();
         },
@@ -48,6 +48,28 @@ bool AppController::initialize() {
             cfg_.plugins.enabled_ids = plugins_->enabled_ids();
             cfg_.plugins.priority_order = plugins_->priority_order();
             config_store_.save_async(cfg_);
+            if (dock_bar_) dock_bar_->update_placement(is_open_);
+        },
+        .on_resize_tile = [this](const std::string& tile_id, double width_dip, double height_dip) {
+            if (shutting_down_ || !overlay_) return;
+            auto& board = cfg_.active_board();
+            auto* tile = board.find_tile(tile_id);
+            if (!tile) return;
+            double nw = std::round(std::clamp(width_dip, 140.0, 1600.0));
+            double nh = std::round(std::clamp(height_dip, 80.0, 1000.0));
+            if (!tile->is_free_positioned) {
+                detach_grid_tile(*tile, false);
+            }
+            tile->custom_width = nw;
+            tile->custom_height = nh;
+            double cx = tile->free_x, cy = tile->free_y;
+            clamp_free_position(*tile, tile->free_x, tile->free_y, nw, nh, cx, cy, true);
+            tile->free_x = cx;
+            tile->free_y = cy;
+            tile->z_index = ++z_counter_;
+            config_store_.save_async(cfg_);
+            sync_all_windows(true, false);
+            render_dirty_windows();
         }
     });
 
@@ -714,7 +736,8 @@ void AppController::sync_widget_windows(bool interactive) {
                         sync_tile_chrome();
                         raise_top_chrome();
                     },
-                    .on_notes_changed = [this] { config_store_.save_async(cfg_); }
+                    .on_notes_changed = [this] { config_store_.save_async(cfg_); },
+                    .on_anim_needed = [this] { update_animation_timer_state(); }
                 });
             if (!w->create(hinst_)) continue;
             it = widget_windows_.emplace(t.id, std::move(w)).first;
@@ -1372,7 +1395,12 @@ void AppController::on_resize_end() {
 
 void AppController::update_animation_timer_state() {
     if (!overlay_ || !overlay_->hwnd()) return;
+    bool any_widget_anim = false;
+    for (const auto& [_, w] : widget_windows_) {
+        if (w && w->is_animating()) { any_widget_anim = true; break; }
+    }
     bool need_anim = overlay_->is_animating()
+                  || any_widget_anim
                   || (dock_bar_ && dock_bar_->is_animating())
                   || (chrome_ && chrome_->is_animating())
                   || (toast_ && toast_->is_animating())
@@ -1477,6 +1505,9 @@ int AppController::run_message_loop() {
                 if (msg.wParam == kAnimTimerId) {
                     double now = now_seconds();
                     overlay_->tick_animation(now);
+                    for (auto& [_, w] : widget_windows_) {
+                        if (w && w->is_animating()) w->tick_animation();
+                    }
                     if (dock_bar_) dock_bar_->tick(now);
                     if (chrome_) chrome_->tick(now);
                     if (toast_) toast_->tick(now);
@@ -1513,8 +1544,8 @@ int AppController::run_message_loop() {
             DispatchMessageW(&msg);
         }
 
-        update_animation_timer_state();
         render_dirty_windows();
+        update_animation_timer_state();
     }
 }
 

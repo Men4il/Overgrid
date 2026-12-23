@@ -63,6 +63,18 @@ struct RegisteredDockBadge {
     void* user_data = nullptr;
 };
 
+struct RegisteredDockTab {
+    std::string plugin_id;
+    std::string full_id; // "<plugin_id>:<id>"
+    std::string tooltip;
+    float drawer_width = 580.0f;
+    float drawer_height = 220.0f;
+    OvergridDockIconRenderFn on_render_icon = nullptr;
+    OvergridDockDrawerRenderFn on_render_drawer = nullptr;
+    OvergridDockDrawerClickFn on_click_drawer = nullptr;
+    void* user_data = nullptr;
+};
+
 struct RegisteredTileAction {
     std::string plugin_id;
     std::string id;
@@ -88,6 +100,7 @@ public:
         std::function<void(const std::string& title, const std::string& msg, const std::string& icon)> show_notification;
         std::function<void()> on_ui_refresh;
         std::function<void()> on_state_changed;
+        std::function<void(const std::string& tile_id, double width_dip, double height_dip)> on_resize_tile;
     };
 
     PluginManager(bool safe_mode, ThemePalette& theme, HookPipeline& hooks, HostCallbacks cb);
@@ -108,10 +121,12 @@ public:
     const std::vector<PluginRecord>& plugins() const { return plugins_; }
     const std::vector<RegisteredPluginWidget>& widgets() const { return widgets_; }
     const std::vector<RegisteredDockBadge>& dock_badges() const { return dock_badges_; }
+    const std::vector<RegisteredDockTab>& dock_tabs() const { return dock_tabs_; }
     const std::vector<RegisteredTileAction>& tile_actions() const { return tile_actions_; }
     const std::vector<RegisteredTrayItem>& tray_items() const { return tray_items_; }
 
     const RegisteredPluginWidget* find_widget(const std::string& full_type_id) const;
+    const RegisteredDockTab* find_dock_tab(const std::string& full_id) const;
     std::vector<std::string> enabled_ids() const;
     std::vector<std::string> priority_order() const { return priority_order_; }
     int active_count() const;
@@ -137,6 +152,8 @@ private:
     static void api_register_tray_item(void* host, const char* pid, const char* text, OvergridSimpleActionFn fn, void* ud);
     static void api_push_theme_token(void* host, const char* pid, const char* token, const char* hex, int priority);
     static void api_request_redraw(void* host);
+    static void api_resize_tile(void* host, const char* tile_id, double width_dip, double height_dip);
+    static void api_register_dock_tab(void* host, const char* pid, const OvergridDockTabDesc* desc);
 
     bool safe_mode_ = false;
     ThemePalette& theme_;
@@ -147,6 +164,7 @@ private:
     std::vector<std::string> priority_order_;
     std::vector<RegisteredPluginWidget> widgets_;
     std::vector<RegisteredDockBadge> dock_badges_;
+    std::vector<RegisteredDockTab> dock_tabs_;
     std::vector<RegisteredTileAction> tile_actions_;
     std::vector<RegisteredTrayItem> tray_items_;
     double last_widget_tick_ = 0.0;

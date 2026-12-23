@@ -9,6 +9,20 @@ namespace overgrid {
 namespace {
 constexpr const wchar_t* kEdgeTriggerClass = L"OvergridNativeEdgeTrigger";
 
+void call_dock_icon_seh(OvergridDockIconRenderFn fn, float w, float h, int act, int hov,
+                        const OvergridDrawApi* api, void* ud) {
+    __try { fn(w, h, act, hov, api, ud); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void call_dock_drawer_seh(OvergridDockDrawerRenderFn fn, float w, float h,
+                          const OvergridDrawApi* api, void* ud) {
+    __try { fn(w, h, api, ud); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+int call_dock_click_seh(OvergridDockDrawerClickFn fn, float lx, float ly, float w, float h, void* ud) {
+    __try { return fn(lx, ly, w, h, ud); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
 std::string vk_to_key_name(uint32_t vk) {
     if (vk == VK_SPACE) return "Space";
     if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string(vk - VK_F1 + 1);
@@ -150,11 +164,15 @@ void DockBarWindow::start_reveal_anim(bool target_visible, bool immediate) {
     invalidate();
 }
 
-void DockBarWindow::start_drawer_anim(DockTab target_tab, bool immediate) {
+void DockBarWindow::start_drawer_anim(DockTab target_tab, bool immediate, const std::string& plugin_tab_id) {
     DockTab prev_tab = active_tab_;
+    std::string prev_pid = active_plugin_tab_id_;
     active_tab_ = target_tab;
+    active_plugin_tab_id_ = (target_tab == DockTab::PluginTab) ? plugin_tab_id : "";
+
     if (target_tab != DockTab::None) {
         rendered_tab_ = target_tab;
+        if (target_tab == DockTab::PluginTab) rendered_plugin_tab_id_ = plugin_tab_id;
     } else {
         cancel_hotkey_recording();
     }
@@ -169,10 +187,14 @@ void DockBarWindow::start_drawer_anim(DockTab target_tab, bool immediate) {
         drawer_to_ = target;
         tab_anim_active_ = false;
         tab_t_ = 1.0f;
-        if (!opening_or_open) rendered_tab_ = DockTab::None;
+        if (!opening_or_open) {
+            rendered_tab_ = DockTab::None;
+            rendered_plugin_tab_id_.clear();
+        }
     } else {
-        if (opening_or_open && prev_tab != DockTab::None && prev_tab != target_tab) {
-            // Smooth crossfade/slide when switching between two open tabs
+        bool switched = opening_or_open && prev_tab != DockTab::None &&
+                        (prev_tab != target_tab || prev_pid != active_plugin_tab_id_);
+        if (switched) {
             tab_anim_active_ = true;
             tab_anim_start_ = now_seconds();
             tab_t_ = 0.0f;
@@ -250,6 +272,12 @@ bool DockBarWindow::tick(double now_sec) {
         invalidate();
     }
 
+    if (plugin_drawer_anim_requested_) {
+        plugin_drawer_anim_requested_ = false;
+        invalidate();
+        any = true;
+    }
+
     return any;
 }
 
@@ -324,15 +352,27 @@ void DockBarWindow::compute_window_rect(int& x, int& y, int& w, int& h) {
     bool vertical = (cfg_.dock_bar_edge == DockEdge::Left || cfg_.dock_bar_edge == DockEdge::Right);
 
     constexpr float kEarPad = 24.0f; // Room for concave ears fusing smoothly into the screen bezel
-    float pill_w = vertical ? 58.0f : (524.0f + static_cast<float>(plugins_.dock_badges().size()) * 64.0f);
-    float pill_h = vertical ? 356.0f : 56.0f;
+    float extra_tabs = static_cast<float>(plugins_.dock_tabs().size());
+    float pill_w = vertical ? 58.0f : (524.0f + extra_tabs * 45.0f + static_cast<float>(plugins_.dock_badges().size()) * 64.0f);
+    float pill_h = vertical ? (356.0f + extra_tabs * 42.0f) : 56.0f;
 
     bool has_drawer = (active_tab_ != DockTab::None || rendered_tab_ != DockTab::None || drawer_t_ > 0.01f);
     DockTab dt = active_tab_ != DockTab::None ? active_tab_ : rendered_tab_;
     float drawer_w = 0.0f, drawer_h = 0.0f;
     if (has_drawer && dt != DockTab::None) {
-        drawer_w = vertical ? 610.0f : 670.0f;
-        drawer_h = dt == DockTab::Settings ? 518.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
+        if (dt == DockTab::PluginTab) {
+            const std::string& pid = (active_tab_ == DockTab::PluginTab) ? active_plugin_tab_id_ : rendered_plugin_tab_id_;
+            if (const auto* pt = plugins_.find_dock_tab(pid)) {
+                drawer_w = vertical ? std::min(610.0f, pt->drawer_width) : pt->drawer_width;
+                drawer_h = pt->drawer_height;
+            } else {
+                drawer_w = 560.0f;
+                drawer_h = 210.0f;
+            }
+        } else {
+            drawer_w = vertical ? 610.0f : 670.0f;
+            drawer_h = dt == DockTab::Settings ? 518.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
+        }
     }
 
     float total_w_dip = vertical
@@ -451,15 +491,29 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
     bool vertical = (cfg_.dock_bar_edge == DockEdge::Left || cfg_.dock_bar_edge == DockEdge::Right);
     constexpr float kEarR = 22.0f;
-    float pill_w = vertical ? 58.0f : (524.0f + static_cast<float>(plugins_.dock_badges().size()) * 64.0f);
-    float pill_h = vertical ? 356.0f : 56.0f;
+    float extra_tabs = static_cast<float>(plugins_.dock_tabs().size());
+    float pill_w = vertical ? 58.0f : (524.0f + extra_tabs * 45.0f + static_cast<float>(plugins_.dock_badges().size()) * 64.0f);
+    float pill_h = vertical ? (356.0f + extra_tabs * 42.0f) : 56.0f;
 
     DockTab dt = active_tab_ != DockTab::None ? active_tab_ : rendered_tab_;
     float target_dw = 0.0f, target_dh = 0.0f;
     if (dt != DockTab::None) {
-        target_dw = vertical ? 610.0f : 670.0f;
-        target_dh = dt == DockTab::Settings ? 518.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
+        if (dt == DockTab::PluginTab) {
+            const std::string& pid = (active_tab_ == DockTab::PluginTab) ? active_plugin_tab_id_ : rendered_plugin_tab_id_;
+            if (const auto* pt = plugins_.find_dock_tab(pid)) {
+                target_dw = vertical ? std::min(610.0f, pt->drawer_width) : pt->drawer_width;
+                target_dh = pt->drawer_height;
+            } else {
+                target_dw = 560.0f;
+                target_dh = 210.0f;
+            }
+        } else {
+            target_dw = vertical ? 610.0f : 670.0f;
+            target_dh = dt == DockTab::Settings ? 518.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
+        }
     }
+    plugin_drawer_rect_ = {};
+    plugin_drawer_anim_requested_ = false;
 
     float cur_dw = target_dw * drawer_t_;
     float cur_dh = target_dh * drawer_t_;
@@ -547,6 +601,28 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
         nav_btn(ui_draw::IconId::Settings, DockTab::Settings);
         nav_btn(ui_draw::IconId::Plugins, DockTab::Plugins);
 
+        // Plugin-integrated DockBar tabs (first-class buttons right alongside Settings & Plugins!)
+        plugin_draw_cache_.ensure_valid(gpu_.device_generation());
+        for (const auto& ptab : plugins_.dock_tabs()) {
+            RectF r{ x, cy - 18.0f, 40.0f, 36.0f };
+            bool is_act = (active_tab_ == DockTab::PluginTab && active_plugin_tab_id_ == ptab.full_id);
+            bool is_hov = r.contains(mouse_dip_.x, mouse_dip_.y);
+            ui_draw::draw_button(dc, gpu_, theme_, r, "", nullptr, is_hov, is_act, false, 10.0f, 12.0f);
+            if (ptab.on_render_icon) {
+                PluginDrawBridge ibridge{ dc, &gpu_, &theme_, &plugin_draw_cache_, r.x, r.y, false };
+                OvergridDrawApi iapi = ibridge.build_api(is_hov ? (mouse_dip_.x - r.x) : -10000.0f,
+                                                         is_hov ? (mouse_dip_.y - r.y) : -10000.0f, now_seconds());
+                call_dock_icon_seh(ptab.on_render_icon, r.w, r.h, is_act ? 1 : 0, is_hov ? 1 : 0, &iapi, ptab.user_data);
+                if (ibridge.anim_requested) plugin_drawer_anim_requested_ = true;
+            }
+            std::string tid = ptab.full_id;
+            click_regions_.push_back({ r, [this, tid, is_act] {
+                if (is_act) start_drawer_anim(DockTab::None, false);
+                else start_drawer_anim(DockTab::PluginTab, false, tid);
+            }, "ptab_" + tid });
+            x += 45.0f;
+        }
+
         // Divider
         ui_draw::fill_rounded_rect(dc, { x + 4.0f, cy - 11.0f, 1.5f, 22.0f }, 0.75f, theme_.border_subtle);
         x += 14.0f;
@@ -591,6 +667,26 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
         vbtn(ui_draw::IconId::Board, active_tab_ == DockTab::Board, false, [this] { start_drawer_anim(active_tab_ == DockTab::Board ? DockTab::None : DockTab::Board, false); });
         vbtn(ui_draw::IconId::Settings, active_tab_ == DockTab::Settings, false, [this] { start_drawer_anim(active_tab_ == DockTab::Settings ? DockTab::None : DockTab::Settings, false); });
         vbtn(ui_draw::IconId::Plugins, active_tab_ == DockTab::Plugins, false, [this] { start_drawer_anim(active_tab_ == DockTab::Plugins ? DockTab::None : DockTab::Plugins, false); });
+        plugin_draw_cache_.ensure_valid(gpu_.device_generation());
+        for (const auto& ptab : plugins_.dock_tabs()) {
+            RectF r{ cx - 18.0f, y, 36.0f, 36.0f };
+            bool is_act = (active_tab_ == DockTab::PluginTab && active_plugin_tab_id_ == ptab.full_id);
+            bool is_hov = r.contains(mouse_dip_.x, mouse_dip_.y);
+            ui_draw::draw_button(dc, gpu_, theme_, r, "", nullptr, is_hov, is_act, false, 10.0f, 12.0f);
+            if (ptab.on_render_icon) {
+                PluginDrawBridge ibridge{ dc, &gpu_, &theme_, &plugin_draw_cache_, r.x, r.y, false };
+                OvergridDrawApi iapi = ibridge.build_api(is_hov ? (mouse_dip_.x - r.x) : -10000.0f,
+                                                         is_hov ? (mouse_dip_.y - r.y) : -10000.0f, now_seconds());
+                call_dock_icon_seh(ptab.on_render_icon, r.w, r.h, is_act ? 1 : 0, is_hov ? 1 : 0, &iapi, ptab.user_data);
+                if (ibridge.anim_requested) plugin_drawer_anim_requested_ = true;
+            }
+            std::string tid = ptab.full_id;
+            click_regions_.push_back({ r, [this, tid, is_act] {
+                if (is_act) start_drawer_anim(DockTab::None, false);
+                else start_drawer_anim(DockTab::PluginTab, false, tid);
+            }, "ptab_" + tid });
+            y += 42.0f;
+        }
         ui_draw::fill_rounded_rect(dc, { cx - 12.0f, y + 2.0f, 24.0f, 1.5f }, 0.75f, theme_.border_subtle);
         y += 12.0f;
         vbtn(ui_draw::IconId::Plus, false, false, [this] { if (cb_.on_add_tile) cb_.on_add_tile(); });
@@ -813,6 +909,20 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 [this] { if (cb_.on_open_plugin_manager) cb_.on_open_plugin_manager(); });
         add_btn({ px + 242.0f, py, 200.0f, 38.0f }, "Сбросить все плагины", nullptr, false, true,
                 [this] { if (cb_.on_reset_all_plugins) cb_.on_reset_all_plugins(); });
+    } else if (dt == DockTab::PluginTab) {
+        const std::string& pid = (active_tab_ == DockTab::PluginTab) ? active_plugin_tab_id_ : rendered_plugin_tab_id_;
+        if (const auto* pt = plugins_.find_dock_tab(pid); pt && pt->on_render_drawer) {
+            RectF content_r{ drawer_r.x + 10.0f, drawer_r.y + 8.0f + (1.0f - tab_t_) * 6.0f,
+                             std::max(1.0f, drawer_r.w - 20.0f), std::max(1.0f, drawer_r.h - 16.0f) };
+            plugin_drawer_rect_ = content_r;
+            plugin_draw_cache_.ensure_valid(gpu_.device_generation());
+            PluginDrawBridge dbridge{ dc, &gpu_, &theme_, &plugin_draw_cache_, content_r.x, content_r.y, false };
+            float lx = (mouse_dip_.x > -5000.0f) ? (mouse_dip_.x - content_r.x) : -10000.0f;
+            float ly = (mouse_dip_.y > -5000.0f) ? (mouse_dip_.y - content_r.y) : -10000.0f;
+            OvergridDrawApi dapi = dbridge.build_api(lx, ly, now_seconds());
+            call_dock_drawer_seh(pt->on_render_drawer, content_r.w, content_r.h, &dapi, pt->user_data);
+            if (dbridge.anim_requested) plugin_drawer_anim_requested_ = true;
+        }
     }
 
     dc->PopAxisAlignedClip();
@@ -909,7 +1019,7 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 return 0;
             }
             int hk = hit_test_hover_key(mouse_dip_);
-            if (hk != last_hover_key_) {
+            if (hk != last_hover_key_ || (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y))) {
                 last_hover_key_ = hk;
                 invalidate();
             }
@@ -918,8 +1028,8 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
         case WM_MOUSELEAVE: {
             handled = true;
             tracking_mouse_ = false;
-            mouse_dip_ = { -1000, -1000 };
-            if (last_hover_key_ != -1) {
+            mouse_dip_ = { -10000, -10000 };
+            if (last_hover_key_ != -1 || active_tab_ == DockTab::PluginTab) {
                 last_hover_key_ = -1;
                 invalidate();
             }
@@ -966,6 +1076,18 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                     }
                     invalidate();
                     return 0;
+                }
+            }
+            // Forward clicks inside an open plugin drawer tab
+            if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                if (const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_); pt && pt->on_click_drawer) {
+                    if (call_dock_click_seh(pt->on_click_drawer,
+                                            mouse_dip_.x - plugin_drawer_rect_.x,
+                                            mouse_dip_.y - plugin_drawer_rect_.y,
+                                            plugin_drawer_rect_.w, plugin_drawer_rect_.h, pt->user_data)) {
+                        invalidate();
+                        return 0;
+                    }
                 }
             }
             // Copy regions before invoking since click can trigger re-render

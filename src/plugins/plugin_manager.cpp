@@ -3,6 +3,7 @@
 #include "core/json.hpp"
 #include "core/zip_util.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -26,12 +27,93 @@ bool read_file_utf8(const fs::path& p, std::string& out) {
     }
 }
 
-int call_plugin_init_seh(OvergridPluginInitFn fn, const OvergridHostApi* api) {
+struct PluginInitSehInfo {
+    DWORD exception_code = 0;
+    uintptr_t exception_addr = 0;
+    uintptr_t fault_addr = 0;
+    bool has_fault_addr = false;
+};
+
+DWORD capture_plugin_init_seh(EXCEPTION_POINTERS* ep, PluginInitSehInfo* info) {
+    if (ep && ep->ExceptionRecord && info) {
+        info->exception_code = ep->ExceptionRecord->ExceptionCode;
+        info->exception_addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+        if ((info->exception_code == EXCEPTION_ACCESS_VIOLATION ||
+             info->exception_code == EXCEPTION_IN_PAGE_ERROR) &&
+            ep->ExceptionRecord->NumberParameters >= 2) {
+            info->fault_addr = static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+            info->has_fault_addr = true;
+        }
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+int call_plugin_init_seh(OvergridPluginInitFn fn, const OvergridHostApi* api, PluginInitSehInfo* info) {
     __try {
         return fn(api);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (capture_plugin_init_seh(GetExceptionInformation(), info)) {
         return -999;
     }
+}
+
+const char* seh_exception_name(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:     return "Access Violation";
+        case 0xE06D7363u:                    return "C++ Exception";
+        case EXCEPTION_ILLEGAL_INSTRUCTION:  return "Illegal Instruction";
+        case EXCEPTION_STACK_OVERFLOW:       return "Stack Overflow";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:   return "Divide by Zero";
+        case EXCEPTION_IN_PAGE_ERROR:        return "In-Page Error";
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:return "Bounds Exceeded";
+        case STATUS_HEAP_CORRUPTION:         return "Heap Corruption";
+        default:                             return nullptr;
+    }
+}
+
+std::string format_plugin_seh_error(const PluginInitSehInfo& info, HMODULE plugin_mod, const std::string& dll_name) {
+    char hex_code[32]{};
+    std::snprintf(hex_code, sizeof(hex_code), "0x%08lX", static_cast<unsigned long>(info.exception_code));
+
+    std::string msg = "Сбой инициализации: ";
+    msg += hex_code;
+
+    if (const char* name = seh_exception_name(info.exception_code)) {
+        msg += " (";
+        msg += name;
+        if (info.has_fault_addr) {
+            char fault_buf[32]{};
+            std::snprintf(fault_buf, sizeof(fault_buf), ", addr 0x%llX", static_cast<unsigned long long>(info.fault_addr));
+            msg += fault_buf;
+        }
+        msg += ")";
+    }
+
+    if (info.exception_addr != 0) {
+        HMODULE fault_mod = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(info.exception_addr),
+                &fault_mod) && fault_mod) {
+            uintptr_t rva = info.exception_addr - reinterpret_cast<uintptr_t>(fault_mod);
+            std::string mod_name = dll_name;
+            if (fault_mod != plugin_mod) {
+                wchar_t mod_path[MAX_PATH]{};
+                if (GetModuleFileNameW(fault_mod, mod_path, MAX_PATH) > 0) {
+                    mod_name = wide_to_utf8(fs::path(mod_path).filename().wstring());
+                } else {
+                    mod_name = "module";
+                }
+            }
+            char loc_buf[64]{};
+            std::snprintf(loc_buf, sizeof(loc_buf), "+0x%llX", static_cast<unsigned long long>(rva));
+            msg += " @ " + mod_name + loc_buf;
+        } else {
+            char addr_buf[32]{};
+            std::snprintf(addr_buf, sizeof(addr_buf), " @ 0x%llX", static_cast<unsigned long long>(info.exception_addr));
+            msg += addr_buf;
+        }
+    }
+    return msg;
 }
 
 void call_plugin_shutdown_seh(OvergridPluginShutdownFn fn) {
@@ -240,8 +322,10 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
         fs::path dll_path = fs::path(target->directory) / utf8_to_wide(target->manifest.native_dll);
         HMODULE mod = LoadLibraryW(dll_path.c_str());
         if (!mod) {
+            DWORD win_err = GetLastError();
             target->status = PluginStatus::Faulted;
-            target->error_message = "Не удалось загрузить DLL: " + target->manifest.native_dll;
+            target->error_message = "Не удалось загрузить DLL: " + target->manifest.native_dll +
+                                    " (Win32 код " + std::to_string(win_err) + ")";
             if (error_out) *error_out = target->error_message;
             return false;
         }
@@ -262,7 +346,7 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
         std::string data_dir_u8 = wide_to_utf8(data_dir.wstring());
 
         OvergridHostApi api{};
-        api.abi_version = OVERGRID_PLUGIN_ABI_VERSION;
+        api.abi_version = OVERGRID_PLUGIN_ABI_VERSION_V4;
         api.host_handle = this;
         api.plugin_id = target->manifest.id.c_str();
         api.plugin_data_dir_utf8 = data_dir_u8.c_str();
@@ -276,14 +360,24 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
         api.register_tray_item = &PluginManager::api_register_tray_item;
         api.push_theme_token = &PluginManager::api_push_theme_token;
         api.request_redraw = &PluginManager::api_request_redraw;
+        api.resize_tile = &PluginManager::api_resize_tile;
+        api.register_dock_tab = &PluginManager::api_register_dock_tab;
 
-        int rc = call_plugin_init_seh(init_fn, &api);
+        PluginInitSehInfo seh_info{};
+        int rc = call_plugin_init_seh(init_fn, &api, &seh_info);
 
         if (rc != 0) {
+            std::string err_msg;
+            if (rc == -999 && seh_info.exception_code != 0) {
+                err_msg = format_plugin_seh_error(seh_info, mod, target->manifest.native_dll);
+            } else {
+                err_msg = "Ошибка инициализации плагина (код " + std::to_string(rc) + ")";
+            }
+            api_log_error(this, target->manifest.id.c_str(), err_msg.c_str());
             cleanup_plugin_registrations(plugin_id);
             FreeLibrary(mod);
             target->status = PluginStatus::Faulted;
-            target->error_message = "Ошибка инициализации плагина (код " + std::to_string(rc) + ")";
+            target->error_message = std::move(err_msg);
             if (error_out) *error_out = target->error_message;
             return false;
         }
@@ -312,6 +406,7 @@ void PluginManager::cleanup_plugin_registrations(const std::string& plugin_id) {
     theme_.remove_plugin(plugin_id);
     std::erase_if(widgets_, [&](const auto& w) { return w.plugin_id == plugin_id; });
     std::erase_if(dock_badges_, [&](const auto& b) { return b.plugin_id == plugin_id; });
+    std::erase_if(dock_tabs_, [&](const auto& t) { return t.plugin_id == plugin_id; });
     std::erase_if(tile_actions_, [&](const auto& a) { return a.plugin_id == plugin_id; });
     std::erase_if(tray_items_, [&](const auto& t) { return t.plugin_id == plugin_id; });
 }
@@ -443,6 +538,13 @@ const RegisteredPluginWidget* PluginManager::find_widget(const std::string& full
     return nullptr;
 }
 
+const RegisteredDockTab* PluginManager::find_dock_tab(const std::string& full_id) const {
+    for (const auto& t : dock_tabs_) {
+        if (t.full_id == full_id) return &t;
+    }
+    return nullptr;
+}
+
 std::vector<std::string> PluginManager::enabled_ids() const {
     std::vector<std::string> out;
     for (const auto& rec : plugins_) {
@@ -544,6 +646,29 @@ void PluginManager::api_push_theme_token(void* host, const char* pid, const char
 void PluginManager::api_request_redraw(void* host) {
     auto* self = static_cast<PluginManager*>(host);
     if (self && self->cb_.on_ui_refresh) self->cb_.on_ui_refresh();
+}
+
+void PluginManager::api_resize_tile(void* host, const char* tile_id, double width_dip, double height_dip) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (self && tile_id && self->cb_.on_resize_tile) {
+        self->cb_.on_resize_tile(tile_id, width_dip, height_dip);
+    }
+}
+
+void PluginManager::api_register_dock_tab(void* host, const char* pid, const OvergridDockTabDesc* desc) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !desc || !desc->id || !desc->on_render_drawer) return;
+    RegisteredDockTab tab;
+    tab.plugin_id = pid;
+    tab.full_id = std::string(pid) + ":" + desc->id;
+    tab.tooltip = desc->tooltip_utf8 ? desc->tooltip_utf8 : desc->id;
+    tab.drawer_width = std::clamp(desc->drawer_width > 100.0f ? desc->drawer_width : 580.0f, 320.0f, 820.0f);
+    tab.drawer_height = std::clamp(desc->drawer_height > 80.0f ? desc->drawer_height : 220.0f, 120.0f, 540.0f);
+    tab.on_render_icon = desc->on_render_icon;
+    tab.on_render_drawer = desc->on_render_drawer;
+    tab.on_click_drawer = desc->on_click_drawer;
+    tab.user_data = desc->user_data;
+    self->dock_tabs_.push_back(std::move(tab));
 }
 
 } // namespace overgrid
