@@ -6,67 +6,14 @@
 
 namespace overgrid {
 
-namespace {
-
-struct PluginDrawBridge {
-    ID2D1DeviceContext* dc;
-    GpuContext* gpu;
-    const ThemePalette* theme;
-    float origin_x;
-    float origin_y;
-};
-
-void pdraw_fill_rr(void* ctx, float x, float y, float w, float h, float r, uint32_t argb) {
-    auto* b = static_cast<PluginDrawBridge*>(ctx);
-    ui_draw::fill_rounded_rect(b->dc, { b->origin_x + x, b->origin_y + y, w, h }, r, ColorF::from_argb(argb));
-}
-
-void pdraw_stroke_rr(void* ctx, float x, float y, float w, float h, float r, float t, uint32_t argb) {
-    auto* b = static_cast<PluginDrawBridge*>(ctx);
-    ui_draw::stroke_rounded_rect(b->dc, { b->origin_x + x, b->origin_y + y, w, h }, r, t, ColorF::from_argb(argb));
-}
-
-void pdraw_text(void* ctx, const char* txt, float x, float y, float w, float h,
-                float sz, int bold, int mono, int ch, int cv, uint32_t argb) {
-    if (!txt) return;
-    auto* b = static_cast<PluginDrawBridge*>(ctx);
-    FontStyleKey fs = mono ? (bold ? FontStyleKey::MonoBold : FontStyleKey::MonoRegular)
-                           : (bold ? FontStyleKey::Bold : FontStyleKey::Regular);
-    DWRITE_TEXT_ALIGNMENT ha = ch ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING;
-    DWRITE_PARAGRAPH_ALIGNMENT va = cv ? DWRITE_PARAGRAPH_ALIGNMENT_CENTER : DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
-    ui_draw::draw_text(b->dc, *b->gpu, txt, { b->origin_x + x, b->origin_y + y, w, h },
-                       sz, ColorF::from_argb(argb), fs, ha, va, false);
-}
-
-uint32_t pdraw_theme_color(void* ctx, const char* token) {
-    auto* b = static_cast<PluginDrawBridge*>(ctx);
-    return b->theme->get_token(token ? token : "").to_argb();
-}
-
-void call_widget_render_seh(OvergridWidgetRenderFn fn, const char* id, float w, float h,
-                            const OvergridDrawApi* api, void* ud) {
-    __try {
-        fn(id, w, h, api, ud);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
-}
-
-} // namespace
-
 OverlayWindow::OverlayWindow(GpuContext& gpu, OverlayConfig& cfg, ThemePalette& theme,
                              PluginManager& plugins, BuiltinWidgets& widgets, Callbacks cb)
     : DCompWindow(gpu), cfg_(cfg), theme_(theme), plugins_(plugins), widgets_(widgets), cb_(std::move(cb)) {}
 
-OverlayWindow::~OverlayWindow() {
-    destroy_all_notes_editors();
-    if (notes_font_) DeleteObject(notes_font_);
-    if (notes_bg_brush_) DeleteObject(notes_bg_brush_);
-}
+OverlayWindow::~OverlayWindow() = default;
 
 bool OverlayWindow::create(HINSTANCE hinst) {
     hinst_ = hinst;
-    notes_font_ = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    notes_bg_brush_ = CreateSolidBrush(RGB(35, 35, 35));
     return create_window(
         hinst,
         L"OvergridNativeOverlay",
@@ -82,12 +29,48 @@ void OverlayWindow::on_global_mouse_move(int sx, int sy) {
     HWND under = WindowFromPoint(POINT{ sx, sy });
     if (under != hwnd_) {
         mouse_dip_ = { -1000.0f, -1000.0f };
-        invalidate();
+        if (last_hover_sig_ != 0) {
+            last_hover_sig_ = 0;
+            invalidate();
+        }
         if (!hover_clear_posted_) {
             hover_clear_posted_ = true;
             PostMessageW(hwnd_, kMsgClearHover, 0, 0);
         }
     }
+}
+
+uint64_t OverlayWindow::compute_hover_sig(PointF pt) const {
+    if (!is_open_ || pt.x < -500.0f) return 0;
+    const auto& board = cfg_.active_board();
+    if (board.is_board_mode) return 0;
+
+    RectF ws = workspace_rect_dip();
+    auto geom = grid_layout::compute_grid_geometry(board, ws);
+
+    for (int c = 0; c < board.grid_columns - 1; ++c) {
+        if (geom.v_splitter_rect(c, ws.y, ws.h).contains(pt.x, pt.y)) {
+            return (1ULL << 32) | static_cast<uint64_t>(c);
+        }
+    }
+    for (int r = 0; r < board.grid_rows - 1; ++r) {
+        if (geom.h_splitter_rect(r, ws.x, ws.w).contains(pt.x, pt.y)) {
+            return (2ULL << 32) | static_cast<uint64_t>(r);
+        }
+    }
+    float bsz = (board.grid_columns >= 8 || board.grid_rows >= 6) ? 36.0f : 46.0f;
+    for (int r = 0; r < board.grid_rows; ++r) {
+        for (int c = 0; c < board.grid_columns; ++c) {
+            if (grid_layout::is_cell_occupied(board.tiles, r, c)) continue;
+            RectF cr = geom.cell_rect(r, c);
+            if (cr.contains(pt.x, pt.y)) {
+                RectF plus_r{ cr.x + (cr.w - bsz) * 0.5f, cr.y + (cr.h - bsz) * 0.5f, bsz, bsz };
+                uint64_t in_plus = plus_r.contains(pt.x, pt.y) ? 1ULL : 0ULL;
+                return (3ULL << 32) | (static_cast<uint64_t>(r) << 16) | (static_cast<uint64_t>(c) << 2) | in_plus;
+            }
+        }
+    }
+    return 0;
 }
 
 void OverlayWindow::position_on_monitor(const MonitorInfo& mon) {
@@ -121,23 +104,13 @@ void OverlayWindow::set_overlay_open(bool open, bool immediate) {
 
     if (open) {
         show(false);
+    } else if (immediate) {
+        // Widgets are hosted in dedicated WidgetTileWindow instances; OverlayWindow can always hide when closed
+        hide();
     } else {
-        // Check if any widgets stay visible in hidden HUD mode
-        bool any_visible_widget = false;
-        for (const auto& t : cfg_.active_board().tiles) {
-            if (t.kind != TileKind::Window && t.effective_hidden_opacity(cfg_.hidden_opacity) > 0) {
-                any_visible_widget = true;
-                break;
-            }
-        }
-        if (!any_visible_widget && immediate) {
-            hide();
-        } else {
-            show(false);
-        }
+        show(false);
     }
 
-    sync_notes_editors();
     invalidate();
 }
 
@@ -153,14 +126,7 @@ bool OverlayWindow::tick_animation(double now_sec) {
             anim_active_ = false;
             anim_value_ = anim_to_;
             if (!is_open_) {
-                bool any_vis = false;
-                for (const auto& tile : cfg_.active_board().tiles) {
-                    if (tile.kind != TileKind::Window && tile.effective_hidden_opacity(cfg_.hidden_opacity) > 0) {
-                        any_vis = true;
-                        break;
-                    }
-                }
-                if (!any_vis) hide();
+                hide();
             }
         } else {
             float eased = is_open_ ? ease_out_quint(t) : ease_in_out_cubic(t);
@@ -212,81 +178,8 @@ RECT OverlayWindow::tile_rect_screen_px(const TileItem& tile) const {
     };
 }
 
-void OverlayWindow::destroy_all_notes_editors() {
-    for (auto& [_, ed] : notes_editors_) {
-        if (ed.hwnd) DestroyWindow(ed.hwnd);
-    }
-    notes_editors_.clear();
-}
-
 void OverlayWindow::sync_notes_editors() {
-    if (!hwnd_) return;
-    const auto& board = cfg_.active_board();
-
-    // Remove editors for tiles that no longer exist on active board
-    std::vector<std::string> stale;
-    for (const auto& [tid, _] : notes_editors_) {
-        const auto* t = board.find_tile(tid);
-        if (!t || t->kind != TileKind::NotesWidget) stale.push_back(tid);
-    }
-    for (const auto& tid : stale) {
-        if (notes_editors_[tid].hwnd) DestroyWindow(notes_editors_[tid].hwnd);
-        notes_editors_.erase(tid);
-    }
-
-    auto ws = workspace_rect_dip();
-    auto geom = grid_layout::compute_grid_geometry(board, ws);
-
-    for (const auto& tile : board.tiles) {
-        if (tile.kind != TileKind::NotesWidget) continue;
-        auto it = notes_editors_.find(tile.id);
-        if (it == notes_editors_.end()) {
-            UINT cid = next_note_ctrl_id_++;
-            HWND ed = CreateWindowExW(
-                0, L"EDIT", utf8_to_wide(tile.notes_text).c_str(),
-                WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-                0, 0, 100, 100, hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(cid)), hinst_, nullptr);
-            if (ed && notes_font_) SendMessageW(ed, WM_SETFONT, reinterpret_cast<WPARAM>(notes_font_), TRUE);
-            it = notes_editors_.emplace(tile.id, NotesEditor{ ed, cid, tile.id }).first;
-        }
-        HWND ed = it->second.hwnd;
-        if (!ed) continue;
-
-        if (!is_open_) {
-            ShowWindow(ed, SW_HIDE);
-            continue;
-        }
-
-        RectF r = grid_layout::compute_tile_rect(board, geom, tile, ws);
-        int x = static_cast<int>(std::lround((r.x + 12.0f) * dpi_scale_));
-        int y = static_cast<int>(std::lround((r.y + 34.0f) * dpi_scale_));
-        int w = std::max<int>(40, static_cast<int>(std::lround((r.w - 24.0f) * dpi_scale_)));
-        int h = std::max<int>(30, static_cast<int>(std::lround((r.h - 46.0f) * dpi_scale_)));
-        MoveWindow(ed, x, y, w, h, TRUE);
-        ShowWindow(ed, SW_SHOW);
-    }
-}
-
-void OverlayWindow::render_plugin_widget(ID2D1DeviceContext* dc, const TileItem& tile, RectF r) {
-    const auto* w = plugins_.find_widget(tile.plugin_widget_type_id);
-    if (!w || !w->on_render) {
-        ui_draw::draw_text(dc, gpu_, "Виджет плагина неактивен\n(" + tile.plugin_widget_type_id + ")",
-                           r.inset(12, 12), 12.0f, theme_.text_secondary, FontStyleKey::Regular,
-                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-        return;
-    }
-
-    PluginDrawBridge bridge{ dc, &gpu_, &theme_, r.x, r.y };
-    OvergridDrawApi api{};
-    api.internal_ctx = &bridge;
-    api.fill_rounded_rect = &pdraw_fill_rr;
-    api.stroke_rounded_rect = &pdraw_stroke_rr;
-    api.draw_text = &pdraw_text;
-    api.get_theme_color = &pdraw_theme_color;
-
-    dc->PushAxisAlignedClip(r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    call_widget_render_seh(w->on_render, tile.id.c_str(), r.w, r.h, &api, w->user_data);
-    dc->PopAxisAlignedClip();
+    // Notes editors are hosted inside their dedicated Z-ordered WidgetTileWindow instances.
 }
 
 void OverlayWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
@@ -393,6 +286,9 @@ void OverlayWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
         if (tile->kind == TileKind::Window) {
             if (tile->window_handle) {
+                // While live-dragging a window, TileChromeWindow renders the synced border above it
+                // so OverlayWindow avoids costly fullscreen redraws on every mouse move.
+                if (is_drag && drag_is_live_) continue;
                 // Live docked window sits above OverlayWindow; draw subtle hairline backing frame
                 ui_draw::stroke_rounded_rect(dc, r, 12.0f, border_w, border_col);
             } else {
@@ -406,32 +302,23 @@ void OverlayWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
             }
             continue;
         }
-
-        // Widget card background
-        ui_draw::fill_rounded_rect(dc, r, 12.0f, theme_.surface_card.with_alpha(theme_.surface_card.a * tile_alpha));
-        ui_draw::stroke_rounded_rect(dc, r, 12.0f, border_w, border_col);
-
-        switch (tile->kind) {
-            case TileKind::MediaWidget:
-                widgets_.render_media(dc, gpu_, theme_, *tile, r, mouse_dip_, tile_alpha);
-                break;
-            case TileKind::TimerWidget:
-                widgets_.render_timer(dc, gpu_, theme_, *tile, r, mouse_dip_, tile_alpha);
-                break;
-            case TileKind::NotesWidget:
-                widgets_.render_notes_chrome(dc, gpu_, theme_, *tile, r, is_open_, tile_alpha);
-                break;
-            case TileKind::PluginWidget:
-                render_plugin_widget(dc, *tile, r);
-                break;
-            default: break;
-        }
+        // Widget tiles are hosted in dedicated Z-ordered WidgetTileWindow instances above OverlayWindow.
     }
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
 LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) {
     switch (msg) {
+        case WM_MOUSEACTIVATE: {
+            handled = true;
+            return MA_NOACTIVATE;
+        }
+        case WM_ACTIVATE: {
+            if (LOWORD(wparam) != WA_INACTIVE && is_open_ && cb_.on_overlay_activated) {
+                cb_.on_overlay_activated();
+            }
+            break;
+        }
         case WM_HOTKEY: {
             handled = true;
             if (cb_.on_hotkey) cb_.on_hotkey(static_cast<int>(wparam));
@@ -453,6 +340,16 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             hover_clear_posted_ = false;
             return 0;
         }
+        case kMsgDragMove: {
+            handled = true;
+            if (cb_.on_drag_move_tick) cb_.on_drag_move_tick();
+            return 0;
+        }
+        case kMsgGlobalMouseMove: {
+            handled = true;
+            if (cb_.on_global_mouse_move_tick) cb_.on_global_mouse_move_tick();
+            return 0;
+        }
         case WM_DISPLAYCHANGE: {
             if (cb_.on_display_changed) cb_.on_display_changed();
             break;
@@ -460,33 +357,6 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
         case WM_QUERYENDSESSION:
         case WM_ENDSESSION: {
             if (cb_.on_session_ending) cb_.on_session_ending();
-            break;
-        }
-        case WM_CTLCOLOREDIT: {
-            handled = true;
-            HDC hdc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(hdc, RGB(240, 240, 240));
-            SetBkColor(hdc, RGB(35, 35, 35));
-            return reinterpret_cast<LRESULT>(notes_bg_brush_);
-        }
-        case WM_COMMAND: {
-            if (HIWORD(wparam) == EN_CHANGE && !suppress_edit_events_) {
-                UINT cid = LOWORD(wparam);
-                for (auto& [tid, ed] : notes_editors_) {
-                    if (ed.ctrl_id == cid && ed.hwnd) {
-                        int len = GetWindowTextLengthW(ed.hwnd);
-                        std::wstring buf(static_cast<size_t>(len + 1), L'\0');
-                        int copied = GetWindowTextW(ed.hwnd, buf.data(), len + 1);
-                        buf.resize(static_cast<size_t>(std::max(0, copied)));
-                        if (auto* tile = cfg_.active_board().find_tile(tid)) {
-                            tile->notes_text = wide_to_utf8(buf);
-                            if (cb_.on_notes_changed) cb_.on_notes_changed();
-                        }
-                        handled = true;
-                        return 0;
-                    }
-                }
-            }
             break;
         }
         case WM_KEYDOWN: {
@@ -556,15 +426,11 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 return 0;
             }
 
-            // Forward hover/drag to active widgets
-            auto ws = workspace_rect_dip();
-            auto geom = grid_layout::compute_grid_geometry(board, ws);
-            for (auto& t : board.tiles) {
-                if (t.kind == TileKind::MediaWidget) {
-                    widgets_.handle_mouse_move(t, grid_layout::compute_tile_rect(board, geom, t, ws), mouse_dip_);
-                }
+            uint64_t sig = compute_hover_sig(mouse_dip_);
+            if (sig != last_hover_sig_) {
+                last_hover_sig_ = sig;
+                invalidate();
             }
-            invalidate();
             return 0;
         }
         case WM_MOUSELEAVE: {
@@ -572,7 +438,10 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             tracking_mouse_ = false;
             if (drag_v_splitter_ < 0 && drag_h_splitter_ < 0 && mouse_dip_.x > -500.0f) {
                 mouse_dip_ = { -1000.0f, -1000.0f };
-                invalidate();
+                if (last_hover_sig_ != 0) {
+                    last_hover_sig_ = 0;
+                    invalidate();
+                }
             }
             return 0;
         }

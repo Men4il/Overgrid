@@ -42,6 +42,7 @@ public:
     bool handle_mouse_down(TileItem& tile, RectF r, PointF mouse_dip);
     bool handle_mouse_move(TileItem& tile, RectF r, PointF mouse_dip);
     void handle_mouse_up();
+    int hit_test_hover_id(const TileItem& tile, RectF r, PointF mouse_dip) const;
 
     // Returns true if any timer is running and needs periodic redraw
     bool tick_timers(BoardConfig& board);

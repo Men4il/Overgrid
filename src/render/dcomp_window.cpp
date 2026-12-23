@@ -1,4 +1,5 @@
 #include "render/dcomp_window.hpp"
+#include "render/ui_draw.hpp"
 #include <algorithm>
 
 namespace overgrid {
@@ -43,7 +44,8 @@ bool DCompWindow::create_window(HINSTANCE hinst, const wchar_t* class_name, cons
     UINT dpi = GetDpiForWindow(hwnd_);
     dpi_scale_ = dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
     dirty_ = true;
-    return ensure_gpu_resources();
+    // Lazy GPU swapchain allocation: created on first visible render_if_needed() to save VRAM for hidden popups
+    return true;
 }
 
 void DCompWindow::destroy_window() {
@@ -80,7 +82,7 @@ void DCompWindow::set_bounds(int x, int y, int w, int h, float dpi_scale, HWND i
     if (!insert_after) flags |= SWP_NOZORDER;
     SetWindowPos(hwnd_, insert_after, x, y, w, h, flags);
 
-    if (size_changed) {
+    if (size_changed && swapchain_) {
         resize_swapchain(w, h);
     }
     if (d2d_dc_) {
@@ -102,6 +104,7 @@ void DCompWindow::set_click_through(bool click_through) {
 
 void DCompWindow::release_gpu_resources() {
     if (d2d_dc_) d2d_dc_->SetTarget(nullptr);
+    solid_brush_.Reset();
     target_bitmap_.Reset();
     d2d_dc_.Reset();
     dcomp_visual_.Reset();
@@ -123,6 +126,7 @@ bool DCompWindow::ensure_gpu_resources() {
     }
     d2d_dc_->SetDpi(96.0f * dpi_scale_, 96.0f * dpi_scale_);
     d2d_dc_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    d2d_dc_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &solid_brush_);
 
     DXGI_SWAP_CHAIN_DESC1 scd{};
     scd.Width = static_cast<UINT>(std::max(1, phys_w_));
@@ -209,7 +213,8 @@ bool DCompWindow::resize_swapchain(int w, int h) {
     return true;
 }
 
-bool DCompWindow::render_if_needed(bool force) {
+bool DCompWindow::render_if_needed(bool force, bool* presented_out, bool auto_commit) {
+    if (presented_out) *presented_out = false;
     if (!hwnd_ || !IsWindowVisible(hwnd_)) return true;
     if (!dirty_ && !force) return true;
     if (!ensure_gpu_resources()) return false;
@@ -220,7 +225,10 @@ bool DCompWindow::render_if_needed(bool force) {
     d2d_dc_->SetTransform(D2D1::Matrix3x2F::Identity());
     d2d_dc_->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    on_render(d2d_dc_.Get(), dip_width(), dip_height());
+    {
+        ui_draw::ScopedBrushCache brush_scope(d2d_dc_.Get(), solid_brush_.Get());
+        on_render(d2d_dc_.Get(), dip_width(), dip_height());
+    }
 
     HRESULT hr = d2d_dc_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -238,7 +246,10 @@ bool DCompWindow::render_if_needed(bool force) {
         return false;
     }
 
-    gpu_.dcomp_device()->Commit();
+    if (presented_out) *presented_out = true;
+    if (auto_commit) {
+        gpu_.commit_dcomp();
+    }
     return true;
 }
 

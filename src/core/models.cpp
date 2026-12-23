@@ -111,7 +111,7 @@ const TileItem* BoardConfig::find_tile(const std::string& tile_id) const {
 }
 
 BoardConfig& OverlayConfig::active_board() {
-    ensure_valid();
+    if (boards.empty()) ensure_valid();
     for (auto& b : boards) {
         if (b.id == active_board_id) return b;
     }

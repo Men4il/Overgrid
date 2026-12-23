@@ -32,13 +32,18 @@ void ToastWindow::show_toast(const std::string& title, const std::string& messag
         toasts_.erase(toasts_.begin());
     }
     toasts_.push_back({ title, message, icon.empty() ? "ℹ" : icon, now_seconds(), duration_sec });
+    if (hwnd_) KillTimer(hwnd_, kWakeTimerId);
+    animating_ = true;
     show(false);
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     invalidate();
 }
 
 bool ToastWindow::tick(double now_sec) {
-    if (toasts_.empty()) return false;
+    if (toasts_.empty()) {
+        animating_ = false;
+        return false;
+    }
 
     constexpr double kExitDur = 0.25;
     size_t before = toasts_.size();
@@ -47,21 +52,51 @@ bool ToastWindow::tick(double now_sec) {
     });
 
     if (toasts_.empty()) {
+        if (hwnd_) KillTimer(hwnd_, kWakeTimerId);
+        animating_ = false;
         hide();
         return false;
     }
 
-    // Only need continuous frames during enter/exit animations or right before exit
+    // Only run 125Hz frames during enter/exit animations; sleep on a one-shot timer during static hold!
     bool animating = (toasts_.size() != before);
+    double min_wait_sec = 1e9;
     for (const auto& t : toasts_) {
         double age = now_sec - t.start_sec;
         if (age < 0.35 || age >= t.duration_sec - 0.05) {
             animating = true;
             break;
         }
+        double until_exit = (t.duration_sec - 0.04) - age;
+        if (until_exit < min_wait_sec) min_wait_sec = until_exit;
     }
-    if (animating) invalidate();
-    return true;
+
+    if (animating) {
+        if (hwnd_) KillTimer(hwnd_, kWakeTimerId);
+        animating_ = true;
+        invalidate();
+        return true;
+    }
+
+    animating_ = false;
+    if (hwnd_ && min_wait_sec < 1e8) {
+        UINT wait_ms = static_cast<UINT>(std::clamp(std::lround(min_wait_sec * 1000.0), 16L, 60000L));
+        SetTimer(hwnd_, kWakeTimerId, wait_ms, nullptr);
+    }
+    return false;
+}
+
+LRESULT ToastWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) {
+    if (msg == WM_TIMER && wparam == kWakeTimerId) {
+        handled = true;
+        KillTimer(hwnd_, kWakeTimerId);
+        if (!toasts_.empty()) {
+            animating_ = true;
+            invalidate();
+        }
+        return 0;
+    }
+    return DCompWindow::handle_message(msg, wparam, lparam, handled);
 }
 
 void ToastWindow::on_render(ID2D1DeviceContext* dc, float width_dip, float) {

@@ -24,8 +24,10 @@ public:
     struct Callbacks {
         std::function<void(const std::string& tile_id)> on_window_closed;
         std::function<void(const std::string& tile_id)> on_window_activated;
+        std::function<void()> on_needs_zorder_sync;
         std::function<void(const std::string& tile_id, bool scaled)> on_scaled_changed;
         std::function<std::optional<OvergridTileSnapshot>(const std::string& tile_id)> get_tile_snapshot;
+        std::function<void()> on_needs_settle;
     };
 
     WindowDockManager(HINSTANCE hinst, MonitorCache& monitors, HookPipeline& hooks, Callbacks cb);
@@ -41,6 +43,7 @@ public:
     void undock_all();
 
     bool is_docked(const std::string& tile_id) const { return docked_.contains(tile_id); }
+    bool has_docked_windows() const { return !docked_.empty(); }
     bool is_scaled_preview(const std::string& tile_id) const;
     HWND get_active_docked_handle(const std::string& tile_id) const;
     std::unordered_set<HWND> get_docked_handles() const;
@@ -55,6 +58,9 @@ public:
         bool interactive = false);
 
     void settle_bounds();
+    void enforce_all_bounds();
+    bool move_dragged_window_sync(const std::string& tile_id, const RECT& cell_rect);
+    std::optional<RECT> get_live_visible_rect(const std::string& tile_id) const;
     void bring_to_front(const std::string& tile_id);
     void check_alive_windows();
 
@@ -77,6 +83,7 @@ private:
         UINT orig_move_state = 0;
         UINT orig_size_state = 0;
         UINT orig_max_state = 0;
+        UINT orig_min_state = 0;
         bool is_region_clipped = false;
 
         bool has_cached_shadows = false;
@@ -97,6 +104,7 @@ private:
         bool cur_tile_visible_when_hidden = true;
 
         double ignore_events_until = 0.0;
+        bool ignore_events_interactive = false;
         double last_native_snap = 0.0;
         int rapid_fight_count = 0;
         double last_fight_check = 0.0;

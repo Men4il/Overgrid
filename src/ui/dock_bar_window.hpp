@@ -39,6 +39,8 @@ public:
         std::function<void(int monitor_idx)> on_monitor_changed;
         std::function<void(DockEdge edge)> on_dock_edge_changed;
         std::function<void(bool show_dots)> on_toggle_dots;
+        std::function<void(bool sync_drag)> on_toggle_sync_window_drag;
+        std::function<void(TileControlsDisplayMode mode)> on_tile_controls_mode_changed;
         std::function<void(NotificationDisplayMode mode)> on_notification_mode_changed;
         std::function<void()> on_test_notification;
         std::function<void()> on_open_plugin_manager;
@@ -98,6 +100,7 @@ private:
     void start_drawer_anim(DockTab target_tab, bool immediate = false);
     void compute_window_rect(int& x, int& y, int& w, int& h);
     void handle_hotkey_keydown(WPARAM vk);
+    int hit_test_hover_key(PointF pt) const;
 
     OverlayConfig& cfg_;
     MonitorCache& monitors_;
@@ -138,6 +141,7 @@ private:
     int per_tile_scroll_ = 0;
 
     PointF mouse_dip_{ -1000, -1000 };
+    int last_hover_key_ = -1;
     bool tracking_mouse_ = false;
     bool dragging_slider_ = false;
     std::string dragging_slider_tile_;

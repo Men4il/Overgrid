@@ -90,6 +90,7 @@ public:
               bool windows_only, const std::string& initial_search,
               std::function<void(std::optional<Result>)> on_done);
     void close_picker(bool emit_cancel = true);
+    bool contains_screen_point(int sx, int sy) const;
     bool tick(double now_sec);
     bool is_animating() const { return anim_active_; }
 
@@ -119,6 +120,7 @@ private:
     bool anim_active_ = false;
     double anim_start_ = 0.0;
     float anim_t_ = 1.0f;
+    bool opening_ = false;
     std::function<void(std::optional<Result>)> on_done_;
 
     struct ClickItem { RectF r; std::function<void()> fn; };

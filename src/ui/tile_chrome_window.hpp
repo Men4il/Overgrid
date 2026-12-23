@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/models.hpp"
 #include "core/monitor_cache.hpp"
 #include "core/theme.hpp"
 #include "render/dcomp_window.hpp"
@@ -20,9 +21,11 @@ enum TileResizeEdges : uint32_t {
 
 struct TileChromeItem {
     std::string tile_id;
+    std::string title;
     RectF rect_dip; // In monitor-local DIPs
     int z_index = 0;
     bool is_drag_highlighted = false;
+    bool drag_preview_ghost = false;
 };
 
 /// SINGLE unified GPU DirectComposition window for ALL tiles' perimeter resize handles
@@ -44,6 +47,7 @@ public:
     void position_on_monitor(const MonitorInfo& mon);
     void set_items(std::vector<TileChromeItem> items);
     void set_alt_held(bool alt_held);
+    void set_controls_mode(TileControlsDisplayMode mode);
     void on_global_mouse_move(int sx, int sy);
 
     bool tick(double now_sec);
@@ -76,6 +80,8 @@ private:
     RectF pill_rect_for(const RectF& tile_r) const;
     RectF gear_rect_for(const RectF& pill) const;
     RectF close_rect_for(const RectF& pill) const;
+    bool is_pill_visible_for(const std::string& tile_id) const;
+    std::string tile_at_dip(float x, float y) const;
     HitResult hit_test_dip(float x, float y) const;
     HCURSOR cursor_for_hit(const HitResult& hit) const;
     void update_hover_from_screen_point(int sx, int sy, bool post_wake);
@@ -96,8 +102,11 @@ private:
     bool animating_ = false;
     double last_tick_sec_ = 0.0;
     bool alt_held_ = false;
+    TileControlsDisplayMode controls_mode_ = TileControlsDisplayMode::AltHovered;
+    std::string hovered_tile_id_;
     bool wake_posted_ = false;
     bool region_is_full_ = false;
+    bool region_is_empty_for_drag_ = false;
 
     HitResult hover_;
     bool is_resizing_ = false;

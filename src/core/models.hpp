@@ -30,6 +30,12 @@ enum class NotificationDisplayMode {
     OverlayOnly = 1
 };
 
+enum class TileControlsDisplayMode {
+    AltHovered = 0,
+    AltAll = 1,
+    Always = 2
+};
+
 struct TileItem {
     std::string id = generate_guid_hex();
     int row = 0;
@@ -135,6 +141,8 @@ struct OverlayConfig {
     bool dock_bar_auto_hide = false;
     NotificationDisplayMode notification_mode = NotificationDisplayMode::Always;
     bool show_backdrop_dots = true;
+    bool sync_window_during_drag = true;
+    TileControlsDisplayMode tile_controls_mode = TileControlsDisplayMode::AltHovered;
 
     PluginSettingsConfig plugins;
     std::vector<BoardConfig> boards;

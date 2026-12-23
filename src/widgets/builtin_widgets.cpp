@@ -260,6 +260,50 @@ void BuiltinWidgets::handle_mouse_up() {
     dragging_volume_tile_.clear();
 }
 
+int BuiltinWidgets::hit_test_hover_id(const TileItem& tile, RectF r, PointF mouse) const {
+    if (mouse.x < -500.0f) return 0;
+    if (tile.kind == TileKind::MediaWidget) {
+        float btn_w = 40.0f, btn_h = 36.0f, gap = 10.0f;
+        float total_w = btn_w * 3.0f + gap * 2.0f;
+        float sx = r.x + (r.w - total_w) * 0.5f;
+        float sy = r.y + r.h * 0.36f - btn_h * 0.5f;
+        if (RectF{ sx, sy, btn_w, btn_h }.contains(mouse.x, mouse.y)) return 1;
+        if (RectF{ sx + btn_w + gap, sy, btn_w, btn_h }.contains(mouse.x, mouse.y)) return 2;
+        if (RectF{ sx + (btn_w + gap) * 2.0f, sy, btn_w, btn_h }.contains(mouse.x, mouse.y)) return 3;
+        RectF slider_r = media_slider_rect(r);
+        RectF mute_r{ r.x + 14.0f, slider_r.y - 4.0f, 32.0f, 32.0f };
+        if (mute_r.contains(mouse.x, mouse.y)) return 4;
+        if (slider_r.contains(mouse.x, mouse.y)) return 5;
+        return 0;
+    }
+    if (tile.kind == TileKind::TimerWidget) {
+        float pill_w = std::min(92.0f, (r.w - 36.0f) * 0.5f);
+        float pill_x = r.x + 14.0f;
+        float pill_y = r.y + 12.0f;
+        if (RectF{ pill_x, pill_y, pill_w, 26.0f }.contains(mouse.x, mouse.y)) return 10;
+        if (RectF{ pill_x + pill_w + 6.0f, pill_y, pill_w, 26.0f }.contains(mouse.x, mouse.y)) return 11;
+
+        auto it = timers_.find(tile.id);
+        bool is_cd = (it != timers_.end() && it->second.is_countdown);
+        if (is_cd && r.h >= 150.0f) {
+            int count = r.w >= 260.0f ? 6 : 4;
+            float gap = 5.0f;
+            float pw = (r.w - 28.0f - gap * (count - 1)) / count;
+            float py = r.y + r.h * 0.57f;
+            for (int i = 0; i < count; ++i) {
+                RectF pr{ r.x + 14.0f + i * (pw + gap), py, pw, 22.0f };
+                if (pr.contains(mouse.x, mouse.y)) return 20 + i;
+            }
+        }
+        float bw = 42.0f, bh = 32.0f;
+        float by = r.bottom() - bh - 12.0f;
+        float bx = r.x + (r.w - (bw * 2.0f + 10.0f)) * 0.5f;
+        if (RectF{ bx, by, bw, bh }.contains(mouse.x, mouse.y)) return 30;
+        if (RectF{ bx + bw + 10.0f, by, bw, bh }.contains(mouse.x, mouse.y)) return 31;
+    }
+    return 0;
+}
+
 bool BuiltinWidgets::tick_timers(BoardConfig& board) {
     bool any_running = false;
     double now = now_seconds();

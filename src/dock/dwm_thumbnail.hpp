@@ -14,6 +14,7 @@ public:
 
     void attach_source(HWND source_hwnd);
     void update_bounds_and_opacity(int x, int y, int w, int h, int opacity_percent, HWND insert_after = HWND_TOPMOST);
+    void move_to_rect(int x, int y, int w, int h);
     void hide();
     void unregister();
 

@@ -33,11 +33,13 @@ public:
     bool is_dirty() const { return dirty_; }
 
     // Renders a frame if dirty (or forced). Returns false if device was lost and recreated.
-    bool render_if_needed(bool force = false);
+    // Set auto_commit = false to batch multiple window presents into a single DirectComposition Commit().
+    bool render_if_needed(bool force = false, bool* presented_out = nullptr, bool auto_commit = true);
 
 protected:
     virtual void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) = 0;
     virtual LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled);
+    void release_gpu_resources();
 
     GpuContext& gpu_;
     HWND hwnd_ = nullptr;
@@ -50,11 +52,11 @@ private:
     static LRESULT CALLBACK static_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     bool ensure_gpu_resources();
     bool resize_swapchain(int w, int h);
-    void release_gpu_resources();
 
     ComPtr<IDXGISwapChain1> swapchain_;
     ComPtr<ID2D1DeviceContext> d2d_dc_;
     ComPtr<ID2D1Bitmap1> target_bitmap_;
+    ComPtr<ID2D1SolidColorBrush> solid_brush_;
     ComPtr<IDCompositionTarget> dcomp_target_;
     ComPtr<IDCompositionVisual> dcomp_visual_;
     uint64_t bound_device_gen_ = 0;

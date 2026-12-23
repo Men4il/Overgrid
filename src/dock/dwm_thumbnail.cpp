@@ -102,6 +102,22 @@ void DwmThumbnailHost::update_bounds_and_opacity(int x, int y, int w, int h, int
     }
 }
 
+void DwmThumbnailHost::move_to_rect(int x, int y, int w, int h) {
+    if (!hwnd_ || !IsWindowVisible(hwnd_)) return;
+    int draw_x = x, draw_y = y, draw_w = w, draw_h = h;
+    SIZE src_size{};
+    if (thumb_ && SUCCEEDED(DwmQueryThumbnailSourceSize(thumb_, &src_size)) && src_size.cx > 0 && src_size.cy > 0) {
+        double sx = static_cast<double>(w) / src_size.cx;
+        double sy = static_cast<double>(h) / src_size.cy;
+        double s = std::min(sx, sy);
+        draw_w = std::max(8, static_cast<int>(std::lround(src_size.cx * s)));
+        draw_h = std::max(8, static_cast<int>(std::lround(src_size.cy * s)));
+        draw_x = x + (w - draw_w) / 2;
+        draw_y = y + (h - draw_h) / 2;
+    }
+    SetWindowPos(hwnd_, nullptr, draw_x, draw_y, draw_w, draw_h, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 void DwmThumbnailHost::hide() {
     if (hwnd_ && IsWindowVisible(hwnd_)) {
         ShowWindow(hwnd_, SW_HIDE);

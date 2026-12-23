@@ -15,6 +15,7 @@ public:
         std::function<void(int screen_x, int screen_y)> on_drag_move;
         std::function<void()> on_drag_end;
         std::function<void(int screen_x, int screen_y)> on_mouse_move;
+        std::function<bool(int screen_x, int screen_y)> on_mouse_down;
         std::function<void(bool alt_down)> on_alt_changed;
     };
 

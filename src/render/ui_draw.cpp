@@ -5,10 +5,24 @@ namespace overgrid::ui_draw {
 
 namespace {
 
-ComPtr<ID2D1SolidColorBrush> make_brush(ID2D1DeviceContext* dc, const ColorF& c) {
+thread_local ID2D1DeviceContext* tls_cached_dc = nullptr;
+thread_local ID2D1SolidColorBrush* tls_cached_brush = nullptr;
+
+struct BrushHandle {
+    ID2D1SolidColorBrush* ptr = nullptr;
+    ComPtr<ID2D1SolidColorBrush> owned;
+    ID2D1SolidColorBrush* get() const { return ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+};
+
+BrushHandle acquire_brush(ID2D1DeviceContext* dc, const ColorF& c) {
+    if (dc && dc == tls_cached_dc && tls_cached_brush) {
+        tls_cached_brush->SetColor(c.d2d());
+        return { tls_cached_brush, nullptr };
+    }
     ComPtr<ID2D1SolidColorBrush> b;
-    dc->CreateSolidColorBrush(c.d2d(), &b);
-    return b;
+    if (dc) dc->CreateSolidColorBrush(c.d2d(), &b);
+    return { b.Get(), std::move(b) };
 }
 
 void line(ID2D1DeviceContext* dc, ID2D1Brush* b, float x1, float y1, float x2, float y2, float w) {
@@ -17,35 +31,46 @@ void line(ID2D1DeviceContext* dc, ID2D1Brush* b, float x1, float y1, float x2, f
 
 } // namespace
 
+ScopedBrushCache::ScopedBrushCache(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* brush)
+    : prev_dc_(tls_cached_dc), prev_brush_(tls_cached_brush) {
+    tls_cached_dc = dc;
+    tls_cached_brush = brush;
+}
+
+ScopedBrushCache::~ScopedBrushCache() {
+    tls_cached_dc = prev_dc_;
+    tls_cached_brush = prev_brush_;
+}
+
 void fill_rounded_rect(ID2D1DeviceContext* dc, RectF r, float radius, const ColorF& color) {
     if (r.empty() || color.a <= 0.001f) return;
-    auto b = make_brush(dc, color);
+    auto b = acquire_brush(dc, color);
     if (!b) return;
     if (radius <= 0.1f) {
-        dc->FillRectangle(r.d2d(), b.Get());
+        dc->FillRectangle(r.d2d(), b.get());
     } else {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(r.d2d(), radius, radius), b.Get());
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r.d2d(), radius, radius), b.get());
     }
 }
 
 void stroke_rounded_rect(ID2D1DeviceContext* dc, RectF r, float radius, float thickness, const ColorF& color) {
     if (r.empty() || color.a <= 0.001f || thickness <= 0.0f) return;
-    auto b = make_brush(dc, color);
+    auto b = acquire_brush(dc, color);
     if (!b) return;
     float half = thickness * 0.5f;
     auto rr = r.inset(half, half);
     if (radius <= 0.1f) {
-        dc->DrawRectangle(rr.d2d(), b.Get(), thickness);
+        dc->DrawRectangle(rr.d2d(), b.get(), thickness);
     } else {
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(rr.d2d(), radius, radius), b.Get(), thickness);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(rr.d2d(), radius, radius), b.get(), thickness);
     }
 }
 
 void fill_circle(ID2D1DeviceContext* dc, PointF center, float radius, const ColorF& color) {
     if (radius <= 0.0f || color.a <= 0.001f) return;
-    auto b = make_brush(dc, color);
+    auto b = acquire_brush(dc, color);
     if (!b) return;
-    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(center.x, center.y), radius, radius), b.Get());
+    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(center.x, center.y), radius, radius), b.get());
 }
 
 void draw_text(ID2D1DeviceContext* dc, GpuContext& gpu, std::string_view utf8, RectF r,
@@ -54,15 +79,27 @@ void draw_text(ID2D1DeviceContext* dc, GpuContext& gpu, std::string_view utf8, R
     if (utf8.empty() || r.empty() || color.a <= 0.001f) return;
     auto* fmt = gpu.text_format(size_dip, style, h_align, v_align, wrap);
     if (!fmt) return;
-    auto b = make_brush(dc, color);
+    auto b = acquire_brush(dc, color);
     if (!b) return;
+
+    // Fast path: stack-allocated UTF-16 buffer for typical UI labels (zero heap allocation!)
+    if (utf8.size() <= 255) {
+        wchar_t stack_buf[256];
+        int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), stack_buf, 256);
+        if (len > 0) {
+            dc->DrawTextW(stack_buf, static_cast<UINT32>(len), fmt, r.d2d(), b.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            return;
+        }
+    }
     auto w = utf8_to_wide(utf8);
-    dc->DrawTextW(w.c_str(), static_cast<UINT32>(w.size()), fmt, r.d2d(), b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawTextW(w.c_str(), static_cast<UINT32>(w.size()), fmt, r.d2d(), b.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 void draw_icon(ID2D1DeviceContext* dc, IconId icon, RectF box, const ColorF& color, float stroke) {
-    auto b = make_brush(dc, color);
-    if (!b) return;
+    auto b_holder = acquire_brush(dc, color);
+    if (!b_holder) return;
+    ID2D1SolidColorBrush* b_raw = b_holder.get();
+    struct BrushProxy { ID2D1SolidColorBrush* p; ID2D1SolidColorBrush* Get() const { return p; } } b{ b_raw };
 
     float s = std::min(box.w, box.h);
     float ox = box.x + (box.w - s) * 0.5f;
@@ -309,96 +346,21 @@ void draw_slider(ID2D1DeviceContext* dc, const ThemePalette& theme,
 void draw_edge_fused_shell(ID2D1DeviceContext* dc, GpuContext& gpu,
                            RectF body, int edge_index, float outer_radius, float ear_radius,
                            const ColorF& fill_color, const ColorF& border_color) {
-    if (body.empty() || fill_color.a <= 0.001f || !gpu.d2d_factory()) return;
+    if (body.empty() || fill_color.a <= 0.001f) return;
 
     float r = std::min(outer_radius, std::min(body.w, body.h) * 0.45f);
     float e = std::min(ear_radius, std::min(body.w, body.h) * 0.45f);
 
-    ComPtr<ID2D1PathGeometry> fill_geo;
-    ComPtr<ID2D1PathGeometry> stroke_geo;
-    if (FAILED(gpu.d2d_factory()->CreatePathGeometry(&fill_geo))) return;
-    if (FAILED(gpu.d2d_factory()->CreatePathGeometry(&stroke_geo))) return;
+    ID2D1PathGeometry* fill_geo = nullptr;
+    ID2D1PathGeometry* stroke_geo = nullptr;
+    if (!gpu.edge_shell_geometries(body, edge_index, r, e, &fill_geo, &stroke_geo)) return;
 
-    ComPtr<ID2D1GeometrySink> fsink, ssink;
-    if (FAILED(fill_geo->Open(&fsink)) || FAILED(stroke_geo->Open(&ssink))) return;
-
-    auto add_arc = [](ID2D1GeometrySink* sink, float x, float y, float rad, D2D1_SWEEP_DIRECTION dir) {
-        sink->AddArc(D2D1::ArcSegment(
-            D2D1::Point2F(x, y),
-            D2D1::SizeF(rad, rad),
-            0.0f,
-            dir,
-            D2D1_ARC_SIZE_SMALL));
-    };
-
-    float L = body.x, T = body.y, R = body.right(), B = body.bottom();
-
-    // Build BOTH the closed fill shape (flush to the screen edge) AND the open border curve
-    // (only along the inner exposed contour, NEVER drawing a seam line on the screen edge!)
-    auto emit_contour = [&](ID2D1GeometrySink* sink, bool closed) {
-        switch (edge_index) {
-            case 0: { // Top edge: flush at T, concave ears curve outward at (L - e, T) and (R + e, T)
-                sink->BeginFigure(D2D1::Point2F(L - e, T), closed ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
-                add_arc(sink, L, T + e, e, D2D1_SWEEP_DIRECTION_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(L, B - r));
-                add_arc(sink, L + r, B, r, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(R - r, B));
-                add_arc(sink, R, B - r, r, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(R, T + e));
-                add_arc(sink, R + e, T, e, D2D1_SWEEP_DIRECTION_CLOCKWISE);
-                sink->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
-                break;
-            }
-            case 1: { // Bottom edge: flush at B, concave ears curve outward at (L - e, B) and (R + e, B)
-                sink->BeginFigure(D2D1::Point2F(L - e, B), closed ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
-                add_arc(sink, L, B - e, e, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(L, T + r));
-                add_arc(sink, L + r, T, r, D2D1_SWEEP_DIRECTION_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(R - r, T));
-                add_arc(sink, R, T + r, r, D2D1_SWEEP_DIRECTION_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(R, B - e));
-                add_arc(sink, R + e, B, e, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
-                sink->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
-                break;
-            }
-            case 2: { // Left edge: flush at L, concave ears curve outward at (L, T - e) and (L, B + e)
-                sink->BeginFigure(D2D1::Point2F(L, T - e), closed ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
-                add_arc(sink, L + e, T, e, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(R - r, T));
-                add_arc(sink, R, T + r, r, D2D1_SWEEP_DIRECTION_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(R, B - r));
-                add_arc(sink, R - r, B, r, D2D1_SWEEP_DIRECTION_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(L + e, B));
-                add_arc(sink, L, B + e, e, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
-                sink->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
-                break;
-            }
-            case 3: { // Right edge: flush at R, concave ears curve outward at (R, T - e) and (R, B + e)
-                sink->BeginFigure(D2D1::Point2F(R, T - e), closed ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
-                add_arc(sink, R - e, T, e, D2D1_SWEEP_DIRECTION_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(L + r, T));
-                add_arc(sink, L, T + r, r, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(L, B - r));
-                add_arc(sink, L + r, B, r, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
-                sink->AddLine(D2D1::Point2F(R - e, B));
-                add_arc(sink, R, B + e, e, D2D1_SWEEP_DIRECTION_CLOCKWISE);
-                sink->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
-                break;
-            }
-        }
-    };
-
-    emit_contour(fsink.Get(), true);
-    emit_contour(ssink.Get(), false);
-    fsink->Close();
-    ssink->Close();
-
-    if (auto fb = make_brush(dc, fill_color)) {
-        dc->FillGeometry(fill_geo.Get(), fb.Get());
+    if (auto fb = acquire_brush(dc, fill_color)) {
+        dc->FillGeometry(fill_geo, fb.get());
     }
     if (border_color.a > 0.001f) {
-        if (auto sb = make_brush(dc, border_color)) {
-            dc->DrawGeometry(stroke_geo.Get(), sb.Get(), 1.15f);
+        if (auto sb = acquire_brush(dc, border_color)) {
+            dc->DrawGeometry(stroke_geo, sb.get(), 1.15f);
         }
     }
 }

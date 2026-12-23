@@ -139,6 +139,11 @@ JsonValue config_to_json(const OverlayConfig& c) {
     obj["DockBarAutoHide"] = c.dock_bar_auto_hide;
     obj["NotificationMode"] = c.notification_mode == NotificationDisplayMode::OverlayOnly ? "OverlayOnly" : "Always";
     obj["ShowBackdropDots"] = c.show_backdrop_dots;
+    obj["SyncWindowDuringDrag"] = c.sync_window_during_drag;
+    const char* controls_mode_str = "AltHovered";
+    if (c.tile_controls_mode == TileControlsDisplayMode::AltAll) controls_mode_str = "AltAll";
+    else if (c.tile_controls_mode == TileControlsDisplayMode::Always) controls_mode_str = "Always";
+    obj["TileControlsMode"] = controls_mode_str;
 
     JsonValue plugins = JsonValue::Object{};
     JsonValue::Array enabled, prio;
@@ -233,6 +238,18 @@ OverlayConfig ConfigStore::load() {
                         }
                     }
                     if (auto* p = root.find_ci("ShowBackdropDots")) cfg.show_backdrop_dots = p->as_bool(true);
+                    if (auto* p = root.find_ci("SyncWindowDuringDrag")) cfg.sync_window_during_drag = p->as_bool(true);
+                    if (auto* p = root.find_ci("TileControlsMode")) {
+                        if (p->is_string()) {
+                            std::string mode_s = to_lower_ascii(p->as_string());
+                            if (mode_s == "altall") cfg.tile_controls_mode = TileControlsDisplayMode::AltAll;
+                            else if (mode_s == "always") cfg.tile_controls_mode = TileControlsDisplayMode::Always;
+                            else cfg.tile_controls_mode = TileControlsDisplayMode::AltHovered;
+                        } else {
+                            int v = std::clamp(p->as_int(0), 0, 2);
+                            cfg.tile_controls_mode = static_cast<TileControlsDisplayMode>(v);
+                        }
+                    }
                     if (auto* pl = root.find_ci("Plugins"); pl && pl->is_object()) {
                         if (auto* en = pl->find_ci("EnabledIds"); en && en->is_array()) {
                             for (const auto& x : en->as_array()) {
@@ -278,12 +295,9 @@ OverlayConfig ConfigStore::load() {
 }
 
 void ConfigStore::save_async(const OverlayConfig& cfg) {
-    OverlayConfig copy = cfg;
-    copy.ensure_valid();
-    std::string serialized = config_to_json(copy).dump(true, 2);
     {
         std::lock_guard lock(mutex_);
-        pending_json_ = std::move(serialized);
+        pending_cfg_ = cfg;
         has_pending_ = true;
         due_time_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
     }
@@ -297,7 +311,7 @@ void ConfigStore::save_now(const OverlayConfig& cfg) {
     {
         std::lock_guard lock(mutex_);
         has_pending_ = false;
-        pending_json_.clear();
+        pending_cfg_.reset();
     }
     write_atomic_utf8(config_file_path(), serialized);
 }
@@ -306,11 +320,13 @@ void ConfigStore::worker_loop() {
     std::unique_lock lock(mutex_);
     while (true) {
         if (stopping_) {
-            if (has_pending_) {
-                std::string data = std::move(pending_json_);
+            if (has_pending_ && pending_cfg_) {
+                OverlayConfig copy = std::move(*pending_cfg_);
+                pending_cfg_.reset();
                 has_pending_ = false;
                 lock.unlock();
-                write_atomic_utf8(config_file_path(), data);
+                copy.ensure_valid();
+                write_atomic_utf8(config_file_path(), config_to_json(copy).dump(true, 2));
                 lock.lock();
             }
             break;
@@ -324,10 +340,12 @@ void ConfigStore::worker_loop() {
             cv_.wait_until(lock, due_time_);
             continue;
         }
-        std::string data = std::move(pending_json_);
+        OverlayConfig copy = std::move(*pending_cfg_);
+        pending_cfg_.reset();
         has_pending_ = false;
         lock.unlock();
-        write_atomic_utf8(config_file_path(), data);
+        copy.ensure_valid();
+        write_atomic_utf8(config_file_path(), config_to_json(copy).dump(true, 2));
         lock.lock();
     }
 }

@@ -33,6 +33,10 @@ void TileChromeWindow::position_on_monitor(const MonitorInfo& mon) {
 void TileChromeWindow::update_hit_region() {
     if (!hwnd_) return;
     if (is_resizing_) {
+        if (region_is_empty_for_drag_) {
+            set_click_through(false);
+            region_is_empty_for_drag_ = false;
+        }
         if (!region_is_full_) {
             SetWindowRgn(hwnd_, nullptr, FALSE);
             region_is_full_ = true;
@@ -40,6 +44,28 @@ void TileChromeWindow::update_hit_region() {
         return;
     }
 
+    bool any_drag = false;
+    for (const auto& item : items_) {
+        if (item.is_drag_highlighted) { any_drag = true; break; }
+    }
+    if (any_drag) {
+        // Keep full window unclipped so drag border & ghost contour render anywhere on screen,
+        // while WS_EX_TRANSPARENT keeps it 100% click-through with zero HRGN rebuilds per frame!
+        if (!region_is_empty_for_drag_) {
+            set_click_through(true);
+            region_is_empty_for_drag_ = true;
+        }
+        if (!region_is_full_) {
+            SetWindowRgn(hwnd_, nullptr, FALSE);
+            region_is_full_ = true;
+        }
+        return;
+    }
+
+    if (region_is_empty_for_drag_) {
+        set_click_through(false);
+        region_is_empty_for_drag_ = false;
+    }
     region_is_full_ = false;
     HRGN total = CreateRectRgn(0, 0, 0, 0);
     if (!total) return;
@@ -75,7 +101,7 @@ void TileChromeWindow::update_hit_region() {
         add_rect(ox, oy, ow, et);                 // Top edge
         add_rect(ox, oy + oh - et, ow, et);       // Bottom edge
 
-        if (alt_held_) {
+        if (is_pill_visible_for(item.tile_id)) {
             RectF pill = pill_rect_for(r);
             add_rect(pill.x - 1.0f, pill.y - 1.0f, pill.w + 2.0f, pill.h + 2.0f);
         }
@@ -91,15 +117,18 @@ void TileChromeWindow::set_items(std::vector<TileChromeItem> items) {
         return a.z_index < b.z_index;
     });
     items_ = std::move(items);
-    update_hit_region();
     if (!is_resizing_) {
         POINT cur{};
         if (GetCursorPos(&cur)) {
             float dx = static_cast<float>(cur.x - monitor_.bounds.left) / dpi_scale_;
             float dy = static_cast<float>(cur.y - monitor_.bounds.top) / dpi_scale_;
+            hovered_tile_id_ = tile_at_dip(dx, dy);
             hover_ = hit_test_dip(dx, dy);
+        } else {
+            hovered_tile_id_.clear();
         }
     }
+    update_hit_region();
     animating_ = true;
     invalidate();
 }
@@ -107,20 +136,57 @@ void TileChromeWindow::set_items(std::vector<TileChromeItem> items) {
 void TileChromeWindow::set_alt_held(bool alt_held) {
     if (alt_held_ == alt_held) return;
     alt_held_ = alt_held;
-    if (!alt_held_) {
-        for (auto& [_, st] : anim_states_) st.pill_alpha = 0.0f;
-    }
-    update_hit_region();
     if (!is_resizing_) {
         POINT cur{};
         if (GetCursorPos(&cur)) {
             float dx = static_cast<float>(cur.x - monitor_.bounds.left) / dpi_scale_;
             float dy = static_cast<float>(cur.y - monitor_.bounds.top) / dpi_scale_;
+            hovered_tile_id_ = tile_at_dip(dx, dy);
             hover_ = hit_test_dip(dx, dy);
-        } else if (!alt_held_ && (hover_.kind == HitKind::GearBtn || hover_.kind == HitKind::CloseBtn)) {
-            hover_ = {};
+        } else {
+            hovered_tile_id_.clear();
+            if (!is_pill_visible_for(hover_.tile_id) &&
+                (hover_.kind == HitKind::GearBtn || hover_.kind == HitKind::CloseBtn)) {
+                hover_ = {};
+            }
         }
     }
+    if (!alt_held_ && controls_mode_ != TileControlsDisplayMode::Always) {
+        for (auto& [_, st] : anim_states_) st.pill_alpha = 0.0f;
+    }
+    update_hit_region();
+    animating_ = true;
+    invalidate();
+    if (hwnd_ && !wake_posted_) {
+        wake_posted_ = true;
+        PostMessageW(hwnd_, kMsgSyncHover, 0, 0);
+    }
+}
+
+void TileChromeWindow::set_controls_mode(TileControlsDisplayMode mode) {
+    if (controls_mode_ == mode) return;
+    controls_mode_ = mode;
+    if (!is_resizing_) {
+        POINT cur{};
+        if (GetCursorPos(&cur)) {
+            float dx = static_cast<float>(cur.x - monitor_.bounds.left) / dpi_scale_;
+            float dy = static_cast<float>(cur.y - monitor_.bounds.top) / dpi_scale_;
+            hovered_tile_id_ = tile_at_dip(dx, dy);
+            hover_ = hit_test_dip(dx, dy);
+        } else {
+            hovered_tile_id_.clear();
+            if (!is_pill_visible_for(hover_.tile_id) &&
+                (hover_.kind == HitKind::GearBtn || hover_.kind == HitKind::CloseBtn)) {
+                hover_ = {};
+            }
+        }
+    }
+    for (const auto& item : items_) {
+        if (!is_pill_visible_for(item.tile_id)) {
+            anim_states_[item.tile_id].pill_alpha = 0.0f;
+        }
+    }
+    update_hit_region();
     animating_ = true;
     invalidate();
     if (hwnd_ && !wake_posted_) {
@@ -137,9 +203,22 @@ void TileChromeWindow::on_global_mouse_move(int sx, int sy) {
 void TileChromeWindow::update_hover_from_screen_point(int sx, int sy, bool post_wake) {
     float dx = static_cast<float>(sx - monitor_.bounds.left) / dpi_scale_;
     float dy = static_cast<float>(sy - monitor_.bounds.top) / dpi_scale_;
+    std::string next_hovered_tile = tile_at_dip(dx, dy);
+    bool hovered_tile_changed = (next_hovered_tile != hovered_tile_id_);
+    if (hovered_tile_changed) {
+        hovered_tile_id_ = std::move(next_hovered_tile);
+        if (controls_mode_ == TileControlsDisplayMode::AltHovered && alt_held_) {
+            update_hit_region();
+        }
+    }
     auto next = hit_test_dip(dx, dy);
-    if (!next.same_target(hover_)) {
+    bool hit_changed = !next.same_target(hover_);
+    if (hit_changed) {
         hover_ = std::move(next);
+    }
+    bool needs_redraw = hit_changed ||
+                        (hovered_tile_changed && controls_mode_ == TileControlsDisplayMode::AltHovered && alt_held_);
+    if (needs_redraw) {
         animating_ = true;
         invalidate();
         if (post_wake && hwnd_ && !wake_posted_) {
@@ -161,6 +240,13 @@ bool TileChromeWindow::tick(double now_sec) {
         if (GetCursorPos(&cur)) {
             float dx = static_cast<float>(cur.x - monitor_.bounds.left) / dpi_scale_;
             float dy = static_cast<float>(cur.y - monitor_.bounds.top) / dpi_scale_;
+            std::string live_tile = tile_at_dip(dx, dy);
+            if (live_tile != hovered_tile_id_) {
+                hovered_tile_id_ = std::move(live_tile);
+                if (controls_mode_ == TileControlsDisplayMode::AltHovered && alt_held_) {
+                    update_hit_region();
+                }
+            }
             auto live = hit_test_dip(dx, dy);
             if (!live.same_target(hover_)) {
                 hover_ = std::move(live);
@@ -171,19 +257,21 @@ bool TileChromeWindow::tick(double now_sec) {
     bool still = false;
     for (const auto& item : items_) {
         auto& st = anim_states_[item.tile_id];
-        bool pill_hot = alt_held_ && (hover_.tile_id == item.tile_id &&
-                                      (hover_.kind == HitKind::GearBtn || hover_.kind == HitKind::CloseBtn));
+        bool pill_vis = is_pill_visible_for(item.tile_id);
+        bool pill_hot = pill_vis && (hover_.tile_id == item.tile_id &&
+                                     (hover_.kind == HitKind::GearBtn || hover_.kind == HitKind::CloseBtn));
         bool edge_hot = (is_resizing_ && resize_tile_id_ == item.tile_id) ||
                         (!is_resizing_ && hover_.kind == HitKind::ResizeEdge && hover_.tile_id == item.tile_id);
         if (edge_hot) st.last_edges = is_resizing_ ? resize_edges_ : hover_.edges;
 
-        float t_pill = alt_held_ ? (pill_hot ? 0.98f : 0.78f) : 0.0f;
+        float t_pill = pill_vis ? (pill_hot ? 0.98f : 0.78f) : 0.0f;
         float t_edge = edge_hot ? 0.90f : 0.0f;
-        float t_drag = item.is_drag_highlighted ? 0.95f : 0.0f;
+        float t_drag = item.is_drag_highlighted ? 1.0f : 0.0f;
 
         st.pill_alpha = lerp(st.pill_alpha, t_pill, k);
         st.edge_alpha = lerp(st.edge_alpha, t_edge, k);
-        st.drag_alpha = lerp(st.drag_alpha, t_drag, k);
+        // Snap drag highlight immediately when active so drag visual has 0ms lag behind cursor
+        st.drag_alpha = item.is_drag_highlighted ? 1.0f : lerp(st.drag_alpha, t_drag, k);
 
         if (std::fabs(st.pill_alpha - t_pill) > 0.005f ||
             std::fabs(st.edge_alpha - t_edge) > 0.005f ||
@@ -215,6 +303,32 @@ RectF TileChromeWindow::close_rect_for(const RectF& pill) const {
     return { pill.x + 38.0f, pill.y + 3.0f, 32.0f, 30.0f };
 }
 
+bool TileChromeWindow::is_pill_visible_for(const std::string& tile_id) const {
+    switch (controls_mode_) {
+        case TileControlsDisplayMode::Always:
+            return true;
+        case TileControlsDisplayMode::AltAll:
+            return alt_held_;
+        case TileControlsDisplayMode::AltHovered:
+        default:
+            return alt_held_ && !hovered_tile_id_.empty() && hovered_tile_id_ == tile_id;
+    }
+}
+
+std::string TileChromeWindow::tile_at_dip(float x, float y) const {
+    // Hit-test from front-most (highest z_index) to back-most
+    for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
+        const auto& item = *it;
+        if (item.rect_dip.w < 50.0f || item.rect_dip.h < 40.0f) continue;
+        RectF outer{ item.rect_dip.x - 3.0f, item.rect_dip.y - 3.0f,
+                     item.rect_dip.w + 6.0f, item.rect_dip.h + 6.0f };
+        if (outer.contains(x, y) || pill_rect_for(item.rect_dip).contains(x, y)) {
+            return item.tile_id;
+        }
+    }
+    return {};
+}
+
 TileChromeWindow::HitResult TileChromeWindow::hit_test_dip(float x, float y) const {
     // Hit-test from front-most (highest z_index) to back-most
     for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
@@ -222,7 +336,7 @@ TileChromeWindow::HitResult TileChromeWindow::hit_test_dip(float x, float y) con
         if (item.rect_dip.w < 50.0f || item.rect_dip.h < 40.0f) continue;
 
         RectF pill = pill_rect_for(item.rect_dip);
-        if (alt_held_ && pill.contains(x, y)) {
+        if (is_pill_visible_for(item.tile_id) && pill.contains(x, y)) {
             RectF g = gear_rect_for(pill);
             if (g.contains(x, y)) return { HitKind::GearBtn, item.tile_id, EDGE_NONE, pill, g };
             RectF c = close_rect_for(pill);
@@ -277,9 +391,33 @@ void TileChromeWindow::on_render(ID2D1DeviceContext* dc, float, float) {
 
         auto& st = anim_states_[item.tile_id];
 
-        // Space+Drag active glow border (smoothly animated!)
-        if (st.drag_alpha > 0.01f) {
-            ui_draw::stroke_rounded_rect(dc, r, 12.0f, 2.2f, theme_.accent_glow.with_alpha(st.drag_alpha));
+        // Space+Drag visual:
+        // - Live mode (drag_preview_ghost == false): clean accent glow border only (no ghost overlay)
+        // - Ghost mode (drag_preview_ghost == true): translucent target ghost card + title & dimensions
+        float drag_a = item.is_drag_highlighted ? 1.0f : st.drag_alpha;
+        if (drag_a > 0.01f) {
+            if (item.drag_preview_ghost) {
+                ui_draw::fill_rounded_rect(dc, r, 12.0f, theme_.accent_soft.with_alpha(0.32f * drag_a));
+                std::string ghost_lbl = item.title.empty() ? "Перенос ячейки" : item.title;
+                std::string dims = std::to_string(static_cast<int>(std::lround(r.w))) + " × " +
+                                   std::to_string(static_cast<int>(std::lround(r.h)));
+                ui_draw::draw_text(dc, gpu_, ghost_lbl + "\n" + dims, r.inset(16.0f, 16.0f), 13.5f,
+                                   theme_.text_primary.with_alpha(0.95f * drag_a), FontStyleKey::SemiBold,
+                                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+            }
+            ui_draw::stroke_rounded_rect(dc, r, 12.0f, 2.2f, theme_.accent_glow.with_alpha(0.92f * drag_a));
+
+            if (item.drag_preview_ghost && item.is_drag_highlighted) {
+                std::string badge_txt = "✥ " + (item.title.empty() ? std::string("Ячейка") : item.title);
+                float max_bw = std::max(80.0f, std::min(r.w - 20.0f, 280.0f));
+                float bw = std::clamp<float>(static_cast<float>(badge_txt.size()) * 6.8f + 26.0f, 96.0f, max_bw);
+                RectF badge_r{ r.x + (r.w - bw) * 0.5f, r.y + 8.0f, bw, 26.0f };
+                ui_draw::fill_rounded_rect(dc, badge_r, 9.0f, theme_.surface_base.with_alpha(0.92f * drag_a));
+                ui_draw::stroke_rounded_rect(dc, badge_r, 9.0f, 1.2f, theme_.accent_glow.with_alpha(0.85f * drag_a));
+                ui_draw::draw_text(dc, gpu_, badge_txt, badge_r.inset(8.0f, 0.0f), 11.5f,
+                                   theme_.text_primary.with_alpha(drag_a), FontStyleKey::SemiBold,
+                                   DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
         }
 
         // Hover/active resize edge glow (smoothly animated!)
@@ -292,7 +430,7 @@ void TileChromeWindow::on_render(ID2D1DeviceContext* dc, float, float) {
             if (e & EDGE_BOTTOM) ui_draw::fill_rounded_rect(dc, { r.x + 6.0f, r.bottom() - 3.0f, r.w - 12.0f, 3.0f }, 1.5f, glow);
         }
 
-        // Gear & Close floating capsule in top-right corner (shown ONLY when Alt is held)
+        // Gear & Close floating capsule in top-right corner
         if (st.pill_alpha > 0.01f) {
             RectF pill = pill_rect_for(r);
             float alpha = st.pill_alpha;
@@ -304,10 +442,11 @@ void TileChromeWindow::on_render(ID2D1DeviceContext* dc, float, float) {
             RectF g = gear_rect_for(pill);
             RectF c = close_rect_for(pill);
 
-            if (alt_held_ && hover_.tile_id == item.tile_id && hover_.kind == HitKind::GearBtn) {
+            bool pill_vis = is_pill_visible_for(item.tile_id);
+            if (pill_vis && hover_.tile_id == item.tile_id && hover_.kind == HitKind::GearBtn) {
                 ui_draw::fill_rounded_rect(dc, g, 8.0f, theme_.control_hover.with_alpha(theme_.control_hover.a * alpha));
             }
-            if (alt_held_ && hover_.tile_id == item.tile_id && hover_.kind == HitKind::CloseBtn) {
+            if (pill_vis && hover_.tile_id == item.tile_id && hover_.kind == HitKind::CloseBtn) {
                 ui_draw::fill_rounded_rect(dc, c, 8.0f, theme_.danger_base.with_alpha(theme_.danger_base.a * alpha));
             }
 

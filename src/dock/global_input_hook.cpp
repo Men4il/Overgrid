@@ -124,12 +124,17 @@ LRESULT CALLBACK GlobalInputHook::mouse_proc(int code, WPARAM wparam, LPARAM lpa
     auto* self = s_instance_;
     if (code >= 0 && self) {
         auto* info = reinterpret_cast<MSLLHOOKSTRUCT*>(lparam);
-        if (wparam == WM_LBUTTONDOWN && !self->is_dragging_) {
-            if ((info->flags & LLMHF_INJECTED) == 0 && self->is_space_drag_modifier_down()) {
-                self->space_used_for_drag_ = true;
-                if (self->cb_.try_start_drag && self->cb_.try_start_drag(info->pt.x, info->pt.y)) {
-                    self->is_dragging_ = true;
+        if ((wparam == WM_LBUTTONDOWN || wparam == WM_RBUTTONDOWN) && !self->is_dragging_) {
+            if ((info->flags & LLMHF_INJECTED) == 0) {
+                if (self->cb_.on_mouse_down && self->cb_.on_mouse_down(info->pt.x, info->pt.y)) {
                     return 1;
+                }
+                if (wparam == WM_LBUTTONDOWN && self->is_space_drag_modifier_down()) {
+                    self->space_used_for_drag_ = true;
+                    if (self->cb_.try_start_drag && self->cb_.try_start_drag(info->pt.x, info->pt.y)) {
+                        self->is_dragging_ = true;
+                        return 1;
+                    }
                 }
             }
         } else if (wparam == WM_MOUSEMOVE) {

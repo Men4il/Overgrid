@@ -22,6 +22,7 @@ public:
         std::function<void(int row, int col)> on_empty_cell_click;
         std::function<void(float free_x, float free_y)> on_board_double_click;
         std::function<void()> on_backdrop_click;
+        std::function<void()> on_overlay_activated;
         std::function<void(const std::string& tile_id)> on_rebind_window_click;
         std::function<void()> on_splitter_dragged;
         std::function<void()> on_splitter_drag_end;
@@ -30,6 +31,8 @@ public:
         std::function<void(int hotkey_id)> on_hotkey;
         std::function<void(UINT tray_msg)> on_tray_event;
         std::function<void()> on_audio_changed;
+        std::function<void()> on_drag_move_tick;
+        std::function<void()> on_global_mouse_move_tick;
         std::function<void(WPARAM vk)> on_key_down;
         std::function<void()> on_session_ending;
     };
@@ -37,6 +40,8 @@ public:
     static constexpr UINT kMsgTray = WM_APP + 101;
     static constexpr UINT kMsgAudioChanged = WM_APP + 102;
     static constexpr UINT kMsgClearHover = WM_APP + 103;
+    static constexpr UINT kMsgDragMove = WM_APP + 104;
+    static constexpr UINT kMsgGlobalMouseMove = WM_APP + 105;
 
     OverlayWindow(GpuContext& gpu, OverlayConfig& cfg, ThemePalette& theme,
                   PluginManager& plugins, BuiltinWidgets& widgets, Callbacks cb);
@@ -46,7 +51,11 @@ public:
     void position_on_monitor(const MonitorInfo& mon);
     void set_overlay_open(bool open, bool immediate = false);
     void on_global_mouse_move(int sx, int sy);
-    void set_drag_tile(const std::string& tile_id) { drag_tile_id_ = tile_id; invalidate(); }
+    void set_drag_tile(const std::string& tile_id, bool live_drag = false) {
+        drag_tile_id_ = tile_id;
+        drag_is_live_ = live_drag;
+        invalidate();
+    }
     void set_edge_indicator_visible(bool vis) {
         if (show_edge_indicator_ != vis) {
             show_edge_indicator_ = vis;
@@ -73,14 +82,7 @@ protected:
     LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) override;
 
 private:
-    struct NotesEditor {
-        HWND hwnd = nullptr;
-        UINT ctrl_id = 0;
-        std::string tile_id;
-    };
-
-    void destroy_all_notes_editors();
-    void render_plugin_widget(ID2D1DeviceContext* dc, const TileItem& tile, RectF r);
+    uint64_t compute_hover_sig(PointF pt) const;
 
     OverlayConfig& cfg_;
     ThemePalette& theme_;
@@ -93,6 +95,7 @@ private:
     bool is_open_ = true;
     bool show_edge_indicator_ = false;
     std::string drag_tile_id_;
+    bool drag_is_live_ = false;
 
     // Open/close transition animation state
     bool anim_active_ = false;
@@ -106,6 +109,7 @@ private:
 
     // Interactive state
     PointF mouse_dip_{ -1000, -1000 };
+    uint64_t last_hover_sig_ = 0;
     bool tracking_mouse_ = false;
     bool hover_clear_posted_ = false;
     int drag_v_splitter_ = -1;
@@ -114,12 +118,6 @@ private:
     double drag_weight_b_ = 1.0;
     float drag_split_start_pos_ = 0.0f;
     float drag_split_span_px_ = 100.0f;
-
-    std::unordered_map<std::string, NotesEditor> notes_editors_;
-    UINT next_note_ctrl_id_ = 5000;
-    HFONT notes_font_ = nullptr;
-    HBRUSH notes_bg_brush_ = nullptr;
-    bool suppress_edit_events_ = false;
 };
 
 } // namespace overgrid

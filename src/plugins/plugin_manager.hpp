@@ -19,7 +19,7 @@ struct PluginManifest {
     std::string author = "Unknown";
     std::string description;
     std::string kind = "logic"; // "theme", "widget", "logic", "bundle"
-    std::string native_dll;     // e.g. "overgrid_aspect_clock.dll"
+    std::string native_dll;     // e.g. "my_plugin.dll"
     std::string theme_file;     // e.g. "theme.json"
     std::vector<std::string> capabilities;
     std::vector<std::string> exclusive_slots;

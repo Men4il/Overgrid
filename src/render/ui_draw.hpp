@@ -43,6 +43,18 @@ enum class IconId {
     Check
 };
 
+// RAII binding of a per-window reusable ID2D1SolidColorBrush (zero COM allocations per primitive)
+class ScopedBrushCache {
+public:
+    ScopedBrushCache(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* brush);
+    ~ScopedBrushCache();
+    ScopedBrushCache(const ScopedBrushCache&) = delete;
+    ScopedBrushCache& operator=(const ScopedBrushCache&) = delete;
+private:
+    ID2D1DeviceContext* prev_dc_ = nullptr;
+    ID2D1SolidColorBrush* prev_brush_ = nullptr;
+};
+
 // Lightweight immediate-mode Direct2D drawing helpers (zero XAML/WPF tree overhead)
 void fill_rounded_rect(ID2D1DeviceContext* dc, RectF r, float radius, const ColorF& color);
 void stroke_rounded_rect(ID2D1DeviceContext* dc, RectF r, float radius, float thickness, const ColorF& color);

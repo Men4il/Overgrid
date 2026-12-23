@@ -415,13 +415,22 @@ void TilePickerPopup::open(const MonitorInfo& mon, const std::unordered_set<HWND
     }
 
     refresh_windows();
+    opening_ = true;
     anim_active_ = true;
     anim_start_ = now_seconds();
     anim_t_ = 0.0f;
     show(true);
     SetForegroundWindow(hwnd_);
     if (search_edit_) SetFocus(search_edit_);
+    opening_ = false;
     invalidate();
+}
+
+bool TilePickerPopup::contains_screen_point(int sx, int sy) const {
+    if (!is_visible()) return false;
+    RECT rc{};
+    if (!GetWindowRect(hwnd_, &rc)) return false;
+    return sx >= rc.left && sx <= rc.right && sy >= rc.top && sy <= rc.bottom;
 }
 
 bool TilePickerPopup::tick(double now_sec) {
@@ -653,6 +662,15 @@ LRESULT TilePickerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, 
             invalidate();
             return 0;
         }
+        case WM_ACTIVATE: {
+            if (LOWORD(wparam) == WA_INACTIVE && !opening_ && is_visible()) {
+                HWND other = reinterpret_cast<HWND>(lparam);
+                if (!other || (other != hwnd_ && !IsChild(hwnd_, other))) {
+                    close_picker(true);
+                }
+            }
+            break;
+        }
         case WM_KEYDOWN: {
             if (wparam == VK_ESCAPE) {
                 handled = true;
@@ -711,6 +729,7 @@ bool PluginManagerPopup::tick(double now_sec) {
 void PluginManagerPopup::close_dialog() {
     if (!is_visible()) return;
     hide();
+    release_gpu_resources();
     if (on_closed_) on_closed_();
 }
 
@@ -951,6 +970,7 @@ void BoardNamePopup::close_dialog(bool emit_cancel) {
     dragging_text_ = false;
     if (GetCapture() == hwnd_) ReleaseCapture();
     hide();
+    release_gpu_resources();
     auto cb = std::move(on_done_);
     on_done_ = nullptr;
     if (emit_cancel && cb) cb(std::nullopt);
@@ -964,6 +984,7 @@ void BoardNamePopup::confirm() {
     auto cb = std::move(on_done_);
     on_done_ = nullptr;
     hide();
+    release_gpu_resources();
     if (cb) cb(val);
 }
 

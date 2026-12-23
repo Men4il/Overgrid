@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OvergridNative VERSION 3.0.1 LANGUAGES CXX RC)
+project(OvergridNative VERSION 3.0.2 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,6 +43,7 @@ add_executable(GridOverlay WIN32
     src/plugins/plugin_manager.cpp
     src/ui/toast_window.cpp
     src/ui/tile_chrome_window.cpp
+    src/ui/widget_tile_window.cpp
     src/ui/dock_bar_window.cpp
     src/ui/popups.cpp
     src/ui/overlay_window.cpp
@@ -75,22 +76,11 @@ target_link_libraries(GridOverlay PRIVATE
     advapi32
 )
 
-# Native C++ Sample Plugins
-add_library(overgrid_aspect_clock SHARED
-    plugins/aspect_clock/aspect_clock_plugin.cpp
-)
-target_include_directories(overgrid_aspect_clock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sdk)
-set_target_properties(overgrid_aspect_clock PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "overgrid_aspect_clock"
-)
-
-add_library(overgrid_ytmusic_lite SHARED
-    plugins/ytmusic_lite/ytmusic_lite_plugin.cpp
-)
-target_include_directories(overgrid_ytmusic_lite PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sdk)
-target_link_libraries(overgrid_ytmusic_lite PRIVATE shell32 user32)
-set_target_properties(overgrid_ytmusic_lite PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "overgrid_ytmusic_lite"
-)
+if(MSVC)
+    target_compile_options(GridOverlay PRIVATE
+        $<$<CONFIG:Release>:/GL /Gy>
+    )
+    target_link_options(GridOverlay PRIVATE
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+    )
+endif()

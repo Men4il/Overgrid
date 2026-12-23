@@ -38,6 +38,7 @@ bool AppController::initialize() {
         },
         .on_ui_refresh = [this] {
             if (overlay_) overlay_->invalidate();
+            invalidate_widget_windows();
             if (chrome_) chrome_->invalidate();
             if (dock_bar_) dock_bar_->update_placement(is_open_);
             if (toast_) toast_->invalidate();
@@ -55,6 +56,7 @@ bool AppController::initialize() {
         .on_notify = [this](const std::string& t, const std::string& m) { show_notification(t, m, "⏱"); },
         .on_redraw = [this] {
             if (overlay_) overlay_->invalidate();
+            invalidate_widget_windows();
             update_animation_timer_state();
         }
     });
@@ -69,8 +71,12 @@ bool AppController::initialize() {
         },
         .on_window_activated = [this](const std::string& tile_id) {
             if (!is_open_ || shutting_down_) return;
-            if (auto* t = cfg_.active_board().find_tile(tile_id)) {
-                t->z_index = ++z_counter_;
+            // Ignore focus bounces right after adding/rebinding a tile or closing TilePickerPopup
+            // so an older window never steals Z-order from a newly added cell or widget!
+            if (now_seconds() >= suppress_fg_z_bump_until_) {
+                if (auto* t = cfg_.active_board().find_tile(tile_id)) {
+                    t->z_index = ++z_counter_;
+                }
             }
             POINT pt{};
             if (dock_bar_ && dock_bar_->is_drawer_open() && GetCursorPos(&pt) && !dock_bar_->contains_screen_point(pt.x, pt.y)) {
@@ -79,11 +85,18 @@ bool AppController::initialize() {
             sync_tile_chrome();
             raise_top_chrome();
         },
+        .on_needs_zorder_sync = [this] {
+            if (!is_open_ || shutting_down_) return;
+            raise_top_chrome();
+        },
         .on_scaled_changed = [this](const std::string&, bool) {
             if (overlay_) overlay_->invalidate();
         },
         .get_tile_snapshot = [this](const std::string& id) {
             return build_tile_snapshot_by_id(id);
+        },
+        .on_needs_settle = [this] {
+            schedule_dock_settle(100);
         }
     });
     dock_->set_active_board(cfg_.active_board().id);
@@ -101,9 +114,20 @@ bool AppController::initialize() {
         .on_drag_move = [this](int sx, int sy) { on_space_drag_move(sx, sy); },
         .on_drag_end = [this] { on_space_drag_end(); },
         .on_mouse_move = [this](int sx, int sy) {
-            if (dock_bar_) dock_bar_->on_global_mouse_move(sx, sy);
-            if (chrome_) chrome_->on_global_mouse_move(sx, sy);
-            if (overlay_) overlay_->on_global_mouse_move(sx, sy);
+            pending_hover_mx_ = sx;
+            pending_hover_my_ = sy;
+            hover_move_pending_ = true;
+            if (!hover_move_posted_ && overlay_ && overlay_->hwnd()) {
+                hover_move_posted_ = true;
+                PostMessageW(overlay_->hwnd(), OverlayWindow::kMsgGlobalMouseMove, 0, 0);
+            }
+        },
+        .on_mouse_down = [this](int sx, int sy) {
+            if (picker_ && picker_->is_visible() && !picker_->contains_screen_point(sx, sy)) {
+                picker_->close_picker(true);
+                return true;
+            }
+            return false;
         },
         .on_alt_changed = [this](bool alt_down) {
             if (chrome_) chrome_->set_alt_held(alt_down);
@@ -114,8 +138,13 @@ bool AppController::initialize() {
         .on_empty_cell_click = [this](int r, int c) { open_picker_for_cell(r, c); },
         .on_board_double_click = [this](float fx, float fy) { open_picker_for_free(PointF{ fx, fy }); },
         .on_backdrop_click = [this] {
+            if (picker_ && picker_->is_visible()) picker_->close_picker(true);
             if (bubble_) bubble_->close_bubble(true);
             if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
+            raise_top_chrome();
+        },
+        .on_overlay_activated = [this] {
+            raise_top_chrome();
         },
         .on_rebind_window_click = [this](const std::string& tid) { open_rebind_picker(tid); },
         .on_splitter_dragged = [this] {
@@ -141,6 +170,13 @@ bool AppController::initialize() {
         },
         .on_audio_changed = [this] {
             if (overlay_) overlay_->invalidate();
+            invalidate_widget_windows();
+        },
+        .on_drag_move_tick = [this] {
+            process_pending_drag_move();
+        },
+        .on_global_mouse_move_tick = [this] {
+            process_pending_global_mouse_move();
         },
         .on_key_down = [this](WPARAM vk) {
             if (vk == VK_ESCAPE) {
@@ -353,6 +389,25 @@ bool AppController::initialize() {
             config_store_.save_async(cfg_);
             overlay_->invalidate();
         },
+        .on_toggle_sync_window_drag = [this](bool sync_drag) {
+            cfg_.sync_window_during_drag = sync_drag;
+            config_store_.save_async(cfg_);
+            dock_bar_->invalidate();
+            show_notification("Режим переноса ячейки",
+                              sync_drag ? "Сразу за курсором (без ghost)"
+                                        : "Ghost — предпросмотр контура до отпускания", "✥");
+        },
+        .on_tile_controls_mode_changed = [this](TileControlsDisplayMode mode) {
+            cfg_.tile_controls_mode = mode;
+            config_store_.save_async(cfg_);
+            if (chrome_) chrome_->set_controls_mode(mode);
+            if (dock_bar_) dock_bar_->invalidate();
+            update_animation_timer_state();
+            const char* desc = "Alt — только для ячейки под курсором";
+            if (mode == TileControlsDisplayMode::AltAll) desc = "Alt — для всех ячеек сразу";
+            else if (mode == TileControlsDisplayMode::Always) desc = "Кнопки настроек и закрытия видны всегда";
+            show_notification("Кнопки ячейки", desc, "⚙");
+        },
         .on_notification_mode_changed = [this](NotificationDisplayMode mode) {
             cfg_.notification_mode = mode;
             config_store_.save_async(cfg_);
@@ -408,6 +463,8 @@ bool AppController::initialize() {
         return false;
     }
 
+    chrome_->set_controls_mode(cfg_.tile_controls_mode);
+
     audio_.initialize(overlay_->hwnd(), OverlayWindow::kMsgAudioChanged);
     setup_tray_icon();
     register_hotkeys();
@@ -417,10 +474,7 @@ bool AppController::initialize() {
     apply_monitor_bounds();
     set_overlay_open(true, true);
 
-    // Lightweight 1.5s dead-window check only (0% overhead when no windows docked)
-    SetTimer(overlay_->hwnd(), kSafetyAliveTimerId, 1500, nullptr);
-
-    show_notification("Overgrid v3.0.1 Native готов", "DirectComposition GPU • Клавиша: " + cfg_.hotkey_display, "✦");
+    show_notification("Overgrid v3.0.2 Native готов", "DirectComposition GPU • Клавиша: " + cfg_.hotkey_display, "✦");
     return true;
 }
 
@@ -432,7 +486,7 @@ void AppController::setup_tray_icon() {
     tray_nid_.uCallbackMessage = OverlayWindow::kMsgTray;
     tray_nid_.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
     if (!tray_nid_.hIcon) tray_nid_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0.1 Native");
+    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0.2 Native");
     tray_installed_ = Shell_NotifyIconW(NIM_ADD, &tray_nid_) != FALSE;
 }
 
@@ -584,15 +638,108 @@ void AppController::apply_monitor_bounds() {
 void AppController::sync_tile_chrome() {
     if (!chrome_ || !overlay_) return;
     const auto& board = cfg_.active_board();
+    auto mon = monitors_.get(cfg_.monitor_index);
     auto ws = overlay_->workspace_rect_dip();
     auto geom = overlay_->current_grid_geometry();
     std::vector<TileChromeItem> items;
     items.reserve(board.tiles.size());
     for (const auto& t : board.tiles) {
-        RectF r = grid_layout::compute_tile_rect(board, geom, t, ws);
-        items.push_back({ t.id, r, t.z_index, !drag_tile_id_.empty() && drag_tile_id_ == t.id });
+        bool is_drag = (!drag_tile_id_.empty() && drag_tile_id_ == t.id);
+        bool ghost = is_drag && drag_moved_ && !cfg_.sync_window_during_drag;
+        RectF r{};
+        if (ghost) {
+            r = RectF{ ws.x + static_cast<float>(drag_preview_x_), ws.y + static_cast<float>(drag_preview_y_),
+                       static_cast<float>(drag_tile_w_), static_cast<float>(drag_tile_h_) };
+        } else if (is_drag && drag_moved_ && cfg_.sync_window_during_drag && t.kind == TileKind::Window && t.window_handle) {
+            // Lock the cell frame strictly to the docked window's ACTUAL live screen pixels
+            // so the border and the inner window can NEVER separate or desync!
+            if (auto live_rc = dock_->get_live_visible_rect(t.id)) {
+                float s = mon.dpi_scale;
+                r = RectF{
+                    static_cast<float>(live_rc->left - mon.bounds.left) / s - 1.0f,
+                    static_cast<float>(live_rc->top - mon.bounds.top) / s - 1.0f,
+                    static_cast<float>(live_rc->right - live_rc->left) / s + 2.0f,
+                    static_cast<float>(live_rc->bottom - live_rc->top) / s + 2.0f
+                };
+            } else {
+                r = grid_layout::compute_tile_rect(board, geom, t, ws);
+            }
+        } else {
+            r = grid_layout::compute_tile_rect(board, geom, t, ws);
+        }
+        std::string title = t.title.empty() ? grid_layout::tile_kind_to_string(t.kind) : t.title;
+        items.push_back({ t.id, std::move(title), r, t.z_index, is_drag, ghost });
     }
     chrome_->set_items(std::move(items));
+}
+
+void AppController::invalidate_widget_windows() {
+    for (auto& [_, w] : widget_windows_) {
+        if (w) w->invalidate();
+    }
+}
+
+void AppController::sync_widget_windows(bool interactive) {
+    if (!overlay_ || shutting_down_) return;
+    const auto& board = cfg_.active_board();
+    auto mon = monitors_.get(cfg_.monitor_index);
+    auto ws = overlay_->workspace_rect_dip();
+    auto geom = overlay_->current_grid_geometry();
+
+    // Remove widget windows for tiles no longer on the active board
+    std::vector<std::string> stale;
+    for (const auto& [tid, _] : widget_windows_) {
+        const auto* t = board.find_tile(tid);
+        if (!t || t->kind == TileKind::Window) stale.push_back(tid);
+    }
+    for (const auto& tid : stale) {
+        widget_windows_.erase(tid);
+    }
+
+    for (const auto& t : board.tiles) {
+        if (t.kind == TileKind::Window) continue;
+
+        auto it = widget_windows_.find(t.id);
+        if (it == widget_windows_.end()) {
+            auto w = std::make_unique<WidgetTileWindow>(
+                gpu_, cfg_, theme_, *plugins_, *widgets_, t.id,
+                WidgetTileWindow::Callbacks{
+                    .on_activated = [this](const std::string& tid) {
+                        if (!is_open_ || shutting_down_) return;
+                        if (auto* tile = cfg_.active_board().find_tile(tid)) {
+                            tile->z_index = ++z_counter_;
+                        }
+                        if (bubble_) bubble_->close_bubble(true);
+                        if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
+                        sync_tile_chrome();
+                        raise_top_chrome();
+                    },
+                    .on_notes_changed = [this] { config_store_.save_async(cfg_); }
+                });
+            if (!w->create(hinst_)) continue;
+            it = widget_windows_.emplace(t.id, std::move(w)).first;
+        }
+
+        // If dragging with sync_window_during_drag OFF, keep widget at its original position until drop
+        if (interactive && !cfg_.sync_window_during_drag && !drag_tile_id_.empty() && drag_tile_id_ == t.id) {
+            continue;
+        }
+
+        float tile_alpha = 1.0f;
+        if (!is_open_) {
+            int eff = t.effective_hidden_opacity(cfg_.hidden_opacity);
+            tile_alpha = eff > 0 ? (eff / 100.0f) : 0.0f;
+        }
+
+        RectF r = grid_layout::compute_tile_rect(board, geom, t, ws);
+        int px = mon.bounds.left + static_cast<int>(std::lround(r.x * mon.dpi_scale));
+        int py = mon.bounds.top + static_cast<int>(std::lround(r.y * mon.dpi_scale));
+        int pw = static_cast<int>(std::lround(r.w * mon.dpi_scale));
+        int ph = static_cast<int>(std::lround(r.h * mon.dpi_scale));
+        bool is_drag = (!drag_tile_id_.empty() && drag_tile_id_ == t.id);
+
+        it->second->sync_state(px, py, pw, ph, mon.dpi_scale, is_open_, tile_alpha, is_drag);
+    }
 }
 
 void AppController::schedule_dock_settle(UINT delay_ms) {
@@ -604,20 +751,24 @@ void AppController::sync_all_windows(bool force, bool interactive) {
     if (shutting_down_) return;
 
     if (interactive) {
-        // Always update GPU chrome & overlay immediately so cell border tracks cursor at 0ms lag!
+        // Always update GPU chrome, widget windows & overlay immediately so cell tracks cursor at 0ms lag!
         sync_tile_chrome();
+        sync_widget_windows(true);
         overlay_->invalidate();
 
-        double now = now_seconds();
-        if (!force && (now - last_interactive_sync_sec_) < 0.014) {
-            pending_interactive_sync_ = true;
-            if (!interactive_flush_armed_ && overlay_ && overlay_->hwnd()) {
-                SetTimer(overlay_->hwnd(), kInteractiveFlushTimerId, 16, nullptr);
-                interactive_flush_armed_ = true;
+        bool is_drag_move = !drag_tile_id_.empty() && drag_moved_;
+        if (!is_drag_move) {
+            double now = now_seconds();
+            if (!force && (now - last_interactive_sync_sec_) < 0.012) {
+                pending_interactive_sync_ = true;
+                if (!interactive_flush_armed_ && overlay_ && overlay_->hwnd()) {
+                    SetTimer(overlay_->hwnd(), kInteractiveFlushTimerId, 14, nullptr);
+                    interactive_flush_armed_ = true;
+                }
+                return;
             }
-            return;
+            last_interactive_sync_sec_ = now;
         }
-        last_interactive_sync_sec_ = now;
         pending_interactive_sync_ = false;
         if (interactive_flush_armed_ && overlay_ && overlay_->hwnd()) {
             KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
@@ -629,29 +780,30 @@ void AppController::sync_all_windows(bool force, bool interactive) {
             KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
             interactive_flush_armed_ = false;
         }
+        sync_widget_windows(false);
     }
 
     const auto& board = cfg_.active_board();
 
-    std::unordered_map<std::string, RECT> rects;
-    std::unordered_map<std::string, int> opacities;
-    std::unordered_map<std::string, bool> vis_hidden;
+    sync_rects_.clear();
+    sync_opacities_.clear();
+    sync_vis_hidden_.clear();
 
     for (const auto& t : board.tiles) {
-        vis_hidden[t.id] = t.visible_when_hidden;
-        opacities[t.id] = t.effective_hidden_opacity(cfg_.hidden_opacity);
+        sync_vis_hidden_[t.id] = t.visible_when_hidden;
+        sync_opacities_[t.id] = t.effective_hidden_opacity(cfg_.hidden_opacity);
         if (t.kind == TileKind::Window && t.window_handle) {
-            rects[t.id] = overlay_->tile_rect_screen_px(t);
+            sync_rects_[t.id] = overlay_->tile_rect_screen_px(t);
         }
     }
 
     dock_->set_top_barrier_hwnd(is_open_ && chrome_->is_visible() ? chrome_->hwnd() : nullptr);
-    dock_->sync_all(is_open_, cfg_.hidden_opacity, rects, opacities, vis_hidden, force, interactive);
+    dock_->sync_all(is_open_, cfg_.hidden_opacity, sync_rects_, sync_opacities_, sync_vis_hidden_, force, interactive);
     if (!interactive) {
         sync_tile_chrome();
         if (is_open_) raise_top_chrome();
         overlay_->invalidate();
-        if (force && is_open_ && !rects.empty()) {
+        if (force && is_open_ && !sync_rects_.empty()) {
             schedule_dock_settle(110);
         }
     }
@@ -689,17 +841,26 @@ void AppController::raise_top_chrome() {
     if (bubble_ && bubble_->is_visible()) place(bubble_->hwnd());
     if (chrome_ && chrome_->is_visible()) place(chrome_->hwnd());
 
-    // Place docked windows directly below TileChrome in descending Z-order
+    // Place ALL tiles (docked windows AND widget windows) directly below TileChrome in unified descending Z-order
     const auto& board = cfg_.active_board();
     std::vector<const TileItem*> ordered;
+    ordered.reserve(board.tiles.size());
     for (const auto& t : board.tiles) {
-        if (t.kind == TileKind::Window && t.window_handle) ordered.push_back(&t);
+        ordered.push_back(&t);
     }
     std::stable_sort(ordered.begin(), ordered.end(), [](const TileItem* a, const TileItem* b) {
         return a->z_index > b->z_index;
     });
     for (const auto* t : ordered) {
-        if (HWND dh = dock_->get_active_docked_handle(t->id)) place(dh);
+        if (t->kind == TileKind::Window) {
+            if (t->window_handle) {
+                if (HWND dh = dock_->get_active_docked_handle(t->id)) place(dh);
+            }
+        } else {
+            if (auto it = widget_windows_.find(t->id); it != widget_windows_.end() && it->second && it->second->is_visible()) {
+                place(it->second->hwnd());
+            }
+        }
     }
     if (overlay_ && overlay_->is_visible()) place(overlay_->hwnd());
 }
@@ -707,6 +868,7 @@ void AppController::raise_top_chrome() {
 void AppController::open_picker_for_cell(int row, int col) {
     picker_->open(monitors_.get(cfg_.monitor_index), dock_->get_docked_handles(), false, "",
                   [this, row, col](std::optional<TilePickerPopup::Result> res) {
+        suppress_fg_z_bump_until_ = now_seconds() + 0.45;
         if (res) add_tile_from_picker(*res, std::make_pair(row, col), std::nullopt);
         raise_top_chrome();
     });
@@ -715,6 +877,7 @@ void AppController::open_picker_for_cell(int row, int col) {
 void AppController::open_picker_for_free(std::optional<PointF> pos_dip) {
     picker_->open(monitors_.get(cfg_.monitor_index), dock_->get_docked_handles(), false, "",
                   [this, pos_dip](std::optional<TilePickerPopup::Result> res) {
+        suppress_fg_z_bump_until_ = now_seconds() + 0.45;
         if (res) {
             auto& b = cfg_.active_board();
             std::optional<std::pair<int, int>> cell;
@@ -730,6 +893,7 @@ void AppController::open_rebind_picker(const std::string& tile_id) {
     if (auto* t = cfg_.active_board().find_tile(tile_id)) hint = t->last_process_name;
     picker_->open(monitors_.get(cfg_.monitor_index), dock_->get_docked_handles(), true, hint,
                   [this, tile_id](std::optional<TilePickerPopup::Result> res) {
+        suppress_fg_z_bump_until_ = now_seconds() + 0.45;
         if (res && res->window) {
             if (auto* t = cfg_.active_board().find_tile(tile_id)) {
                 if (dock_->dock_window(cfg_.active_board().id, t->id, res->window->handle, res->window->process_name, res->window->title)) {
@@ -737,8 +901,10 @@ void AppController::open_rebind_picker(const std::string& tile_id) {
                     t->title = res->window->title;
                     t->last_process_name = res->window->process_name;
                     t->last_window_title_hint = res->window->title;
+                    t->z_index = ++z_counter_;
                     config_store_.save_async(cfg_);
                     sync_all_windows(true);
+                    if (IsWindow(t->window_handle)) SetForegroundWindow(t->window_handle);
                 }
             }
         }
@@ -791,10 +957,17 @@ void AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
         }
     }
 
+    suppress_fg_z_bump_until_ = now_seconds() + 0.50;
+    HWND newly_added_hwnd = (tile.kind == TileKind::Window) ? tile.window_handle : nullptr;
     board.tiles.push_back(std::move(tile));
     config_store_.save_async(cfg_);
     overlay_->sync_notes_editors();
     sync_all_windows(true);
+    if (newly_added_hwnd && IsWindow(newly_added_hwnd) && is_open_) {
+        SetForegroundWindow(newly_added_hwnd);
+    }
+    raise_top_chrome();
+    render_dirty_windows();
     update_animation_timer_state();
 }
 
@@ -852,29 +1025,33 @@ void AppController::reset_grid_weights() {
     show_notification("Сетка сброшена", "Пропорции столбцов и строк выровнены", "↺");
 }
 
-void AppController::detach_grid_tile(TileItem& tile) {
+void AppController::detach_grid_tile(TileItem& tile, bool preserve_exact) {
     if (tile.is_free_positioned) return;
     auto ws = overlay_->workspace_rect_dip();
     auto r = overlay_->compute_tile_rect_dip(tile);
     tile.is_free_positioned = true;
-    tile.free_x = std::round(r.x - ws.x);
-    tile.free_y = std::round(r.y - ws.y);
-    tile.custom_width = std::max<double>(140.0, std::round(r.w));
-    tile.custom_height = std::max<double>(110.0, std::round(r.h));
+    tile.free_x = preserve_exact ? static_cast<double>(r.x - ws.x) : std::round(r.x - ws.x);
+    tile.free_y = preserve_exact ? static_cast<double>(r.y - ws.y) : std::round(r.y - ws.y);
+    tile.custom_width = std::max<double>(140.0, preserve_exact ? static_cast<double>(r.w) : std::round(r.w));
+    tile.custom_height = std::max<double>(110.0, preserve_exact ? static_cast<double>(r.h) : std::round(r.h));
     tile.z_index = ++z_counter_;
 }
 
 void AppController::clamp_free_position(const TileItem& tile, double raw_x, double raw_y, double w, double h,
-                                        double& out_x, double& out_y) {
+                                        double& out_x, double& out_y, bool round_coords) {
     RectF ws = overlay_->workspace_rect_dip();
     double bw = std::max(300.0, static_cast<double>(ws.w));
     double bh = std::max(200.0, static_cast<double>(ws.h));
     if (cfg_.active_board().is_tile_anchored(tile)) {
-        out_x = std::round(std::clamp(raw_x, 0.0, std::max(0.0, bw - w)));
-        out_y = std::round(std::clamp(raw_y, 0.0, std::max(0.0, bh - h)));
+        out_x = std::clamp(raw_x, 0.0, std::max(0.0, bw - w));
+        out_y = std::clamp(raw_y, 0.0, std::max(0.0, bh - h));
     } else {
-        out_x = std::round(std::clamp(raw_x, -(w - 44.0), bw - 44.0));
-        out_y = std::round(std::clamp(raw_y, -(h - 32.0), bh - 28.0));
+        out_x = std::clamp(raw_x, -(w - 44.0), bw - 44.0);
+        out_y = std::clamp(raw_y, -(h - 32.0), bh - 28.0);
+    }
+    if (round_coords) {
+        out_x = std::round(out_x);
+        out_y = std::round(out_y);
     }
 }
 
@@ -914,11 +1091,10 @@ bool AppController::on_space_drag_start(int sx, int sy) {
     auto ws = overlay_->workspace_rect_dip();
     auto geom = overlay_->current_grid_geometry();
 
-    // Hit-test tiles front-most first
+    // Hit-test tiles front-most first (strictly matching visual Z-order)
     std::vector<TileItem*> cands;
     for (auto& t : board.tiles) cands.push_back(&t);
     std::stable_sort(cands.begin(), cands.end(), [](const TileItem* a, const TileItem* b) {
-        if (a->is_free_positioned != b->is_free_positioned) return a->is_free_positioned;
         return a->z_index > b->z_index;
     });
 
@@ -930,13 +1106,19 @@ bool AppController::on_space_drag_start(int sx, int sy) {
             drag_start_my_ = sy;
             drag_start_x_ = t->is_free_positioned ? t->free_x : (r.x - ws.x);
             drag_start_y_ = t->is_free_positioned ? t->free_y : (r.y - ws.y);
+            drag_preview_x_ = drag_start_x_;
+            drag_preview_y_ = drag_start_y_;
+            drag_tile_w_ = std::max<double>(140.0, static_cast<double>(r.w));
+            drag_tile_h_ = std::max<double>(110.0, static_cast<double>(r.h));
             drag_moved_ = false;
             t->z_index = ++z_counter_;
             if (bubble_) bubble_->close_bubble(true);
             if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
-            overlay_->set_drag_tile(drag_tile_id_);
+            overlay_->set_drag_tile(drag_tile_id_, cfg_.sync_window_during_drag);
             sync_tile_chrome();
             raise_top_chrome();
+            if (chrome_) chrome_->render_if_needed();
+            if (overlay_) overlay_->render_if_needed();
             return true;
         }
     }
@@ -945,20 +1127,66 @@ bool AppController::on_space_drag_start(int sx, int sy) {
 
 void AppController::on_space_drag_move(int sx, int sy) {
     if (drag_tile_id_.empty()) return;
+    pending_drag_mx_ = sx;
+    pending_drag_my_ = sy;
+    drag_move_pending_ = true;
+    if (!drag_move_posted_ && overlay_ && overlay_->hwnd()) {
+        drag_move_posted_ = true;
+        PostMessageW(overlay_->hwnd(), OverlayWindow::kMsgDragMove, 0, 0);
+    }
+}
+
+void AppController::process_pending_global_mouse_move() {
+    hover_move_posted_ = false;
+    if (!hover_move_pending_ || shutting_down_) return;
+    hover_move_pending_ = false;
+
+    int sx = pending_hover_mx_;
+    int sy = pending_hover_my_;
+    POINT live_pt{};
+    if (GetCursorPos(&live_pt)) {
+        sx = live_pt.x;
+        sy = live_pt.y;
+    }
+
+    if (dock_bar_) dock_bar_->on_global_mouse_move(sx, sy);
+    if (chrome_) chrome_->on_global_mouse_move(sx, sy);
+    if (overlay_) overlay_->on_global_mouse_move(sx, sy);
+}
+
+void AppController::process_pending_drag_move() {
+    drag_move_posted_ = false;
+    if (drag_tile_id_.empty() || !drag_move_pending_) return;
+    drag_move_pending_ = false;
+
     auto* tile = cfg_.active_board().find_tile(drag_tile_id_);
     if (!tile) return;
 
+    int sx = pending_drag_mx_;
+    int sy = pending_drag_my_;
+    POINT live_pt{};
+    if (GetCursorPos(&live_pt)) {
+        sx = live_pt.x;
+        sy = live_pt.y;
+    }
+
     int dx_px = sx - drag_start_mx_;
     int dy_px = sy - drag_start_my_;
+    bool just_detached = false;
     if (!drag_moved_) {
-        if (std::abs(dx_px) < 4 && std::abs(dy_px) < 4) return;
+        if (std::abs(dx_px) < 3 && std::abs(dy_px) < 3) return;
         drag_moved_ = true;
-        detach_grid_tile(*tile);
+        if (cfg_.sync_window_during_drag) {
+            bool was_grid = !tile->is_free_positioned;
+            detach_grid_tile(*tile, true);
+            just_detached = was_grid;
+            raise_top_chrome();
+        }
     }
 
     float s = monitors_.get(cfg_.monitor_index).dpi_scale;
-    double prop_x = drag_start_x_ + dx_px / s;
-    double prop_y = drag_start_y_ + dy_px / s;
+    double prop_x = drag_start_x_ + static_cast<double>(dx_px) / s;
+    double prop_y = drag_start_y_ + static_cast<double>(dy_px) / s;
 
     if (hooks_.has_subscribers(OVERGRID_HOOK_TILE_MOVING)) {
         OvergridTileMoveCtx ctx{ build_tile_snapshot(*tile), prop_x, prop_y,
@@ -969,19 +1197,77 @@ void AppController::on_space_drag_move(int sx, int sy) {
         prop_y = ctx.proposed_y;
     }
 
-    double w = tile->custom_width.value_or(420.0);
-    double h = tile->custom_height.value_or(300.0);
-    clamp_free_position(*tile, prop_x, prop_y, w, h, tile->free_x, tile->free_y);
-    if (tile->kind == TileKind::NotesWidget) overlay_->sync_notes_editors();
-    sync_all_windows(false, true);
+    double w = tile->custom_width.value_or(drag_tile_w_);
+    double h = tile->custom_height.value_or(drag_tile_h_);
+    double clamped_x = 0.0, clamped_y = 0.0;
+    clamp_free_position(*tile, prop_x, prop_y, w, h, clamped_x, clamped_y, false);
+    drag_preview_x_ = clamped_x;
+    drag_preview_y_ = clamped_y;
+
+    if (cfg_.sync_window_during_drag) {
+        tile->free_x = clamped_x;
+        tile->free_y = clamped_y;
+
+        if (tile->kind == TileKind::Window && tile->window_handle) {
+            // 1. Move the docked window synchronously FIRST (exact 1px precision, SWP_NOSIZE)
+            dock_->move_dragged_window_sync(tile->id, overlay_->tile_rect_screen_px(*tile));
+            // 2. Immediately sync TileChrome border to the window's ACTUAL live screen pixels
+            sync_tile_chrome();
+            bool any_p = false, p = false;
+            if (chrome_) { chrome_->render_if_needed(false, &p, false); any_p |= p; }
+            if (just_detached && overlay_) {
+                overlay_->invalidate();
+                overlay_->render_if_needed(false, &p, false);
+                any_p |= p;
+            }
+            if (any_p) gpu_.commit_dcomp();
+        } else {
+            // Widget tile (or unbound window placeholder)
+            sync_widget_windows(true);
+            sync_tile_chrome();
+            bool any_p = false, p = false;
+            if (chrome_) { chrome_->render_if_needed(false, &p, false); any_p |= p; }
+            if (auto it = widget_windows_.find(tile->id); it != widget_windows_.end() && it->second) {
+                it->second->render_if_needed(false, &p, false);
+                any_p |= p;
+            }
+            if ((just_detached || tile->kind == TileKind::Window) && overlay_) {
+                overlay_->invalidate();
+                overlay_->render_if_needed(false, &p, false);
+                any_p |= p;
+            }
+            if (any_p) gpu_.commit_dcomp();
+        }
+    } else {
+        sync_tile_chrome();
+        if (chrome_) chrome_->render_if_needed();
+    }
 }
 
 void AppController::on_space_drag_end() {
+    if (drag_move_pending_) {
+        process_pending_drag_move();
+    }
+    drag_move_pending_ = false;
+    drag_move_posted_ = false;
     bool moved = drag_moved_;
+    std::string tid = drag_tile_id_;
     drag_tile_id_.clear();
     drag_moved_ = false;
-    overlay_->set_drag_tile("");
+    overlay_->set_drag_tile("", false);
     if (moved) {
+        if (auto* tile = cfg_.active_board().find_tile(tid)) {
+            if (!cfg_.sync_window_during_drag) {
+                detach_grid_tile(*tile, false);
+                tile->free_x = std::round(drag_preview_x_);
+                tile->free_y = std::round(drag_preview_y_);
+            } else {
+                tile->free_x = std::round(tile->free_x);
+                tile->free_y = std::round(tile->free_y);
+                if (tile->custom_width) tile->custom_width = std::round(*tile->custom_width);
+                if (tile->custom_height) tile->custom_height = std::round(*tile->custom_height);
+            }
+        }
         config_store_.save_async(cfg_);
         sync_all_windows(true, false);
     } else {
@@ -1089,7 +1375,7 @@ void AppController::update_animation_timer_state() {
     bool need_anim = overlay_->is_animating()
                   || (dock_bar_ && dock_bar_->is_animating())
                   || (chrome_ && chrome_->is_animating())
-                  || (toast_ && toast_->has_active_toasts())
+                  || (toast_ && toast_->is_animating())
                   || (bubble_ && bubble_->is_animating())
                   || (picker_ && picker_->is_animating())
                   || (plugin_mgr_ui_ && plugin_mgr_ui_->is_animating())
@@ -1104,7 +1390,20 @@ void AppController::update_animation_timer_state() {
         anim_timer_running_ = false;
     }
 
-    bool need_widget_tick = widgets_->has_running_timers() || !plugins_->widgets().empty();
+    bool has_periodic_plugin_on_board = false;
+    if (plugins_ && !plugins_->widgets().empty()) {
+        const auto& board = cfg_.active_board();
+        for (const auto& t : board.tiles) {
+            if (t.kind == TileKind::PluginWidget) {
+                if (const auto* pw = plugins_->find_widget(t.plugin_widget_type_id); pw && pw->refresh_interval_ms > 0) {
+                    has_periodic_plugin_on_board = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool need_widget_tick = widgets_->has_running_timers() || has_periodic_plugin_on_board;
     if (need_widget_tick && !widget_timer_running_) {
         SetTimer(overlay_->hwnd(), kWidgetTickTimerId, 200, nullptr);
         widget_timer_running_ = true;
@@ -1112,17 +1411,47 @@ void AppController::update_animation_timer_state() {
         KillTimer(overlay_->hwnd(), kWidgetTickTimerId);
         widget_timer_running_ = false;
     }
+
+    // Dynamic watchdog timer: completely OFF when no windows are docked (true 0% idle CPU!),
+    // 450ms when overlay is open, 2500ms when hidden in HUD mode.
+    UINT target_watchdog = 0;
+    if (dock_ && dock_->has_docked_windows()) {
+        target_watchdog = is_open_ ? 450u : 2500u;
+    }
+    if (target_watchdog != watchdog_interval_ms_) {
+        if (target_watchdog == 0) {
+            KillTimer(overlay_->hwnd(), kSafetyAliveTimerId);
+        } else {
+            SetTimer(overlay_->hwnd(), kSafetyAliveTimerId, target_watchdog, nullptr);
+        }
+        watchdog_interval_ms_ = target_watchdog;
+    }
 }
 
 void AppController::render_dirty_windows() {
-    if (overlay_) overlay_->render_if_needed();
-    if (chrome_) chrome_->render_if_needed();
-    if (dock_bar_) dock_bar_->render_if_needed();
-    if (toast_) toast_->render_if_needed();
-    if (bubble_) bubble_->render_if_needed();
-    if (picker_) picker_->render_if_needed();
-    if (plugin_mgr_ui_) plugin_mgr_ui_->render_if_needed();
-    if (board_name_ui_) board_name_ui_->render_if_needed();
+    bool any_presented = false;
+    bool presented = false;
+    auto render_one = [&](DCompWindow* w) {
+        if (w) {
+            w->render_if_needed(false, &presented, false);
+            any_presented |= presented;
+        }
+    };
+    render_one(overlay_.get());
+    for (auto& [_, w] : widget_windows_) {
+        render_one(w.get());
+    }
+    render_one(chrome_.get());
+    render_one(dock_bar_.get());
+    render_one(toast_.get());
+    render_one(bubble_.get());
+    render_one(picker_.get());
+    render_one(plugin_mgr_ui_.get());
+    render_one(board_name_ui_.get());
+
+    if (any_presented) {
+        gpu_.commit_dcomp();
+    }
 }
 
 int AppController::run_message_loop() {
@@ -1158,11 +1487,14 @@ int AppController::run_message_loop() {
                     update_animation_timer_state();
                 } else if (msg.wParam == kWidgetTickTimerId) {
                     double now = now_seconds();
-                    if (widgets_->tick_timers(cfg_.active_board())) overlay_->invalidate();
-                    if (plugins_->needs_widget_redraw(now)) overlay_->invalidate();
+                    if (widgets_->tick_timers(cfg_.active_board())) invalidate_widget_windows();
+                    if (plugins_->needs_widget_redraw(now)) invalidate_widget_windows();
                     update_animation_timer_state();
                 } else if (msg.wParam == kSafetyAliveTimerId) {
                     dock_->check_alive_windows();
+                    if (is_open_ && drag_tile_id_.empty() && resize_tile_id_.empty()) {
+                        dock_->enforce_all_bounds();
+                    }
                 } else if (msg.wParam == kInteractiveFlushTimerId) {
                     KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
                     interactive_flush_armed_ = false;
@@ -1214,6 +1546,7 @@ void AppController::shutdown_cleanly() {
     toast_.reset();
     dock_bar_.reset();
     chrome_.reset();
+    widget_windows_.clear();
     overlay_.reset();
 }
 

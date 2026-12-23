@@ -332,7 +332,7 @@ void DockBarWindow::compute_window_rect(int& x, int& y, int& w, int& h) {
     float drawer_w = 0.0f, drawer_h = 0.0f;
     if (has_drawer && dt != DockTab::None) {
         drawer_w = vertical ? 610.0f : 670.0f;
-        drawer_h = dt == DockTab::Settings ? 454.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
+        drawer_h = dt == DockTab::Settings ? 518.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
     }
 
     float total_w_dip = vertical
@@ -458,7 +458,7 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
     float target_dw = 0.0f, target_dh = 0.0f;
     if (dt != DockTab::None) {
         target_dw = vertical ? 610.0f : 670.0f;
-        target_dh = dt == DockTab::Settings ? 454.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
+        target_dh = dt == DockTab::Settings ? 518.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
     }
 
     float cur_dw = target_dw * drawer_t_;
@@ -725,7 +725,25 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 [this] { if (cb_.on_notification_mode_changed) cb_.on_notification_mode_changed(NotificationDisplayMode::OverlayOnly); }, 8.0f, 11.0f);
         add_btn({ px + 570.0f, py - 2.0f, 52.0f, 28.0f }, "Тест", nullptr, false, false,
                 [this] { if (cb_.on_test_notification) cb_.on_test_notification(); }, 8.0f, 11.0f);
-        py += 36.0f;
+        py += 32.0f;
+
+        // Row 3b: Drag mode segmented toggle (Live cell drag vs Ghost outline)
+        ui_draw::draw_text(dc, gpu_, "Перенос ячейки:", { px, py, 140.0f, 28.0f }, 12.0f, theme_.text_secondary);
+        add_btn({ px + 144.0f, py, 180.0f, 28.0f }, "Сразу за курсором", nullptr, cfg_.sync_window_during_drag, false,
+                [this] { if (!cfg_.sync_window_during_drag && cb_.on_toggle_sync_window_drag) cb_.on_toggle_sync_window_drag(true); }, 8.0f, 11.5f);
+        add_btn({ px + 332.0f, py, 165.0f, 28.0f }, "Ghost (контур)", nullptr, !cfg_.sync_window_during_drag, false,
+                [this] { if (cfg_.sync_window_during_drag && cb_.on_toggle_sync_window_drag) cb_.on_toggle_sync_window_drag(false); }, 8.0f, 11.5f);
+        py += 34.0f;
+
+        // Row 3c: Cell controls (Gear / Close) visibility mode
+        ui_draw::draw_text(dc, gpu_, "Кнопки ячейки:", { px, py, 140.0f, 28.0f }, 12.0f, theme_.text_secondary);
+        add_btn({ px + 144.0f, py, 158.0f, 28.0f }, "Alt (под курсором)", nullptr, cfg_.tile_controls_mode == TileControlsDisplayMode::AltHovered, false,
+                [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::AltHovered && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::AltHovered); }, 8.0f, 11.5f);
+        add_btn({ px + 308.0f, py, 112.0f, 28.0f }, "Alt (все)", nullptr, cfg_.tile_controls_mode == TileControlsDisplayMode::AltAll, false,
+                [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::AltAll && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::AltAll); }, 8.0f, 11.5f);
+        add_btn({ px + 426.0f, py, 104.0f, 28.0f }, "Всегда", nullptr, cfg_.tile_controls_mode == TileControlsDisplayMode::Always, false,
+                [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::Always && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::Always); }, 8.0f, 11.5f);
+        py += 34.0f;
 
         // Row 4: Global Hidden Opacity Slider
         ui_draw::draw_text(dc, gpu_, "Общая прозрачность в скрытом режиме:", { px, py, 270.0f, 24.0f }, 12.0f, theme_.text_secondary);
@@ -799,6 +817,17 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
     dc->PopAxisAlignedClip();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+int DockBarWindow::hit_test_hover_key(PointF pt) const {
+    if (pt.x < -500.0f) return -1;
+    for (size_t i = 0; i < slider_regions_.size(); ++i) {
+        if (slider_regions_[i].rect.contains(pt.x, pt.y)) return 10000 + static_cast<int>(i);
+    }
+    for (size_t i = 0; i < click_regions_.size(); ++i) {
+        if (click_regions_[i].rect.contains(pt.x, pt.y)) return static_cast<int>(i);
+    }
+    return -1;
 }
 
 void DockBarWindow::handle_hotkey_keydown(WPARAM vk) {
@@ -876,15 +905,24 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                         break;
                     }
                 }
+                invalidate();
+                return 0;
             }
-            invalidate();
+            int hk = hit_test_hover_key(mouse_dip_);
+            if (hk != last_hover_key_) {
+                last_hover_key_ = hk;
+                invalidate();
+            }
             return 0;
         }
         case WM_MOUSELEAVE: {
             handled = true;
             tracking_mouse_ = false;
             mouse_dip_ = { -1000, -1000 };
-            invalidate();
+            if (last_hover_key_ != -1) {
+                last_hover_key_ = -1;
+                invalidate();
+            }
             schedule_auto_hide_check();
             return 0;
         }

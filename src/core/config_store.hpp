@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -35,7 +36,7 @@ private:
 
     std::mutex mutex_;
     std::condition_variable cv_;
-    std::string pending_json_;
+    std::optional<OverlayConfig> pending_cfg_;
     bool has_pending_ = false;
     bool stopping_ = false;
     std::chrono::steady_clock::time_point due_time_;

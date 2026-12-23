@@ -47,6 +47,14 @@ public:
     // Cached 56x56 dot-grid GPU bitmap brush for ultra-fast backdrop rendering
     ID2D1BitmapBrush* dot_pattern_brush(ID2D1DeviceContext* dc, const ThemePalette& theme);
 
+    // Cached edge-fused shell geometries (avoids rebuilding ID2D1PathGeometry every frame)
+    bool edge_shell_geometries(RectF body, int edge_index, float r, float e,
+                               ID2D1PathGeometry** fill_out, ID2D1PathGeometry** stroke_out);
+
+    void commit_dcomp() {
+        if (dcomp_device_) dcomp_device_->Commit();
+    }
+
     uint64_t device_generation() const { return device_gen_; }
 
 private:
@@ -63,6 +71,17 @@ private:
     ComPtr<ID2D1BitmapBrush> dot_brush_;
     uint64_t dot_brush_theme_gen_ = 0;
     uint64_t dot_brush_dev_gen_ = 0;
+
+    struct EdgeShellCache {
+        RectF body{};
+        int edge_index = -1;
+        float r = 0.0f;
+        float e = 0.0f;
+        uint64_t dev_gen = 0;
+        ComPtr<ID2D1PathGeometry> fill_geo;
+        ComPtr<ID2D1PathGeometry> stroke_geo;
+    } edge_shell_cache_;
+
     uint64_t device_gen_ = 1;
 };
 

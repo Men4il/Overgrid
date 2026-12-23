@@ -14,6 +14,7 @@
 #include "ui/popups.hpp"
 #include "ui/tile_chrome_window.hpp"
 #include "ui/toast_window.hpp"
+#include "ui/widget_tile_window.hpp"
 #include "widgets/builtin_widgets.hpp"
 #include "widgets/core_audio.hpp"
 #include <windows.h>
@@ -56,6 +57,8 @@ private:
 
     void apply_monitor_bounds();
     void sync_all_windows(bool force = false, bool interactive = false);
+    void sync_widget_windows(bool interactive = false);
+    void invalidate_widget_windows();
     void schedule_dock_settle(UINT delay_ms = 110);
     void raise_top_chrome();
     void sync_tile_chrome();
@@ -71,14 +74,17 @@ private:
     void bring_all_tiles_in_screen();
     void reset_grid_weights();
 
-    void detach_grid_tile(TileItem& tile);
-    void clamp_free_position(const TileItem& tile, double raw_x, double raw_y, double w, double h, double& out_x, double& out_y);
+    void detach_grid_tile(TileItem& tile, bool preserve_exact = false);
+    void clamp_free_position(const TileItem& tile, double raw_x, double raw_y, double w, double h,
+                             double& out_x, double& out_y, bool round_coords = true);
     OvergridTileSnapshot build_tile_snapshot(const TileItem& tile) const;
     std::optional<OvergridTileSnapshot> build_tile_snapshot_by_id(const std::string& id) const;
 
     // Space + Drag callbacks
     bool on_space_drag_start(int sx, int sy);
     void on_space_drag_move(int sx, int sy);
+    void process_pending_drag_move();
+    void process_pending_global_mouse_move();
     void on_space_drag_end();
 
     // Unified TileChrome resize callbacks
@@ -93,6 +99,7 @@ private:
     bool shutting_down_ = false;
     bool anim_timer_running_ = false;
     bool widget_timer_running_ = false;
+    UINT watchdog_interval_ms_ = 0;
     int z_counter_ = 60;
     int sticker_cascade_ = 0;
 
@@ -114,6 +121,7 @@ private:
 
     std::unique_ptr<OverlayWindow> overlay_;
     std::unique_ptr<TileChromeWindow> chrome_;
+    std::unordered_map<std::string, std::unique_ptr<WidgetTileWindow>> widget_windows_;
     std::unique_ptr<DockBarWindow> dock_bar_;
     std::unique_ptr<ToastWindow> toast_;
     std::unique_ptr<TileBubblePopup> bubble_;
@@ -124,8 +132,22 @@ private:
     // Space+Drag state
     std::string drag_tile_id_;
     int drag_start_mx_ = 0, drag_start_my_ = 0;
+    int pending_drag_mx_ = 0, pending_drag_my_ = 0;
     double drag_start_x_ = 0.0, drag_start_y_ = 0.0;
+    double drag_preview_x_ = 0.0, drag_preview_y_ = 0.0;
+    double drag_tile_w_ = 0.0, drag_tile_h_ = 0.0;
     bool drag_moved_ = false;
+    bool drag_move_pending_ = false;
+    bool drag_move_posted_ = false;
+    int pending_hover_mx_ = 0, pending_hover_my_ = 0;
+    bool hover_move_pending_ = false;
+    bool hover_move_posted_ = false;
+    double suppress_fg_z_bump_until_ = 0.0;
+
+    // Reusable maps for sync_all_windows() (avoids per-frame hash-table allocations during resize/drag)
+    std::unordered_map<std::string, RECT> sync_rects_;
+    std::unordered_map<std::string, int> sync_opacities_;
+    std::unordered_map<std::string, bool> sync_vis_hidden_;
 
     // 8-edge Resize state
     std::string resize_tile_id_;

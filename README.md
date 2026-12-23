@@ -7,7 +7,7 @@
 | Метрика | Показатель v3.0 Native |
 |---|---:|
 | Размер `GridOverlay.exe` | **~1.0 МБ** (в 71× меньше WPF v2.5) |
-| Portable-архив (exe + SDK + 3 плагина) | **~686 КБ** |
+| Portable-архив (exe + SDK) | **~686 КБ** |
 | CPU в простое | **0.0%** (demand-driven ~125 Гц цикл анимаций, полностью засыпает в простое) |
 | Память (Private Bytes) | **~21 МБ** (с активным D3D11/D2D/DirectComposition) |
 | Композитинг прозрачности | **`WS_EX_NOREDIRECTIONBITMAP` + DirectComposition** (zero-copy в DWM) |
@@ -34,10 +34,6 @@ Overgrid/
 │   ├── widgets/                    # Event-driven CoreAudio WASAPI, Media, Notes, Timer
 │   ├── ui/                         # OverlayWindow, Unified TileChrome, 4-Side Edge-Fused DockBar, Toasts, Popups
 │   └── plugins/                    # HookPipeline (SEH Circuit Breaker) + Native/JSON PluginManager
-├── plugins/
-│   ├── cyber-rose-theme/           # Zero-Code тема оформления (JSON)
-│   ├── aspect_clock/               # Нативный плагин: Shift 16:9 + GPU-виджет часов + бейдж
-│   └── ytmusic_lite/               # Сверхлёгкий нативный контроллер YouTube Music (< 2 МБ RAM)
 └── scripts/
     └── publish-native.ps1          # Сборка и упаковка portable-релиза v3.0
 ```
