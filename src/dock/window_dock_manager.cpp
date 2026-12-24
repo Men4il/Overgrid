@@ -106,6 +106,14 @@ std::unordered_set<HWND> WindowDockManager::get_docked_handles() const {
     return s;
 }
 
+bool WindowDockManager::is_hwnd_docked(HWND hwnd) const {
+    if (!hwnd) return false;
+    if (by_hwnd_.contains(hwnd)) return true;
+    if (HWND root = GetAncestor(hwnd, GA_ROOT); root && by_hwnd_.contains(root)) return true;
+    if (HWND owner = GetAncestor(hwnd, GA_ROOTOWNER); owner && by_hwnd_.contains(owner)) return true;
+    return false;
+}
+
 bool WindowDockManager::is_scaled_preview(const std::string& tile_id) const {
     auto it = docked_.find(tile_id);
     return it != docked_.end() && it->second->is_scaled_preview;
@@ -264,8 +272,8 @@ void WindowDockManager::on_win_event(DWORD event, HWND hwnd, LONG id_object, LON
     }
 
     if (event == EVENT_SYSTEM_FOREGROUND) {
-        if (current_overlay_open_) {
-            if (auto it = by_hwnd_.find(hwnd); it != by_hwnd_.end()) {
+        if (auto it = by_hwnd_.find(hwnd); it != by_hwnd_.end()) {
+            if (current_overlay_open_) {
                 auto* st = it->second;
                 if (st->board_id == active_board_id_) {
                     if (cb_.on_window_activated) cb_.on_window_activated(st->tile_id);
@@ -273,6 +281,10 @@ void WindowDockManager::on_win_event(DWORD event, HWND hwnd, LONG id_object, LON
                         evaluate_bounds_and_fullscreen(*st, true);
                     }
                 }
+            }
+        } else if (hwnd && !is_hwnd_docked(hwnd)) {
+            if (cb_.on_external_foreground_changed) {
+                cb_.on_external_foreground_changed(hwnd);
             }
         }
         return;

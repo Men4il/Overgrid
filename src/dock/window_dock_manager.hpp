@@ -24,6 +24,7 @@ public:
     struct Callbacks {
         std::function<void(const std::string& tile_id)> on_window_closed;
         std::function<void(const std::string& tile_id)> on_window_activated;
+        std::function<void(HWND hwnd)> on_external_foreground_changed;
         std::function<void()> on_needs_zorder_sync;
         std::function<void(const std::string& tile_id, bool scaled)> on_scaled_changed;
         std::function<std::optional<OvergridTileSnapshot>(const std::string& tile_id)> get_tile_snapshot;
@@ -43,6 +44,7 @@ public:
     void undock_all();
 
     bool is_docked(const std::string& tile_id) const { return docked_.contains(tile_id); }
+    bool is_hwnd_docked(HWND hwnd) const;
     bool has_docked_windows() const { return !docked_.empty(); }
     bool is_scaled_preview(const std::string& tile_id) const;
     HWND get_active_docked_handle(const std::string& tile_id) const;

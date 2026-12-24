@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "dock/window_enumerator.hpp"
+#include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
 
@@ -106,6 +107,9 @@ bool AppController::initialize() {
             }
             sync_tile_chrome();
             raise_top_chrome();
+        },
+        .on_external_foreground_changed = [this](HWND hwnd) {
+            if (!shutting_down_) remember_external_foreground(hwnd);
         },
         .on_needs_zorder_sync = [this] {
             if (!is_open_ || shutting_down_) return;
@@ -494,9 +498,10 @@ bool AppController::initialize() {
     plugins_->discover_and_restore(cfg_.plugins.enabled_ids, cfg_.plugins.priority_order);
 
     apply_monitor_bounds();
+    remember_external_foreground(GetForegroundWindow());
     set_overlay_open(true, true);
 
-    show_notification("Overgrid v3.0.2 Native готов", "DirectComposition GPU • Клавиша: " + cfg_.hotkey_display, "✦");
+    show_notification("Overgrid v3.0.4 Native готов", "DirectComposition GPU • Клавиша: " + cfg_.hotkey_display, "✦");
     return true;
 }
 
@@ -508,7 +513,7 @@ void AppController::setup_tray_icon() {
     tray_nid_.uCallbackMessage = OverlayWindow::kMsgTray;
     tray_nid_.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
     if (!tray_nid_.hIcon) tray_nid_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0.2 Native");
+    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0.4 Native");
     tray_installed_ = Shell_NotifyIconW(NIM_ADD, &tray_nid_) != FALSE;
 }
 
@@ -578,6 +583,140 @@ void AppController::unregister_hotkeys() {
     UnregisterHotKey(overlay_->hwnd(), kHotkeyCapture);
 }
 
+bool AppController::is_valid_external_window(HWND hwnd, bool require_app_window) const {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (hwnd == GetShellWindow()) return false;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+
+    if (dock_ && dock_->is_hwnd_docked(hwnd)) return false;
+
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_NOACTIVATE) != 0) return false;
+    if ((ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) return false;
+    if (require_app_window && (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0) {
+        return false;
+    }
+
+    wchar_t cls[128]{};
+    if (GetClassNameW(hwnd, cls, 128) > 0) {
+        static const wchar_t* const kIgnoredClasses[] = {
+            L"Progman",
+            L"WorkerW",
+            L"Shell_TrayWnd",
+            L"Shell_SecondaryTrayWnd",
+            L"NotifyIconOverflowWindow",
+            L"TopLevelWindowForOverflowXamlIsland",
+            L"XamlExplorerHostIslandWindow",
+            L"TaskListThumbnailWnd",
+            L"Windows.UI.Core.CoreWindow",
+            L"MultitaskingViewFrame",
+            L"#32768"
+        };
+        for (const wchar_t* c : kIgnoredClasses) {
+            if (_wcsicmp(cls, c) == 0) return false;
+        }
+    }
+
+    int cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+
+    if (require_app_window) {
+        if (!IsWindowEnabled(hwnd)) return false;
+        RECT rc{};
+        if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 64 || (rc.bottom - rc.top) < 48) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void AppController::remember_external_foreground(HWND hwnd) {
+    if (!is_valid_external_window(hwnd)) return;
+    last_external_fg_hwnd_ = hwnd;
+    HWND owner = GetAncestor(hwnd, GA_ROOTOWNER);
+    last_external_fg_owner_ = (owner && owner != hwnd && is_valid_external_window(owner)) ? owner : nullptr;
+}
+
+HWND AppController::find_fallback_external_window() const {
+    for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (is_valid_external_window(h, true)) {
+            return h;
+        }
+    }
+    return nullptr;
+}
+
+HWND AppController::resolve_restore_foreground_target() const {
+    HWND cur_fg = GetForegroundWindow();
+    if (is_valid_external_window(cur_fg)) {
+        return cur_fg;
+    }
+
+    auto resolve_candidate = [this](HWND cand) -> HWND {
+        if (!cand || !IsWindow(cand)) return nullptr;
+        HWND popup = GetLastActivePopup(cand);
+        if (popup && popup != cand && is_valid_external_window(popup)) {
+            return popup;
+        }
+        return is_valid_external_window(cand) ? cand : nullptr;
+    };
+
+    if (HWND h = resolve_candidate(last_external_fg_hwnd_)) return h;
+    if (HWND h = resolve_candidate(last_external_fg_owner_)) return h;
+    return find_fallback_external_window();
+}
+
+void AppController::restore_foreground_window(HWND target) {
+    if (!target || !IsWindow(target)) return;
+
+    auto is_same_window_tree = [](HWND a, HWND b) -> bool {
+        if (!a || !b) return false;
+        if (a == b) return true;
+        HWND ra = GetAncestor(a, GA_ROOTOWNER);
+        HWND rb = GetAncestor(b, GA_ROOTOWNER);
+        return ra && ra == rb;
+    };
+
+    if (is_same_window_tree(GetForegroundWindow(), target)) return;
+
+    // Attempt 1: Direct transfer (succeeds when Overgrid is foreground or handling WM_HOTKEY)
+    if (SetForegroundWindow(target) && is_same_window_tree(GetForegroundWindow(), target)) {
+        return;
+    }
+
+    // Attempt 2: Briefly attach thread input queues when a docked window in another process
+    // currently holds foreground and Windows' foreground lock rejected Attempt 1.
+    HWND cur_fg = GetForegroundWindow();
+    DWORD cur_tid = GetCurrentThreadId();
+    DWORD fg_tid = (cur_fg && IsWindow(cur_fg) && !IsHungAppWindow(cur_fg))
+        ? GetWindowThreadProcessId(cur_fg, nullptr)
+        : 0;
+    DWORD target_tid = !IsHungAppWindow(target)
+        ? GetWindowThreadProcessId(target, nullptr)
+        : 0;
+
+    bool attached_fg = false;
+    bool attached_target = false;
+    if (fg_tid != 0 && fg_tid != cur_tid) {
+        attached_fg = AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE;
+    }
+    if (target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid) {
+        attached_target = AttachThreadInput(cur_tid, target_tid, TRUE) != FALSE;
+    }
+
+    BringWindowToTop(target);
+    SetForegroundWindow(target);
+
+    if (attached_target) AttachThreadInput(cur_tid, target_tid, FALSE);
+    if (attached_fg) AttachThreadInput(cur_tid, fg_tid, FALSE);
+}
+
 void AppController::set_overlay_open(bool open, bool immediate) {
     if (hooks_.has_subscribers(OVERGRID_HOOK_OVERLAY_TOGGLING)) {
         OvergridOverlayToggleCtx ctx{ open ? 1 : 0, cfg_.hidden_opacity, 0 };
@@ -586,9 +725,33 @@ void AppController::set_overlay_open(bool open, bool immediate) {
         cfg_.hidden_opacity = std::clamp(ctx.hidden_opacity, 0, 100);
     }
 
+    bool was_open = is_open_;
+    if (open && !was_open) {
+        remember_external_foreground(GetForegroundWindow());
+    }
+
+    HWND restore_target = nullptr;
+    if (!open && was_open) {
+        restore_target = resolve_restore_foreground_target();
+        if (!restore_target) {
+            HWND cur_fg = GetForegroundWindow();
+            DWORD fg_pid = 0;
+            if (cur_fg) GetWindowThreadProcessId(cur_fg, &fg_pid);
+            bool fg_is_overlay_or_docked = cur_fg && (fg_pid == GetCurrentProcessId() || (dock_ && dock_->is_hwnd_docked(cur_fg)));
+            if (fg_is_overlay_or_docked) {
+                restore_target = GetShellWindow();
+            }
+        }
+    }
+
     is_open_ = open;
     input_hook_->set_active(open);
     if (!open) {
+        if (restore_target) {
+            // Transfer foreground BEFORE hiding Overgrid's own windows so Windows grants
+            // foreground activation cleanly while Overgrid is still the foreground process.
+            restore_foreground_window(restore_target);
+        }
         if (bubble_) bubble_->close_bubble(true);
         if (picker_) picker_->close_picker(true);
         if (plugin_mgr_ui_) plugin_mgr_ui_->close_dialog();
@@ -602,6 +765,13 @@ void AppController::set_overlay_open(bool open, bool immediate) {
 
     sync_all_windows(true);
     update_animation_timer_state();
+
+    if (!open && was_open && restore_target) {
+        HWND cur_fg = GetForegroundWindow();
+        if (cur_fg != restore_target && !is_valid_external_window(cur_fg)) {
+            restore_foreground_window(restore_target);
+        }
+    }
 }
 
 void AppController::toggle_overlay() {

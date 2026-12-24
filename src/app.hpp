@@ -55,6 +55,12 @@ private:
     void capture_focused_window();
     void show_notification(const std::string& title, const std::string& msg, const std::string& icon = "ℹ");
 
+    bool is_valid_external_window(HWND hwnd, bool require_app_window = false) const;
+    void remember_external_foreground(HWND hwnd);
+    HWND find_fallback_external_window() const;
+    HWND resolve_restore_foreground_target() const;
+    void restore_foreground_window(HWND target);
+
     void apply_monitor_bounds();
     void sync_all_windows(bool force = false, bool interactive = false);
     void sync_widget_windows(bool interactive = false);
@@ -143,6 +149,8 @@ private:
     bool hover_move_pending_ = false;
     bool hover_move_posted_ = false;
     double suppress_fg_z_bump_until_ = 0.0;
+    HWND last_external_fg_hwnd_ = nullptr;
+    HWND last_external_fg_owner_ = nullptr;
 
     // Reusable maps for sync_all_windows() (avoids per-frame hash-table allocations during resize/drag)
     std::unordered_map<std::string, RECT> sync_rects_;
