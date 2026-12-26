@@ -1,4 +1,5 @@
 #include "plugins/hook_pipeline.hpp"
+#include "core/crash_guard.hpp"
 #include <windows.h>
 #include <algorithm>
 
@@ -58,7 +59,12 @@ void HookPipeline::invoke(OvergridHookKind kind, void* ctx_struct) {
     std::vector<std::string> tripped;
 
     for (const auto& entry : snapshot) {
-        if (!invoke_seh_safe(entry.fn, ctx_struct, entry.user_data)) {
+        bool ok = true;
+        {
+            crash_guard::PluginCallScope scope(entry.plugin_id.c_str());
+            ok = invoke_seh_safe(entry.fn, ctx_struct, entry.user_data);
+        }
+        if (!ok) {
             for (auto& live : hooks_[idx]) {
                 if (live.plugin_id == entry.plugin_id && live.fn == entry.fn) {
                     live.fault_count++;

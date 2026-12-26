@@ -1,26 +1,69 @@
 #include "ui/dock_bar_window.hpp"
+#include "core/crash_guard.hpp"
+#include "core/version.hpp"
 #include "render/ui_draw.hpp"
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace overgrid {
 
 namespace {
 constexpr const wchar_t* kEdgeTriggerClass = L"OvergridNativeEdgeTrigger";
 
-void call_dock_icon_seh(OvergridDockIconRenderFn fn, float w, float h, int act, int hov,
-                        const OvergridDrawApi* api, void* ud) {
-    __try { fn(w, h, act, hov, api, ud); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+bool call_dock_icon_seh(OvergridDockIconRenderFn fn, float w, float h, int act, int hov,
+                        const OvergridDrawApi* api, void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(w, h, act, hov, api, ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
 }
 
-void call_dock_drawer_seh(OvergridDockDrawerRenderFn fn, float w, float h,
-                          const OvergridDrawApi* api, void* ud) {
-    __try { fn(w, h, api, ud); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+bool call_dock_drawer_seh(OvergridDockDrawerRenderFn fn, float w, float h,
+                          const OvergridDrawApi* api, void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(w, h, api, ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
 }
 
-int call_dock_click_seh(OvergridDockDrawerClickFn fn, float lx, float ly, float w, float h, void* ud) {
-    __try { return fn(lx, ly, w, h, ud); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+bool call_dock_click_seh(OvergridDockDrawerClickFn fn, float lx, float ly, float w, float h,
+                         void* ud, int* ret_out, DWORD* exc_code_out) {
+    __try {
+        int r = fn(lx, ly, w, h, ud);
+        if (ret_out) *ret_out = r;
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+bool call_simple_action_seh(OvergridSimpleActionFn fn, void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+std::string format_dock_seh_reason(const char* what, DWORD code) {
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "Сбой в %s (0x%08lX)", what, static_cast<unsigned long>(code));
+    return buf;
 }
 
 std::string vk_to_key_name(uint32_t vk) {
@@ -377,7 +420,7 @@ float DockBarWindow::settings_drawer_height() const {
     switch (settings_page_) {
         case SettingsPage::Main:       return 320.0f;
         case SettingsPage::Hotkeys:    return 396.0f;
-        case SettingsPage::Toggles:    return 216.0f;
+        case SettingsPage::Toggles:    return 262.0f;
         case SettingsPage::Appearance: return 296.0f;
     }
     return 320.0f;
@@ -664,6 +707,7 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
         // Plugin-integrated DockBar tabs (first-class buttons right alongside Settings & Plugins!)
         plugin_draw_cache_.ensure_valid(gpu_.device_generation());
+        std::vector<std::pair<std::string, DWORD>> faulted_icon_plugins;
         for (const auto& ptab : plugins_.dock_tabs()) {
             RectF r{ x, cy - 18.0f, 40.0f, 36.0f };
             bool is_act = (active_tab_ == DockTab::PluginTab && active_plugin_tab_id_ == ptab.full_id);
@@ -673,7 +717,13 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 PluginDrawBridge ibridge{ dc, &gpu_, &theme_, &plugin_draw_cache_, r.x, r.y, false };
                 OvergridDrawApi iapi = ibridge.build_api(is_hov ? (mouse_dip_.x - r.x) : -10000.0f,
                                                          is_hov ? (mouse_dip_.y - r.y) : -10000.0f, now_seconds());
-                call_dock_icon_seh(ptab.on_render_icon, r.w, r.h, is_act ? 1 : 0, is_hov ? 1 : 0, &iapi, ptab.user_data);
+                DWORD exc_code = 0;
+                bool ok = true;
+                {
+                    crash_guard::PluginCallScope scope(ptab.plugin_id.c_str());
+                    ok = call_dock_icon_seh(ptab.on_render_icon, r.w, r.h, is_act ? 1 : 0, is_hov ? 1 : 0, &iapi, ptab.user_data, &exc_code);
+                }
+                if (!ok) faulted_icon_plugins.emplace_back(ptab.plugin_id, exc_code);
                 if (ibridge.anim_requested) plugin_drawer_anim_requested_ = true;
             }
             std::string tid = ptab.full_id;
@@ -682,6 +732,9 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 else start_drawer_anim(DockTab::PluginTab, false, tid);
             }, "ptab_" + tid });
             x += 45.0f;
+        }
+        for (const auto& [fpid, fcode] : faulted_icon_plugins) {
+            plugins_.report_runtime_fault(fpid, format_dock_seh_reason("отрисовке иконки панели", fcode));
         }
 
         // Divider
@@ -698,7 +751,18 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
             if (badge.on_click) {
                 auto fn = badge.on_click;
                 auto ud = badge.user_data;
-                click_regions_.push_back({ pr, [fn, ud] { fn(ud); }, "pbadge" });
+                std::string bpid = badge.plugin_id;
+                click_regions_.push_back({ pr, [this, fn, ud, bpid] {
+                    DWORD exc_code = 0;
+                    bool ok = true;
+                    {
+                        crash_guard::PluginCallScope scope(bpid.c_str());
+                        ok = call_simple_action_seh(fn, ud, &exc_code);
+                    }
+                    if (!ok) {
+                        plugins_.report_runtime_fault(bpid, format_dock_seh_reason("клике по бейджу панели", exc_code));
+                    }
+                }, "pbadge" });
             }
             x += 62.0f;
         }
@@ -729,6 +793,7 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
         vbtn(ui_draw::IconId::Settings, active_tab_ == DockTab::Settings, false, [this] { start_drawer_anim(active_tab_ == DockTab::Settings ? DockTab::None : DockTab::Settings, false); });
         vbtn(ui_draw::IconId::Plugins, active_tab_ == DockTab::Plugins, false, [this] { start_drawer_anim(active_tab_ == DockTab::Plugins ? DockTab::None : DockTab::Plugins, false); });
         plugin_draw_cache_.ensure_valid(gpu_.device_generation());
+        std::vector<std::pair<std::string, DWORD>> faulted_vicon_plugins;
         for (const auto& ptab : plugins_.dock_tabs()) {
             RectF r{ cx - 18.0f, y, 36.0f, 36.0f };
             bool is_act = (active_tab_ == DockTab::PluginTab && active_plugin_tab_id_ == ptab.full_id);
@@ -738,7 +803,13 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 PluginDrawBridge ibridge{ dc, &gpu_, &theme_, &plugin_draw_cache_, r.x, r.y, false };
                 OvergridDrawApi iapi = ibridge.build_api(is_hov ? (mouse_dip_.x - r.x) : -10000.0f,
                                                          is_hov ? (mouse_dip_.y - r.y) : -10000.0f, now_seconds());
-                call_dock_icon_seh(ptab.on_render_icon, r.w, r.h, is_act ? 1 : 0, is_hov ? 1 : 0, &iapi, ptab.user_data);
+                DWORD exc_code = 0;
+                bool ok = true;
+                {
+                    crash_guard::PluginCallScope scope(ptab.plugin_id.c_str());
+                    ok = call_dock_icon_seh(ptab.on_render_icon, r.w, r.h, is_act ? 1 : 0, is_hov ? 1 : 0, &iapi, ptab.user_data, &exc_code);
+                }
+                if (!ok) faulted_vicon_plugins.emplace_back(ptab.plugin_id, exc_code);
                 if (ibridge.anim_requested) plugin_drawer_anim_requested_ = true;
             }
             std::string tid = ptab.full_id;
@@ -747,6 +818,9 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 else start_drawer_anim(DockTab::PluginTab, false, tid);
             }, "ptab_" + tid });
             y += 42.0f;
+        }
+        for (const auto& [fpid, fcode] : faulted_vicon_plugins) {
+            plugins_.report_runtime_fault(fpid, format_dock_seh_reason("отрисовке иконки панели", fcode));
         }
         ui_draw::fill_rounded_rect(dc, { cx - 12.0f, y + 2.0f, 24.0f, 1.5f }, 0.75f, theme_.border_subtle);
         y += 12.0f;
@@ -1084,10 +1158,10 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 ui_draw::draw_text(dc, gpu_, status_hint_, { px, drawer_r.bottom() - 22.0f, pw, 18.0f }, 11.0f, theme_.warning);
             }
         } else if (settings_page_ == SettingsPage::Toggles) {
-            draw_subpage_header("Переключатели", "Режимы поведения кнопок ячейки и активного экрана.");
+            draw_subpage_header("Переключатели", "Кнопки ячейки, активный экран и автообновление с GitHub.");
 
             // Card container
-            RectF card_r{ px, py, pw, 118.0f };
+            RectF card_r{ px, py, pw, 164.0f };
             ui_draw::fill_rounded_rect(dc, card_r, 10.0f, theme_.surface_card);
             ui_draw::stroke_rounded_rect(dc, card_r, 10.0f, 1.0f, theme_.border_subtle);
 
@@ -1119,6 +1193,22 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                     [this, count = static_cast<int>(mons.size())] {
                         if (count > 1 && cb_.on_monitor_changed) cb_.on_monitor_changed((cfg_.monitor_index + 1) % count);
                     }, 8.0f, 11.5f);
+
+            cy += 44.0f;
+            ui_draw::fill_rounded_rect(dc, { px + 1.0f, cy, pw - 2.0f, 1.0f }, 0.0f, theme_.border_subtle.with_alpha(0.55f));
+            cy += 14.0f;
+
+            // Row 3: GitHub Auto-Update
+            ui_draw::draw_text(dc, gpu_, "Автообновление:", { cx, cy, 136.0f, 30.0f }, 12.5f, theme_.text_primary, FontStyleKey::SemiBold);
+            add_btn({ cx + 140.0f, cy, 74.0f, 30.0f }, "Вкл", nullptr, cfg_.auto_update, false,
+                    [this] { if (!cfg_.auto_update && cb_.on_toggle_auto_update) cb_.on_toggle_auto_update(true); }, 8.0f, 11.5f);
+            add_btn({ cx + 222.0f, cy, 74.0f, 30.0f }, "Выкл", nullptr, !cfg_.auto_update, false,
+                    [this] { if (cfg_.auto_update && cb_.on_toggle_auto_update) cb_.on_toggle_auto_update(false); }, 8.0f, 11.5f);
+            add_btn({ cx + 304.0f, cy, 142.0f, 30.0f }, "Проверить сейчас", nullptr, false, false,
+                    [this] { if (cb_.on_check_updates_now) cb_.on_check_updates_now(); }, 8.0f, 11.5f);
+            ui_draw::draw_text(dc, gpu_, std::string("v") + kAppVersion,
+                               { cx + 452.0f, cy, pw - 480.0f, 30.0f }, 11.5f, theme_.text_muted,
+                               FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_TRAILING);
         } else if (settings_page_ == SettingsPage::Appearance) {
             draw_subpage_header("Внешний вид", "Перенос ячейки, уведомления, фон и расположение панели.");
 
@@ -1204,8 +1294,19 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
             float lx = (mouse_dip_.x > -5000.0f) ? (mouse_dip_.x - content_r.x) : -10000.0f;
             float ly = (mouse_dip_.y > -5000.0f) ? (mouse_dip_.y - content_r.y) : -10000.0f;
             OvergridDrawApi dapi = dbridge.build_api(lx, ly, now_seconds());
-            call_dock_drawer_seh(pt->on_render_drawer, content_r.w, content_r.h, &dapi, pt->user_data);
-            if (dbridge.anim_requested) plugin_drawer_anim_requested_ = true;
+            std::string fault_pid = pt->plugin_id;
+            DWORD exc_code = 0;
+            bool ok = true;
+            {
+                crash_guard::PluginCallScope scope(fault_pid.c_str());
+                ok = call_dock_drawer_seh(pt->on_render_drawer, content_r.w, content_r.h, &dapi, pt->user_data, &exc_code);
+            }
+            if (!ok) {
+                close_drawer();
+                plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("отрисовке вкладки панели", exc_code));
+            } else if (dbridge.anim_requested) {
+                plugin_drawer_anim_requested_ = true;
+            }
         }
     }
 
@@ -1385,10 +1486,24 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             // Forward clicks inside an open plugin drawer tab
             if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
                 if (const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_); pt && pt->on_click_drawer) {
-                    if (call_dock_click_seh(pt->on_click_drawer,
-                                            mouse_dip_.x - plugin_drawer_rect_.x,
-                                            mouse_dip_.y - plugin_drawer_rect_.y,
-                                            plugin_drawer_rect_.w, plugin_drawer_rect_.h, pt->user_data)) {
+                    std::string fault_pid = pt->plugin_id;
+                    int clicked = 0;
+                    DWORD exc_code = 0;
+                    bool ok = true;
+                    {
+                        crash_guard::PluginCallScope scope(fault_pid.c_str());
+                        ok = call_dock_click_seh(pt->on_click_drawer,
+                                                 mouse_dip_.x - plugin_drawer_rect_.x,
+                                                 mouse_dip_.y - plugin_drawer_rect_.y,
+                                                 plugin_drawer_rect_.w, plugin_drawer_rect_.h,
+                                                 pt->user_data, &clicked, &exc_code);
+                    }
+                    if (!ok) {
+                        close_drawer();
+                        plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("клике во вкладке панели", exc_code));
+                        return 0;
+                    }
+                    if (clicked) {
                         invalidate();
                         return 0;
                     }

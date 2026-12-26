@@ -1,18 +1,44 @@
 #include "ui/widget_tile_window.hpp"
+#include "core/crash_guard.hpp"
 #include "render/ui_draw.hpp"
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace overgrid {
 
 namespace {
 
-void call_widget_render_seh(OvergridWidgetRenderFn fn, const char* id, float w, float h,
-                            const OvergridDrawApi* api, void* ud) {
+bool call_widget_render_seh(OvergridWidgetRenderFn fn, const char* id, float w, float h,
+                            const OvergridDrawApi* api, void* ud, DWORD* exc_code_out) {
     __try {
         fn(id, w, h, api, ud);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+bool call_widget_click_seh(OvergridWidgetClickFn fn, const char* id, float lx, float ly,
+                           float w, float h, void* ud, int* ret_out, DWORD* exc_code_out) {
+    __try {
+        int r = fn(id, lx, ly, w, h, ud);
+        if (ret_out) *ret_out = r;
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+std::string format_cb_seh_reason(const char* what, DWORD code) {
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "Сбой в %s (0x%08lX)", what, static_cast<unsigned long>(code));
+    return buf;
 }
 
 } // namespace
@@ -148,8 +174,19 @@ void WidgetTileWindow::render_plugin_widget(ID2D1DeviceContext* dc, const TileIt
     OvergridDrawApi api = bridge.build_api(lx, ly, now_seconds());
 
     dc->PushAxisAlignedClip(r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    call_widget_render_seh(w->on_render, tile.id.c_str(), r.w, r.h, &api, w->user_data);
+    DWORD exc_code = 0;
+    std::string pid = w->plugin_id;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(pid.c_str());
+        ok = call_widget_render_seh(w->on_render, tile.id.c_str(), r.w, r.h, &api, w->user_data, &exc_code);
+    }
     dc->PopAxisAlignedClip();
+
+    if (!ok) {
+        plugins_.report_runtime_fault(pid, format_cb_seh_reason("отрисовке виджета", exc_code));
+        return;
+    }
 
     bool prev = plugin_anim_requested_;
     plugin_anim_requested_ = bridge.anim_requested;
@@ -286,7 +323,19 @@ LRESULT WidgetTileWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam,
                     }
                 } else if (tile->kind == TileKind::PluginWidget) {
                     if (const auto* pw = plugins_.find_widget(tile->plugin_widget_type_id); pw && pw->on_click) {
-                        if (pw->on_click(tile->id.c_str(), mouse_dip_.x - r.x, mouse_dip_.y - r.y, r.w, r.h, pw->user_data)) {
+                        std::string pid = pw->plugin_id;
+                        int handled_click = 0;
+                        DWORD exc_code = 0;
+                        bool ok = true;
+                        {
+                            crash_guard::PluginCallScope scope(pid.c_str());
+                            ok = call_widget_click_seh(pw->on_click, tile->id.c_str(),
+                                                       mouse_dip_.x - r.x, mouse_dip_.y - r.y,
+                                                       r.w, r.h, pw->user_data, &handled_click, &exc_code);
+                        }
+                        if (!ok) {
+                            plugins_.report_runtime_fault(pid, format_cb_seh_reason("клике по виджету", exc_code));
+                        } else if (handled_click) {
                             invalidate();
                         }
                     }

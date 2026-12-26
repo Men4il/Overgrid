@@ -144,6 +144,7 @@ JsonValue config_to_json(const OverlayConfig& c) {
     obj["NotificationMode"] = c.notification_mode == NotificationDisplayMode::OverlayOnly ? "OverlayOnly" : "Always";
     obj["ShowBackdropDots"] = c.show_backdrop_dots;
     obj["SyncWindowDuringDrag"] = c.sync_window_during_drag;
+    obj["AutoUpdate"] = c.auto_update;
     const char* controls_mode_str = "AltHovered";
     if (c.tile_controls_mode == TileControlsDisplayMode::AltAll) controls_mode_str = "AltAll";
     else if (c.tile_controls_mode == TileControlsDisplayMode::Always) controls_mode_str = "Always";
@@ -247,6 +248,7 @@ OverlayConfig ConfigStore::load() {
                     }
                     if (auto* p = root.find_ci("ShowBackdropDots")) cfg.show_backdrop_dots = p->as_bool(true);
                     if (auto* p = root.find_ci("SyncWindowDuringDrag")) cfg.sync_window_during_drag = p->as_bool(true);
+                    if (auto* p = root.find_ci("AutoUpdate")) cfg.auto_update = p->as_bool(true);
                     if (auto* p = root.find_ci("TileControlsMode")) {
                         if (p->is_string()) {
                             std::string mode_s = to_lower_ascii(p->as_string());

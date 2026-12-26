@@ -1,7 +1,11 @@
 #include "app.hpp"
+#include "core/crash_guard.hpp"
+#include "core/updater.hpp"
 #include <windows.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -10,35 +14,57 @@ constexpr const wchar_t* kActivateEventName   = L"Local\\GridOverlay_ActivateExi
 
 overgrid::AppController* g_app = nullptr;
 
-LONG WINAPI crash_guard_filter(EXCEPTION_POINTERS*) {
-    // Guarantee every docked user window is restored to its original rect/style on any crash!
+LONG WINAPI crash_guard_filter(EXCEPTION_POINTERS* ep) {
+    // 1. Record exact crash cause (plugin attribution via module, stack unwind, scope, breadcrumb)
+    overgrid::crash_guard::handle_unhandled_exception(ep);
+    // 2. Guarantee every docked user window is restored to its original rect/style on any crash!
     if (g_app) {
-        g_app->shutdown_cleanly();
+        g_app->shutdown_cleanly(true);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-bool has_safe_mode_flag() {
-    if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) return true;
+struct StartupArgs {
+    bool safe_mode = false;
+    DWORD wait_pid = 0;
+    std::string updated_from;
+    std::wstring cleanup_dir;
+};
+
+StartupArgs parse_startup_args() {
+    StartupArgs out;
+    if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) out.safe_mode = true;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    bool found = false;
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             if (_wcsicmp(argv[i], L"--safe-mode") == 0) {
-                found = true;
-                break;
+                out.safe_mode = true;
+            } else if (_wcsicmp(argv[i], L"--wait-pid") == 0 && i + 1 < argc) {
+                out.wait_pid = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
+            } else if (_wcsicmp(argv[i], L"--updated-from") == 0 && i + 1 < argc) {
+                out.updated_from = overgrid::wide_to_utf8(argv[++i]);
+            } else if (_wcsicmp(argv[i], L"--cleanup-dir") == 0 && i + 1 < argc) {
+                out.cleanup_dir = argv[++i];
             }
         }
         LocalFree(argv);
     }
-    return found;
+    return out;
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    StartupArgs args = parse_startup_args();
+    if (args.wait_pid != 0) {
+        overgrid::AutoUpdater::wait_for_previous_pid(args.wait_pid);
+    }
+    if (args.wait_pid != 0 || !args.cleanup_dir.empty() || !args.updated_from.empty()) {
+        overgrid::AutoUpdater::cleanup_after_update(args.cleanup_dir);
+    }
 
     // Single-instance check matching v2.5 Mutex & Event names
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
@@ -55,16 +81,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     HANDLE activate_event = CreateEventW(nullptr, FALSE, FALSE, kActivateEventName);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
+    overgrid::crash_guard::initialize();
     SetUnhandledExceptionFilter(&crash_guard_filter);
 
     int exit_code = 0;
+    overgrid::UpdateRelaunchPlan relaunch;
     {
-        overgrid::AppController app(hInstance, has_safe_mode_flag(), activate_event);
+        overgrid::AppController app(hInstance, args.safe_mode, activate_event, args.updated_from);
         g_app = &app;
         if (app.initialize()) {
             exit_code = app.run_message_loop();
         }
-        app.shutdown_cleanly();
+        relaunch = app.update_relaunch_plan();
+        app.shutdown_cleanly(false);
         g_app = nullptr;
     }
 
@@ -73,6 +102,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (mutex) {
         ReleaseMutex(mutex);
         CloseHandle(mutex);
+    }
+
+    if (relaunch.active && !relaunch.exe_path.empty()) {
+        overgrid::AutoUpdater::launch_updated_instance(
+            relaunch.exe_path, GetCurrentProcessId(), relaunch.old_version, relaunch.cleanup_dir);
     }
     return exit_code;
 }

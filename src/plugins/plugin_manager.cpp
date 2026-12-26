@@ -1,5 +1,6 @@
 #include "plugins/plugin_manager.hpp"
 #include "core/config_store.hpp"
+#include "core/crash_guard.hpp"
 #include "core/json.hpp"
 #include "core/zip_util.hpp"
 #include <algorithm>
@@ -53,6 +54,16 @@ int call_plugin_init_seh(OvergridPluginInitFn fn, const OvergridHostApi* api, Pl
         return fn(api);
     } __except (capture_plugin_init_seh(GetExceptionInformation(), info)) {
         return -999;
+    }
+}
+
+HMODULE load_library_seh(const wchar_t* path, PluginInitSehInfo* info, bool* seh_crashed) {
+    if (seh_crashed) *seh_crashed = false;
+    __try {
+        return LoadLibraryW(path);
+    } __except (capture_plugin_init_seh(GetExceptionInformation(), info)) {
+        if (seh_crashed) *seh_crashed = true;
+        return nullptr;
     }
 }
 
@@ -156,25 +167,23 @@ bool parse_manifest(const fs::path& path, PluginManifest& m) {
 PluginManager::PluginManager(bool safe_mode, ThemePalette& theme, HookPipeline& hooks, HostCallbacks cb)
     : safe_mode_(safe_mode), theme_(theme), hooks_(hooks), cb_(std::move(cb)) {
     hooks_.set_fault_handler([this](const std::string& pid, const std::string& reason) {
-        for (auto& rec : plugins_) {
-            if (rec.manifest.id == pid) {
-                rec.status = PluginStatus::Faulted;
-                rec.error_message = reason;
-                break;
-            }
-        }
-        disable_plugin(pid);
-        if (cb_.show_notification) cb_.show_notification("Сбой плагина", pid + ": " + reason, "⚠");
+        report_runtime_fault(pid, reason);
     });
 }
 
 PluginManager::~PluginManager() {
     for (auto& rec : plugins_) {
         if (rec.status == PluginStatus::Active) {
-            if (rec.shutdown_fn) {
-                call_plugin_shutdown_seh(rec.shutdown_fn);
+            crash_guard::begin_plugin_unload(rec.manifest.id, rec.manifest.name);
+            {
+                crash_guard::PluginCallScope scope(rec.manifest.id.c_str(), rec.manifest.name.c_str());
+                if (rec.shutdown_fn) {
+                    call_plugin_shutdown_seh(rec.shutdown_fn);
+                }
+                if (rec.module_handle) FreeLibrary(rec.module_handle);
             }
-            if (rec.module_handle) FreeLibrary(rec.module_handle);
+            crash_guard::unregister_plugin_module(rec.manifest.id);
+            crash_guard::end_plugin_unload();
             rec.module_handle = nullptr;
             rec.shutdown_fn = nullptr;
         }
@@ -311,6 +320,11 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
 
     bool loaded_something = false;
 
+    crash_guard::begin_plugin_load(target->manifest.id, target->manifest.name);
+    struct LoadBreadcrumbGuard {
+        ~LoadBreadcrumbGuard() { crash_guard::end_plugin_load(); }
+    } load_guard;
+
     if (!target->manifest.theme_file.empty()) {
         fs::path theme_path = fs::path(target->directory) / utf8_to_wide(target->manifest.theme_file);
         if (fs::exists(theme_path) && load_theme_json(plugin_id, theme_path.wstring())) {
@@ -320,23 +334,39 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
 
     if (!target->manifest.native_dll.empty()) {
         fs::path dll_path = fs::path(target->directory) / utf8_to_wide(target->manifest.native_dll);
-        HMODULE mod = LoadLibraryW(dll_path.c_str());
+        PluginInitSehInfo load_seh{};
+        bool dllmain_crashed = false;
+        HMODULE mod = nullptr;
+        {
+            crash_guard::PluginCallScope scope(target->manifest.id.c_str(), target->manifest.name.c_str());
+            mod = load_library_seh(dll_path.c_str(), &load_seh, &dllmain_crashed);
+        }
         if (!mod) {
-            DWORD win_err = GetLastError();
             target->status = PluginStatus::Faulted;
-            target->error_message = "Не удалось загрузить DLL: " + target->manifest.native_dll +
-                                    " (Win32 код " + std::to_string(win_err) + ")";
+            if (dllmain_crashed && load_seh.exception_code != 0) {
+                target->error_message = format_plugin_seh_error(load_seh, nullptr, target->manifest.native_dll);
+            } else {
+                DWORD win_err = GetLastError();
+                target->error_message = "Не удалось загрузить DLL: " + target->manifest.native_dll +
+                                        " (Win32 код " + std::to_string(win_err) + ")";
+            }
+            api_log_error(this, target->manifest.id.c_str(), target->error_message.c_str());
             if (error_out) *error_out = target->error_message;
+            if (cb_.on_state_changed) cb_.on_state_changed();
             return false;
         }
+
+        crash_guard::register_plugin_module(target->manifest.id, target->manifest.name, mod, target->directory);
 
         auto init_fn = reinterpret_cast<OvergridPluginInitFn>(GetProcAddress(mod, "overgrid_plugin_init"));
         auto shut_fn = reinterpret_cast<OvergridPluginShutdownFn>(GetProcAddress(mod, "overgrid_plugin_shutdown"));
         if (!init_fn) {
+            crash_guard::unregister_plugin_module(target->manifest.id);
             FreeLibrary(mod);
             target->status = PluginStatus::Faulted;
             target->error_message = "DLL не экспортирует overgrid_plugin_init";
             if (error_out) *error_out = target->error_message;
+            if (cb_.on_state_changed) cb_.on_state_changed();
             return false;
         }
 
@@ -364,7 +394,11 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
         api.register_dock_tab = &PluginManager::api_register_dock_tab;
 
         PluginInitSehInfo seh_info{};
-        int rc = call_plugin_init_seh(init_fn, &api, &seh_info);
+        int rc = 0;
+        {
+            crash_guard::PluginCallScope scope(target->manifest.id.c_str(), target->manifest.name.c_str());
+            rc = call_plugin_init_seh(init_fn, &api, &seh_info);
+        }
 
         if (rc != 0) {
             std::string err_msg;
@@ -375,10 +409,12 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
             }
             api_log_error(this, target->manifest.id.c_str(), err_msg.c_str());
             cleanup_plugin_registrations(plugin_id);
+            crash_guard::unregister_plugin_module(target->manifest.id);
             FreeLibrary(mod);
             target->status = PluginStatus::Faulted;
             target->error_message = std::move(err_msg);
             if (error_out) *error_out = target->error_message;
+            if (cb_.on_state_changed) cb_.on_state_changed();
             return false;
         }
 
@@ -414,20 +450,59 @@ void PluginManager::cleanup_plugin_registrations(const std::string& plugin_id) {
 void PluginManager::disable_plugin(const std::string& plugin_id) {
     for (auto& rec : plugins_) {
         if (rec.manifest.id != plugin_id) continue;
-        if (rec.shutdown_fn) {
-            call_plugin_shutdown_seh(rec.shutdown_fn);
-            rec.shutdown_fn = nullptr;
+        bool had_native = (rec.shutdown_fn != nullptr || rec.module_handle != nullptr);
+        if (had_native) {
+            crash_guard::begin_plugin_unload(rec.manifest.id, rec.manifest.name);
         }
-        cleanup_plugin_registrations(plugin_id);
-        if (rec.module_handle) {
-            FreeLibrary(rec.module_handle);
-            rec.module_handle = nullptr;
+        {
+            crash_guard::PluginCallScope scope(rec.manifest.id.c_str(), rec.manifest.name.c_str());
+            if (rec.shutdown_fn) {
+                call_plugin_shutdown_seh(rec.shutdown_fn);
+                rec.shutdown_fn = nullptr;
+            }
+            cleanup_plugin_registrations(plugin_id);
+            if (rec.module_handle) {
+                FreeLibrary(rec.module_handle);
+                rec.module_handle = nullptr;
+            }
+        }
+        crash_guard::unregister_plugin_module(rec.manifest.id);
+        if (had_native) {
+            crash_guard::end_plugin_unload();
         }
         if (rec.status == PluginStatus::Active) rec.status = PluginStatus::Disabled;
         break;
     }
     if (cb_.on_state_changed) cb_.on_state_changed();
     if (cb_.on_ui_refresh) cb_.on_ui_refresh();
+}
+
+void PluginManager::mark_plugin_faulted(const std::string& plugin_id, const std::string& reason) {
+    for (auto& rec : plugins_) {
+        if (rec.manifest.id == plugin_id) {
+            rec.status = PluginStatus::Faulted;
+            rec.error_message = reason;
+            break;
+        }
+    }
+    if (cb_.on_ui_refresh) cb_.on_ui_refresh();
+}
+
+void PluginManager::report_runtime_fault(const std::string& plugin_id, const std::string& reason) {
+    std::string display_name = plugin_id;
+    for (auto& rec : plugins_) {
+        if (rec.manifest.id == plugin_id) {
+            display_name = rec.manifest.name.empty() ? plugin_id : rec.manifest.name;
+            rec.status = PluginStatus::Faulted;
+            rec.error_message = reason;
+            break;
+        }
+    }
+    api_log_error(this, plugin_id.c_str(), reason.c_str());
+    disable_plugin(plugin_id);
+    if (cb_.show_notification) {
+        cb_.show_notification("Сбой плагина — отключён", display_name + ": " + reason, "⚠");
+    }
 }
 
 void PluginManager::move_priority(const std::string& plugin_id, int delta) {

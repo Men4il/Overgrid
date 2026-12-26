@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OvergridNative VERSION 3.0.5 LANGUAGES CXX RC)
+project(OvergridNative VERSION 3.0.6 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,6 +27,8 @@ add_executable(GridOverlay WIN32
     src/core/json.cpp
     src/core/models.cpp
     src/core/config_store.cpp
+    src/core/crash_guard.cpp
+    src/core/updater.cpp
     src/core/monitor_cache.cpp
     src/core/theme.cpp
     src/core/zip_util.cpp
@@ -54,6 +56,10 @@ target_include_directories(GridOverlay PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk
 )
 
+target_compile_definitions(GridOverlay PRIVATE
+    OVERGRID_VERSION_STR="${PROJECT_VERSION}"
+)
+
 target_link_libraries(GridOverlay PRIVATE
     d3d11
     dxgi
@@ -74,6 +80,8 @@ target_link_libraries(GridOverlay PRIVATE
     gdi32
     user32
     advapi32
+    winhttp
+    bcrypt
 )
 
 if(MSVC)

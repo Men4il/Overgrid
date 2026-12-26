@@ -4,6 +4,7 @@
 #include "core/models.hpp"
 #include "core/monitor_cache.hpp"
 #include "core/theme.hpp"
+#include "core/updater.hpp"
 #include "dock/global_input_hook.hpp"
 #include "dock/window_dock_manager.hpp"
 #include "plugins/hook_pipeline.hpp"
@@ -20,7 +21,10 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace overgrid {
 
@@ -28,12 +32,14 @@ namespace overgrid {
 /// global hotkeys, system tray, multi-board docking, Space+Drag, 8-edge resize, and plugins.
 class AppController {
 public:
-    AppController(HINSTANCE hinst, bool safe_mode, HANDLE activate_event);
+    AppController(HINSTANCE hinst, bool safe_mode, HANDLE activate_event,
+                  std::string updated_from_version = {});
     ~AppController();
 
     bool initialize();
     int run_message_loop();
-    void shutdown_cleanly();
+    void shutdown_cleanly(bool from_crash = false);
+    const UpdateRelaunchPlan& update_relaunch_plan() const { return update_relaunch_; }
 
 private:
     static constexpr int kHotkeyToggle = 0x9001;
@@ -43,6 +49,8 @@ private:
     static constexpr UINT_PTR kWidgetTickTimerId = 9003;
     static constexpr UINT_PTR kDockSettleTimerId = 9004;
     static constexpr UINT_PTR kInteractiveFlushTimerId = 9005;
+    static constexpr UINT_PTR kAutoUpdateTimerId = 9006;
+    static constexpr UINT_PTR kUpdateApplyTimerId = 9007;
 
     void setup_tray_icon();
     void remove_tray_icon();
@@ -54,6 +62,9 @@ private:
     void toggle_overlay();
     void capture_focused_window();
     void show_notification(const std::string& title, const std::string& msg, const std::string& icon = "ℹ");
+    void trigger_update_check(bool manual);
+    void process_update_events();
+    void apply_pending_update_and_restart();
 
     bool is_valid_external_window(HWND hwnd, bool require_app_window = false) const;
     void remember_external_foreground(HWND hwnd);
@@ -101,6 +112,7 @@ private:
     HINSTANCE hinst_ = nullptr;
     bool safe_mode_ = false;
     HANDLE activate_event_ = nullptr;
+    std::string updated_from_version_;
     bool is_open_ = true;
     bool shutting_down_ = false;
     bool anim_timer_running_ = false;
@@ -124,6 +136,13 @@ private:
     std::unique_ptr<BuiltinWidgets> widgets_;
     std::unique_ptr<WindowDockManager> dock_;
     std::unique_ptr<GlobalInputHook> input_hook_;
+    std::unique_ptr<AutoUpdater> updater_;
+
+    std::mutex update_ev_mu_;
+    std::vector<UpdateEvent> pending_update_events_;
+    std::optional<UpdateEvent> ready_update_;
+    bool update_download_notified_ = false;
+    UpdateRelaunchPlan update_relaunch_;
 
     std::unique_ptr<OverlayWindow> overlay_;
     std::unique_ptr<TileChromeWindow> chrome_;

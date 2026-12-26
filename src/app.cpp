@@ -1,8 +1,11 @@
 #include "app.hpp"
+#include "core/crash_guard.hpp"
+#include "core/version.hpp"
 #include "dock/window_enumerator.hpp"
 #include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace overgrid {
 
@@ -13,12 +16,28 @@ enum TrayCmd : UINT {
     CMD_BRING_IN = 3003,
     CMD_RESET_GRID = 3004,
     CMD_EXIT = 3005,
+    CMD_CHECK_UPDATE = 3006,
     CMD_PLUGIN_BASE = 3100
 };
+
+bool call_tray_plugin_seh(OvergridSimpleActionFn fn, void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
 } // namespace
 
-AppController::AppController(HINSTANCE hinst, bool safe_mode, HANDLE activate_event)
-    : hinst_(hinst), safe_mode_(safe_mode), activate_event_(activate_event) {}
+AppController::AppController(HINSTANCE hinst, bool safe_mode, HANDLE activate_event,
+                             std::string updated_from_version)
+    : hinst_(hinst),
+      safe_mode_(safe_mode),
+      activate_event_(activate_event),
+      updated_from_version_(std::move(updated_from_version)) {}
 
 AppController::~AppController() {
     shutdown_cleanly();
@@ -203,6 +222,9 @@ bool AppController::initialize() {
         },
         .on_global_mouse_move_tick = [this] {
             process_pending_global_mouse_move();
+        },
+        .on_update_event = [this] {
+            process_update_events();
         },
         .on_key_down = [this](WPARAM vk) {
             if (vk == VK_ESCAPE) {
@@ -423,6 +445,17 @@ bool AppController::initialize() {
                               sync_drag ? "Сразу за курсором (без ghost)"
                                         : "Ghost — предпросмотр контура до отпускания", "✥");
         },
+        .on_toggle_auto_update = [this](bool enabled) {
+            cfg_.auto_update = enabled;
+            config_store_.save_async(cfg_);
+            dock_bar_->invalidate();
+            show_notification("Автообновление",
+                              enabled ? "Включено: проверка новых версий на GitHub при запуске"
+                                      : "Выключено: обновления проверяются только вручную", "↻");
+        },
+        .on_check_updates_now = [this] {
+            trigger_update_check(true);
+        },
         .on_tile_controls_mode_changed = [this](TileControlsDisplayMode mode) {
             cfg_.tile_controls_mode = mode;
             config_store_.save_async(cfg_);
@@ -509,16 +542,62 @@ bool AppController::initialize() {
     setup_tray_icon();
     register_hotkeys();
 
+    // Check if the previous run crashed and automatically disable the offending plugin BEFORE loading plugins!
+    auto prev_crash = crash_guard::inspect_previous_session_and_start();
+    bool disabled_crashed_plugin = false;
+    if (prev_crash.detected && prev_crash.caused_by_plugin && !prev_crash.plugin_id.empty()) {
+        std::erase(cfg_.plugins.enabled_ids, prev_crash.plugin_id);
+        disabled_crashed_plugin = true;
+        config_store_.save_now(cfg_);
+    }
+
     plugins_->discover_and_restore(cfg_.plugins.enabled_ids, cfg_.plugins.priority_order);
+
+    if (disabled_crashed_plugin) {
+        std::string reason = prev_crash.reason.empty()
+            ? "Вызвал критический вылет в предыдущем сеансе"
+            : ("Отключён после прошлого вылета: " + prev_crash.reason);
+        plugins_->mark_plugin_faulted(prev_crash.plugin_id, reason);
+    }
 
     apply_monitor_bounds();
     remember_external_foreground(GetForegroundWindow());
     set_overlay_open(true, true);
 
-    std::string hk_info = cfg_.hotkey_display.empty()
-        ? "Горячая клавиша оверлея отключена"
-        : ("Клавиша: " + cfg_.hotkey_display);
-    show_notification("Overgrid v3.0.5 Native готов", "DirectComposition GPU • " + hk_info, "✦");
+    if (disabled_crashed_plugin) {
+        std::string pname = prev_crash.plugin_name.empty() ? prev_crash.plugin_id : prev_crash.plugin_name;
+        std::string msg = "Плагин «" + pname + "» вызвал прошлый вылет и был отключён";
+        if (!prev_crash.reason.empty()) msg += " (" + prev_crash.reason + ")";
+        show_notification("Плагин отключён после сбоя", msg, "🛡");
+    } else if (prev_crash.detected) {
+        std::string msg = "Предыдущий сеанс завершился аварийно (плагины не причастны)";
+        if (!prev_crash.reason.empty()) msg += ": " + prev_crash.reason;
+        show_notification("Восстановление после сбоя", msg, "ℹ");
+    } else if (!updated_from_version_.empty()) {
+        show_notification("Overgrid обновлён до v" + std::string(kAppVersion),
+                          "Автоматическое обновление с v" + updated_from_version_ + " завершено", "✦");
+    } else {
+        std::string hk_info = cfg_.hotkey_display.empty()
+            ? "Горячая клавиша оверлея отключена"
+            : ("Клавиша: " + cfg_.hotkey_display);
+        show_notification("Overgrid v" + std::string(kAppVersion) + " Native готов",
+                          "DirectComposition GPU • " + hk_info, "✦");
+    }
+
+    updater_ = std::make_unique<AutoUpdater>([this](const UpdateEvent& ev) {
+        {
+            std::lock_guard lock(update_ev_mu_);
+            pending_update_events_.push_back(ev);
+        }
+        if (overlay_ && overlay_->hwnd()) {
+            PostMessageW(overlay_->hwnd(), OverlayWindow::kMsgUpdateEvent, 0, 0);
+        }
+    });
+
+    if (cfg_.auto_update && overlay_ && overlay_->hwnd()) {
+        SetTimer(overlay_->hwnd(), kAutoUpdateTimerId, 1500, nullptr);
+    }
+
     return true;
 }
 
@@ -530,7 +609,8 @@ void AppController::setup_tray_icon() {
     tray_nid_.uCallbackMessage = OverlayWindow::kMsgTray;
     tray_nid_.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
     if (!tray_nid_.hIcon) tray_nid_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0.5 Native");
+    std::wstring tip = L"Overgrid v" + utf8_to_wide(kAppVersion) + L" Native";
+    wcsncpy_s(tray_nid_.szTip, tip.c_str(), _TRUNCATE);
     tray_installed_ = Shell_NotifyIconW(NIM_ADD, &tray_nid_) != FALSE;
 }
 
@@ -547,6 +627,7 @@ void AppController::show_tray_menu() {
     AppendMenuW(menu, MF_STRING, CMD_PLUGINS, L"Менеджер плагинов...");
     AppendMenuW(menu, MF_STRING, CMD_BRING_IN, L"Вернуть окна в границы экрана");
     AppendMenuW(menu, MF_STRING, CMD_RESET_GRID, L"Сбросить пропорции сетки");
+    AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, L"Проверить обновления");
 
     const auto& pitems = plugins_->tray_items();
     if (!pitems.empty()) {
@@ -573,11 +654,25 @@ void AppController::show_tray_menu() {
             [this] { raise_top_chrome(); });
     } else if (cmd == CMD_BRING_IN) bring_all_tiles_in_screen();
     else if (cmd == CMD_RESET_GRID) reset_grid_weights();
+    else if (cmd == CMD_CHECK_UPDATE) trigger_update_check(true);
     else if (cmd == CMD_EXIT) PostQuitMessage(0);
     else if (cmd >= CMD_PLUGIN_BASE) {
         size_t idx = cmd - CMD_PLUGIN_BASE;
         if (idx < pitems.size() && pitems[idx].on_click) {
-            pitems[idx].on_click(pitems[idx].user_data);
+            std::string pid = pitems[idx].plugin_id;
+            auto fn = pitems[idx].on_click;
+            auto ud = pitems[idx].user_data;
+            DWORD exc_code = 0;
+            bool ok = true;
+            {
+                crash_guard::PluginCallScope scope(pid.c_str());
+                ok = call_tray_plugin_seh(fn, ud, &exc_code);
+            }
+            if (!ok) {
+                char buf[96]{};
+                std::snprintf(buf, sizeof(buf), "Сбой в пункте меню трея (0x%08lX)", static_cast<unsigned long>(exc_code));
+                plugins_->report_runtime_fault(pid, buf);
+            }
         }
     }
 }
@@ -835,6 +930,100 @@ void AppController::show_notification(const std::string& title, const std::strin
     toast_->position_on_monitor(monitors_.get(cfg_.monitor_index));
     toast_->show_toast(title, msg, icon);
     update_animation_timer_state();
+}
+
+void AppController::trigger_update_check(bool manual) {
+    if (shutting_down_ || !updater_) return;
+    if (!updater_->check_async(manual, true)) {
+        if (manual) {
+            show_notification("Проверка обновлений", "Обновление уже проверяется или загружается...", "↻");
+        }
+        return;
+    }
+    if (manual) {
+        show_notification("Проверка обновлений", "Проверяем новую версию на GitHub...", "↻");
+    }
+}
+
+void AppController::process_update_events() {
+    if (shutting_down_) return;
+    std::vector<UpdateEvent> events;
+    {
+        std::lock_guard lock(update_ev_mu_);
+        events.swap(pending_update_events_);
+    }
+
+    for (const auto& ev : events) {
+        switch (ev.status) {
+            case UpdateStatus::Downloading:
+                update_download_notified_ = true;
+                show_notification("Найдено обновление " + ev.latest_version,
+                                  "Скачиваем новую версию с GitHub...", "↻");
+                break;
+            case UpdateStatus::ReadyToRestart:
+                ready_update_ = ev;
+                show_notification("Обновление " + ev.latest_version + " готово",
+                                  "Перезапуск Overgrid для установки обновления...", "✦");
+                if (overlay_ && overlay_->hwnd()) {
+                    SetTimer(overlay_->hwnd(), kUpdateApplyTimerId, 1800, nullptr);
+                }
+                break;
+            case UpdateStatus::UpToDate:
+                update_download_notified_ = false;
+                if (ev.manual_check) {
+                    show_notification("Обновления не требуются",
+                                      "Установлена актуальная версия v" + std::string(kAppVersion), "✓");
+                }
+                break;
+            case UpdateStatus::Offline:
+                update_download_notified_ = false;
+                if (ev.manual_check) {
+                    show_notification("Нет доступа к интернету",
+                                      "Не удалось подключиться к GitHub для проверки обновлений", "⚠");
+                }
+                break;
+            case UpdateStatus::Failed: {
+                bool notify = ev.manual_check || update_download_notified_;
+                update_download_notified_ = false;
+                if (notify) {
+                    show_notification("Ошибка автообновления", ev.error_message, "⚠");
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+void AppController::apply_pending_update_and_restart() {
+    if (shutting_down_ || !ready_update_) return;
+
+    // Defer restart briefly if user is actively dragging or resizing a tile
+    if (!drag_tile_id_.empty() || !resize_tile_id_.empty()) {
+        if (overlay_ && overlay_->hwnd()) {
+            SetTimer(overlay_->hwnd(), kUpdateApplyTimerId, 500, nullptr);
+        }
+        return;
+    }
+
+    UpdateEvent upd = std::move(*ready_update_);
+    ready_update_.reset();
+
+    std::wstring exe_path;
+    std::string err;
+    if (!AutoUpdater::apply_staged_update(upd.staged_exe_path, upd.staged_dir, exe_path, err)) {
+        AutoUpdater::cleanup_after_update(upd.temp_root_dir);
+        show_notification("Не удалось обновить приложение", err, "⚠");
+        return;
+    }
+
+    update_relaunch_.active = true;
+    update_relaunch_.exe_path = std::move(exe_path);
+    update_relaunch_.old_version = kAppVersion;
+    update_relaunch_.cleanup_dir = std::move(upd.temp_root_dir);
+
+    PostQuitMessage(0);
 }
 
 void AppController::apply_monitor_bounds() {
@@ -1727,6 +1916,14 @@ int AppController::run_message_loop() {
                         dock_->settle_bounds();
                         raise_top_chrome();
                     }
+                } else if (msg.wParam == kAutoUpdateTimerId) {
+                    KillTimer(overlay_->hwnd(), kAutoUpdateTimerId);
+                    if (cfg_.auto_update) {
+                        trigger_update_check(false);
+                    }
+                } else if (msg.wParam == kUpdateApplyTimerId) {
+                    KillTimer(overlay_->hwnd(), kUpdateApplyTimerId);
+                    apply_pending_update_and_restart();
                 }
             }
             TranslateMessage(&msg);
@@ -1738,7 +1935,7 @@ int AppController::run_message_loop() {
     }
 }
 
-void AppController::shutdown_cleanly() {
+void AppController::shutdown_cleanly(bool from_crash) {
     if (shutting_down_) return;
     shutting_down_ = true;
 
@@ -1748,16 +1945,27 @@ void AppController::shutdown_cleanly() {
         KillTimer(overlay_->hwnd(), kSafetyAliveTimerId);
         KillTimer(overlay_->hwnd(), kDockSettleTimerId);
         KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
+        KillTimer(overlay_->hwnd(), kAutoUpdateTimerId);
+        KillTimer(overlay_->hwnd(), kUpdateApplyTimerId);
     }
     unregister_hotkeys();
     remove_tray_icon();
+
+    if (!from_crash) {
+        if (updater_) updater_->stop();
+        updater_.reset();
+    }
+
     audio_.shutdown();
 
     if (input_hook_) input_hook_->set_active(false);
     if (dock_) dock_->undock_all();
-    plugins_.reset();
 
-    config_store_.save_now(cfg_);
+    if (!from_crash) {
+        plugins_.reset();
+        config_store_.save_now(cfg_);
+        crash_guard::mark_session_clean_exit();
+    }
 
     board_name_ui_.reset();
     plugin_mgr_ui_.reset();

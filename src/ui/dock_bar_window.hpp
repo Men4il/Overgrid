@@ -42,6 +42,8 @@ public:
         std::function<void(DockEdge edge)> on_dock_edge_changed;
         std::function<void(bool show_dots)> on_toggle_dots;
         std::function<void(bool sync_drag)> on_toggle_sync_window_drag;
+        std::function<void(bool auto_update)> on_toggle_auto_update;
+        std::function<void()> on_check_updates_now;
         std::function<void(TileControlsDisplayMode mode)> on_tile_controls_mode_changed;
         std::function<void(NotificationDisplayMode mode)> on_notification_mode_changed;
         std::function<void()> on_test_notification;

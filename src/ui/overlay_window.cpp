@@ -1,4 +1,5 @@
 #include "ui/overlay_window.hpp"
+#include "core/crash_guard.hpp"
 #include "render/ui_draw.hpp"
 #include <windowsx.h>
 #include <algorithm>
@@ -350,6 +351,11 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             if (cb_.on_global_mouse_move_tick) cb_.on_global_mouse_move_tick();
             return 0;
         }
+        case kMsgUpdateEvent: {
+            handled = true;
+            if (cb_.on_update_event) cb_.on_update_event();
+            return 0;
+        }
         case WM_DISPLAYCHANGE: {
             if (cb_.on_display_changed) cb_.on_display_changed();
             break;
@@ -500,7 +506,29 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 }
                 if (it->kind == TileKind::PluginWidget) {
                     if (const auto* pw = plugins_.find_widget(it->plugin_widget_type_id); pw && pw->on_click) {
-                        if (pw->on_click(it->id.c_str(), mouse_dip_.x - tr.x, mouse_dip_.y - tr.y, tr.w, tr.h, pw->user_data)) {
+                        std::string pid = pw->plugin_id;
+                        auto fn = pw->on_click;
+                        auto ud = pw->user_data;
+                        int clicked = 0;
+                        DWORD exc_code = 0;
+                        auto invoke_click = [&](const char* tid, float lx, float ly, float w, float h) -> bool {
+                            __try {
+                                clicked = fn(tid, lx, ly, w, h, ud);
+                                return true;
+                            } __except (exc_code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+                                return false;
+                            }
+                        };
+                        bool ok = true;
+                        {
+                            crash_guard::PluginCallScope scope(pid.c_str());
+                            ok = invoke_click(it->id.c_str(), mouse_dip_.x - tr.x, mouse_dip_.y - tr.y, tr.w, tr.h);
+                        }
+                        if (!ok) {
+                            char buf[96]{};
+                            std::snprintf(buf, sizeof(buf), "Сбой в клике по виджету (0x%08lX)", static_cast<unsigned long>(exc_code));
+                            plugins_.report_runtime_fault(pid, buf);
+                        } else if (clicked) {
                             invalidate();
                         }
                     }

@@ -28,7 +28,7 @@ public:
         std::function<OvergridTileSnapshot()> get_snapshot;
     };
 
-    TileBubblePopup(GpuContext& gpu, const ThemePalette& theme, const PluginManager& plugins);
+    TileBubblePopup(GpuContext& gpu, const ThemePalette& theme, PluginManager& plugins);
 
     bool create(HINSTANCE hinst);
     void open_for_tile(BoardConfig& board, TileItem& tile, float cur_w, float cur_h,
@@ -46,7 +46,7 @@ private:
     struct ClickItem { RectF r; std::function<void()> fn; };
 
     const ThemePalette& theme_;
-    const PluginManager& plugins_;
+    PluginManager& plugins_;
     BoardConfig* board_ = nullptr;
     TileItem* tile_ = nullptr;
     int global_opacity_ = 35;

@@ -150,6 +150,7 @@ struct OverlayConfig {
     NotificationDisplayMode notification_mode = NotificationDisplayMode::Always;
     bool show_backdrop_dots = true;
     bool sync_window_during_drag = true;
+    bool auto_update = true;
     TileControlsDisplayMode tile_controls_mode = TileControlsDisplayMode::AltHovered;
 
     PluginSettingsConfig plugins;

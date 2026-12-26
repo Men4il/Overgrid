@@ -33,6 +33,7 @@ public:
         std::function<void()> on_audio_changed;
         std::function<void()> on_drag_move_tick;
         std::function<void()> on_global_mouse_move_tick;
+        std::function<void()> on_update_event;
         std::function<void(WPARAM vk)> on_key_down;
         std::function<void()> on_session_ending;
     };
@@ -42,6 +43,7 @@ public:
     static constexpr UINT kMsgClearHover = WM_APP + 103;
     static constexpr UINT kMsgDragMove = WM_APP + 104;
     static constexpr UINT kMsgGlobalMouseMove = WM_APP + 105;
+    static constexpr UINT kMsgUpdateEvent = WM_APP + 106;
 
     OverlayWindow(GpuContext& gpu, OverlayConfig& cfg, ThemePalette& theme,
                   PluginManager& plugins, BuiltinWidgets& widgets, Callbacks cb);

@@ -114,6 +114,8 @@ public:
 
     bool enable_plugin(const std::string& plugin_id, std::string* error_out = nullptr);
     void disable_plugin(const std::string& plugin_id);
+    void mark_plugin_faulted(const std::string& plugin_id, const std::string& reason);
+    void report_runtime_fault(const std::string& plugin_id, const std::string& reason);
     void move_priority(const std::string& plugin_id, int delta);
     bool install_archive_or_folder(const std::wstring& path, std::string& msg_out);
     void reset_all(bool delete_files);

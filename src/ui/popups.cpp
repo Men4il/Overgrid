@@ -1,5 +1,6 @@
 #include "ui/popups.hpp"
 #include "core/config_store.hpp"
+#include "core/crash_guard.hpp"
 #include "render/ui_draw.hpp"
 #include <commdlg.h>
 #include <shellapi.h>
@@ -12,7 +13,7 @@ namespace overgrid {
 // ============================================================================
 // TileBubblePopup
 // ============================================================================
-TileBubblePopup::TileBubblePopup(GpuContext& gpu, const ThemePalette& theme, const PluginManager& plugins)
+TileBubblePopup::TileBubblePopup(GpuContext& gpu, const ThemePalette& theme, PluginManager& plugins)
     : DCompWindow(gpu), theme_(theme), plugins_(plugins) {}
 
 bool TileBubblePopup::create(HINSTANCE hinst) {
@@ -268,10 +269,29 @@ void TileBubblePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
         if (aw < 60.0f) break;
         auto fn = act.on_click;
         auto ud = act.user_data;
-        add_btn({ ax, py, aw, 28.0f }, lbl, false, false, [this, fn, ud] {
+        std::string pid = act.plugin_id;
+        add_btn({ ax, py, aw, 28.0f }, lbl, false, false, [this, fn, ud, pid] {
             if (fn && cb_.get_snapshot) {
                 auto snap = cb_.get_snapshot();
-                fn(&snap, ud);
+                DWORD exc_code = 0;
+                auto run_seh = [&]() -> bool {
+                    __try {
+                        fn(&snap, ud);
+                        return true;
+                    } __except (exc_code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+                        return false;
+                    }
+                };
+                bool ok = true;
+                {
+                    crash_guard::PluginCallScope scope(pid.c_str());
+                    ok = run_seh();
+                }
+                if (!ok) {
+                    char buf[96]{};
+                    std::snprintf(buf, sizeof(buf), "Сбой в действии ячейки (0x%08lX)", static_cast<unsigned long>(exc_code));
+                    plugins_.report_runtime_fault(pid, buf);
+                }
             }
         });
         ax += aw + 6.0f;
