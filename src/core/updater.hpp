@@ -95,10 +95,15 @@ public:
 private:
     void worker_run(bool manual_check, bool auto_download);
     void emit(const UpdateEvent& ev);
+    void abort_active_http();
 
     EventCallback on_event_;
     std::atomic<bool> busy_{ false };
     std::atomic<bool> cancel_{ false };
+    std::mutex http_mu_;
+    void* active_req_ = nullptr;
+    void* active_conn_ = nullptr;
+    void* active_session_ = nullptr;
     std::mutex thread_mu_;
     std::thread worker_;
 };

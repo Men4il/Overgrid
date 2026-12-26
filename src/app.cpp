@@ -226,6 +226,9 @@ bool AppController::initialize() {
         .on_update_event = [this] {
             process_update_events();
         },
+        .on_deferred_startup = [this] {
+            complete_deferred_startup();
+        },
         .on_key_down = [this](WPARAM vk) {
             if (vk == VK_ESCAPE) {
                 if (bubble_ && bubble_->is_visible()) bubble_->close_bubble();
@@ -544,27 +547,27 @@ bool AppController::initialize() {
 
     // Check if the previous run crashed and automatically disable the offending plugin BEFORE loading plugins!
     auto prev_crash = crash_guard::inspect_previous_session_and_start();
-    bool disabled_crashed_plugin = false;
+    disabled_crashed_plugin_ = false;
+    crashed_plugin_id_.clear();
+    crashed_plugin_reason_.clear();
     if (prev_crash.detected && prev_crash.caused_by_plugin && !prev_crash.plugin_id.empty()) {
         std::erase(cfg_.plugins.enabled_ids, prev_crash.plugin_id);
-        disabled_crashed_plugin = true;
+        disabled_crashed_plugin_ = true;
+        crashed_plugin_id_ = prev_crash.plugin_id;
+        crashed_plugin_reason_ = prev_crash.reason.empty()
+            ? "Вызвал критический вылет в предыдущем сеансе"
+            : ("Отключён после прошлого вылета: " + prev_crash.reason);
         config_store_.save_now(cfg_);
     }
 
-    plugins_->discover_and_restore(cfg_.plugins.enabled_ids, cfg_.plugins.priority_order);
-
-    if (disabled_crashed_plugin) {
-        std::string reason = prev_crash.reason.empty()
-            ? "Вызвал критический вылет в предыдущем сеансе"
-            : ("Отключён после прошлого вылета: " + prev_crash.reason);
-        plugins_->mark_plugin_faulted(prev_crash.plugin_id, reason);
-    }
-
+    // Open and render the overlay IMMEDIATELY before loading plugins so startup is always
+    // instant and 100% offline-capable even if an installed plugin performs slow/network init.
     apply_monitor_bounds();
     remember_external_foreground(GetForegroundWindow());
     set_overlay_open(true, true);
+    render_dirty_windows();
 
-    if (disabled_crashed_plugin) {
+    if (disabled_crashed_plugin_) {
         std::string pname = prev_crash.plugin_name.empty() ? prev_crash.plugin_id : prev_crash.plugin_name;
         std::string msg = "Плагин «" + pname + "» вызвал прошлый вылет и был отключён";
         if (!prev_crash.reason.empty()) msg += " (" + prev_crash.reason + ")";
@@ -594,11 +597,30 @@ bool AppController::initialize() {
         }
     });
 
-    if (cfg_.auto_update && overlay_ && overlay_->hwnd()) {
-        SetTimer(overlay_->hwnd(), kAutoUpdateTimerId, 1500, nullptr);
+    if (overlay_ && overlay_->hwnd()) {
+        PostMessageW(overlay_->hwnd(), OverlayWindow::kMsgDeferredStartup, 0, 0);
+        if (cfg_.auto_update) {
+            SetTimer(overlay_->hwnd(), kAutoUpdateTimerId, 1500, nullptr);
+        }
     }
 
     return true;
+}
+
+void AppController::complete_deferred_startup() {
+    if (deferred_startup_done_ || shutting_down_) return;
+    deferred_startup_done_ = true;
+
+    plugins_->discover_and_restore(cfg_.plugins.enabled_ids, cfg_.plugins.priority_order);
+
+    if (disabled_crashed_plugin_ && !crashed_plugin_id_.empty()) {
+        plugins_->mark_plugin_faulted(crashed_plugin_id_, crashed_plugin_reason_);
+    }
+
+    if (dock_bar_) dock_bar_->update_placement(is_open_);
+    sync_all_windows(true);
+    render_dirty_windows();
+    update_animation_timer_state();
 }
 
 void AppController::setup_tray_icon() {
@@ -920,7 +942,27 @@ void AppController::capture_focused_window() {
     TilePickerPopup::Result res;
     res.kind = TileKind::Window;
     res.window = *info;
-    add_tile_from_picker(res, cell, std::nullopt);
+    if (!add_tile_from_picker(res, cell, std::nullopt)) {
+        show_notification("Не удалось захватить окно", "Нет прав управления окном (возможно, запущено от администратора)", "⚠");
+        return;
+    }
+
+    // If captured while overlay is hidden, the captured window is now a click-through
+    // WS_EX_NOACTIVATE HUD tile; move focus away from it cleanly so input & hotkeys stay predictable.
+    if (!is_open_) {
+        if (last_external_fg_hwnd_ == fg || (dock_ && dock_->is_hwnd_docked(last_external_fg_hwnd_))) {
+            last_external_fg_hwnd_ = nullptr;
+        }
+        if (last_external_fg_owner_ == fg || (dock_ && dock_->is_hwnd_docked(last_external_fg_owner_))) {
+            last_external_fg_owner_ = nullptr;
+        }
+        HWND cur_fg = GetForegroundWindow();
+        if (cur_fg && (cur_fg == fg || (dock_ && dock_->is_hwnd_docked(cur_fg)))) {
+            HWND fallback = find_fallback_external_window();
+            restore_foreground_window(fallback ? fallback : GetShellWindow());
+        }
+    }
+
     show_notification("Окно добавлено в оверлей", info->title, "⊞");
 }
 
@@ -1217,17 +1259,21 @@ void AppController::raise_top_chrome() {
     HWND prev = HWND_TOPMOST;
     auto place = [&](HWND h) {
         if (!h || !IsWindowVisible(h)) return;
-        if (prev != HWND_TOPMOST) {
-            if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-            if (GetWindow(h, GW_HWNDPREV) == prev) {
-                prev = h;
-                return;
-            }
+        if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        SetWindowPos(h, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        prev = h;
+        if (prev != HWND_TOPMOST) {
+            if (GetWindow(h, GW_HWNDPREV) != prev) {
+                SetWindowPos(h, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        } else {
+            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        // Only advance `prev` if the window actually sits in the TopMost band; otherwise
+        // a non-topmost/elevated external window would demote OverlayWindow behind everything!
+        if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+            prev = h;
+        }
     };
 
     if (toast_) place(toast_->hwnd());
@@ -1313,7 +1359,7 @@ void AppController::open_rebind_picker(const std::string& tile_id) {
     });
 }
 
-void AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
+bool AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
                                          std::optional<std::pair<int, int>> grid_cell,
                                          std::optional<PointF> free_pos) {
     auto& board = cfg_.active_board();
@@ -1327,7 +1373,7 @@ void AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
         tile.last_window_title_hint = res.window->title;
         tile.window_handle = res.window->handle;
         if (!dock_->dock_window(board.id, tile.id, res.window->handle, res.window->process_name, res.window->title)) {
-            return;
+            return false;
         }
     } else if (res.kind == TileKind::MediaWidget) {
         tile.title = "Медиа-пульт";
@@ -1370,6 +1416,7 @@ void AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
     raise_top_chrome();
     render_dirty_windows();
     update_animation_timer_state();
+    return true;
 }
 
 void AppController::remove_tile(const std::string& tile_id) {
@@ -1860,40 +1907,49 @@ void AppController::render_dirty_windows() {
     }
 }
 
+void AppController::tick_animations(double now) {
+    last_anim_tick_sec_ = now;
+    if (overlay_) overlay_->tick_animation(now);
+    for (auto& [_, w] : widget_windows_) {
+        if (w && w->is_animating()) w->tick_animation();
+    }
+    if (dock_bar_) dock_bar_->tick(now);
+    if (chrome_) chrome_->tick(now);
+    if (toast_) toast_->tick(now);
+    if (bubble_) bubble_->tick(now);
+    if (picker_) picker_->tick(now);
+    if (plugin_mgr_ui_) plugin_mgr_ui_->tick(now);
+    if (board_name_ui_) board_name_ui_->tick(now);
+    update_animation_timer_state();
+}
+
 int AppController::run_message_loop() {
     render_dirty_windows();
     MSG msg{};
     while (true) {
-        // Wait for Win32 messages OR second-instance activation event (0% CPU when idle!)
+        // Wait for Win32 messages OR second-instance activation event (0% CPU when idle!).
+        // While animating, bound wait to 8ms so WinEvent traffic can never starve WM_TIMER.
+        DWORD wait_ms = anim_timer_running_ ? 8u : INFINITE;
         DWORD wait_res = activate_event_
-            ? MsgWaitForMultipleObjects(1, &activate_event_, FALSE, INFINITE, QS_ALLINPUT)
-            : WAIT_OBJECT_0 + 1;
+            ? MsgWaitForMultipleObjects(1, &activate_event_, FALSE, wait_ms, QS_ALLINPUT)
+            : MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
 
         if (activate_event_ && wait_res == WAIT_OBJECT_0) {
             set_overlay_open(true);
             show_notification("Overgrid уже запущен", "Активирован текущий экземпляр приложения", "ℹ");
         }
 
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        // Cap per-iteration drain so high-frequency WinEvents from docked browsers/games
+        // can never starve animation ticking or DirectComposition frame presentation.
+        int msg_budget = 64;
+        while (msg_budget-- > 0 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 shutdown_cleanly();
                 return static_cast<int>(msg.wParam);
             }
             if (msg.message == WM_TIMER && msg.hwnd == overlay_->hwnd()) {
                 if (msg.wParam == kAnimTimerId) {
-                    double now = now_seconds();
-                    overlay_->tick_animation(now);
-                    for (auto& [_, w] : widget_windows_) {
-                        if (w && w->is_animating()) w->tick_animation();
-                    }
-                    if (dock_bar_) dock_bar_->tick(now);
-                    if (chrome_) chrome_->tick(now);
-                    if (toast_) toast_->tick(now);
-                    if (bubble_) bubble_->tick(now);
-                    if (picker_) picker_->tick(now);
-                    if (plugin_mgr_ui_) plugin_mgr_ui_->tick(now);
-                    if (board_name_ui_) board_name_ui_->tick(now);
-                    update_animation_timer_state();
+                    tick_animations(now_seconds());
                 } else if (msg.wParam == kWidgetTickTimerId) {
                     double now = now_seconds();
                     if (widgets_->tick_timers(cfg_.active_board())) invalidate_widget_windows();
@@ -1928,6 +1984,13 @@ int AppController::run_message_loop() {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        if (anim_timer_running_) {
+            double now = now_seconds();
+            if ((now - last_anim_tick_sec_) >= 0.007) {
+                tick_animations(now);
+            }
         }
 
         render_dirty_windows();

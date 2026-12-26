@@ -105,6 +105,10 @@ void OverlayWindow::set_overlay_open(bool open, bool immediate) {
 
     if (open) {
         show(false);
+        if (hwnd_) {
+            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
     } else if (immediate) {
         // Widgets are hosted in dedicated WidgetTileWindow instances; OverlayWindow can always hide when closed
         hide();
@@ -354,6 +358,11 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
         case kMsgUpdateEvent: {
             handled = true;
             if (cb_.on_update_event) cb_.on_update_event();
+            return 0;
+        }
+        case kMsgDeferredStartup: {
+            handled = true;
+            if (cb_.on_deferred_startup) cb_.on_deferred_startup();
             return 0;
         }
         case WM_DISPLAYCHANGE: {

@@ -107,6 +107,8 @@ private:
 
         double ignore_events_until = 0.0;
         bool ignore_events_interactive = false;
+        double just_restored_until = 0.0;
+        double last_hidden_enforce_sec = 0.0;
         double last_native_snap = 0.0;
         int rapid_fight_count = 0;
         double last_fight_check = 0.0;
@@ -171,6 +173,7 @@ private:
     std::string active_board_id_;
     HWND top_barrier_hwnd_ = nullptr;
     bool is_applying_pos_ = false;
+    bool in_win_event_ = false;
     bool current_overlay_open_ = true;
     int current_hidden_opacity_ = 35;
 

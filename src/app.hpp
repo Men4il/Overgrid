@@ -65,6 +65,8 @@ private:
     void trigger_update_check(bool manual);
     void process_update_events();
     void apply_pending_update_and_restart();
+    void complete_deferred_startup();
+    void tick_animations(double now);
 
     bool is_valid_external_window(HWND hwnd, bool require_app_window = false) const;
     void remember_external_foreground(HWND hwnd);
@@ -85,7 +87,7 @@ private:
     void open_picker_for_cell(int row, int col);
     void open_picker_for_free(std::optional<PointF> pos_dip = std::nullopt);
     void open_rebind_picker(const std::string& tile_id);
-    void add_tile_from_picker(const TilePickerPopup::Result& res, std::optional<std::pair<int, int>> grid_cell, std::optional<PointF> free_pos);
+    bool add_tile_from_picker(const TilePickerPopup::Result& res, std::optional<std::pair<int, int>> grid_cell, std::optional<PointF> free_pos);
     void remove_tile(const std::string& tile_id);
     void switch_board(const std::string& board_id);
     void bring_all_tiles_in_screen();
@@ -115,7 +117,12 @@ private:
     std::string updated_from_version_;
     bool is_open_ = true;
     bool shutting_down_ = false;
+    bool deferred_startup_done_ = false;
+    bool disabled_crashed_plugin_ = false;
+    std::string crashed_plugin_id_;
+    std::string crashed_plugin_reason_;
     bool anim_timer_running_ = false;
+    double last_anim_tick_sec_ = 0.0;
     bool widget_timer_running_ = false;
     UINT watchdog_interval_ms_ = 0;
     int z_counter_ = 60;

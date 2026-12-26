@@ -5,6 +5,8 @@
 #include "core/zip_util.hpp"
 #include <winhttp.h>
 #include <bcrypt.h>
+#include <netlistmgr.h>
+#include <objbase.h>
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -59,18 +61,108 @@ bool is_newer_version(std::string_view remote_tag, std::string_view current_vers
 
 namespace {
 
-struct ScopedWinHttp {
+struct ActiveHttpHandles {
+    std::mutex* mu = nullptr;
+    void** session_slot = nullptr;
+    void** conn_slot = nullptr;
+    void** req_slot = nullptr;
+};
+
+struct TrackedWinHttp {
+    std::mutex* mu = nullptr;
+    void** slot = nullptr;
     HINTERNET h = nullptr;
-    ScopedWinHttp() = default;
-    explicit ScopedWinHttp(HINTERNET handle) : h(handle) {}
-    ~ScopedWinHttp() { if (h) WinHttpCloseHandle(h); }
-    ScopedWinHttp(const ScopedWinHttp&) = delete;
-    ScopedWinHttp& operator=(const ScopedWinHttp&) = delete;
+
+    TrackedWinHttp() = default;
+    TrackedWinHttp(std::mutex* m, void** s, HINTERNET handle) : mu(m), slot(s), h(handle) {
+        if (mu && slot && h) {
+            std::lock_guard lock(*mu);
+            *slot = h;
+        }
+    }
+    ~TrackedWinHttp() { reset(); }
+    TrackedWinHttp(const TrackedWinHttp&) = delete;
+    TrackedWinHttp& operator=(const TrackedWinHttp&) = delete;
+
+    void set(HINTERNET handle) {
+        reset();
+        h = handle;
+        if (mu && slot && h) {
+            std::lock_guard lock(*mu);
+            *slot = h;
+        }
+    }
+
+    void reset() {
+        HINTERNET to_close = nullptr;
+        if (mu && slot) {
+            std::lock_guard lock(*mu);
+            if (*slot == h && h != nullptr) {
+                to_close = h;
+                *slot = nullptr;
+            }
+            h = nullptr;
+        } else {
+            to_close = h;
+            h = nullptr;
+        }
+        if (to_close) WinHttpCloseHandle(to_close);
+    }
+
+    HINTERNET get() const { return h; }
     explicit operator bool() const { return h != nullptr; }
 };
 
 std::wstring build_user_agent() {
     return L"Overgrid/" + utf8_to_wide(kAppVersion) + L" (Windows)";
+}
+
+enum class LocalNetState {
+    Disconnected,
+    LocalOnly,
+    Internet
+};
+
+// Fast (<1ms) local check via Windows Network List Manager (zero network packets).
+LocalNetState query_local_network_state() {
+    HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool com_inited = SUCCEEDED(hr_com);
+
+    LocalNetState state = LocalNetState::Internet;
+    INetworkListManager* nlm = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_NetworkListManager, nullptr, CLSCTX_ALL,
+                                   IID_INetworkListManager, reinterpret_cast<void**>(&nlm))) && nlm) {
+        NLM_CONNECTIVITY conn = NLM_CONNECTIVITY_DISCONNECTED;
+        if (SUCCEEDED(nlm->GetConnectivity(&conn))) {
+            if (conn == NLM_CONNECTIVITY_DISCONNECTED) {
+                state = LocalNetState::Disconnected;
+            } else if ((conn & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) != 0) {
+                state = LocalNetState::Internet;
+            } else {
+                state = LocalNetState::LocalOnly;
+            }
+        } else {
+            VARIANT_BOOL is_conn = VARIANT_TRUE;
+            if (SUCCEEDED(nlm->get_IsConnectedToInternet(&is_conn))) {
+                state = (is_conn != VARIANT_FALSE) ? LocalNetState::Internet : LocalNetState::Disconnected;
+            }
+        }
+        nlm->Release();
+    }
+
+    if (com_inited) CoUninitialize();
+    return state;
+}
+
+bool is_proxy_autodetect_error(DWORD err) {
+    switch (err) {
+        case ERROR_WINHTTP_AUTODETECTION_FAILED:
+        case ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR:
+        case ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT:
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool is_network_offline_error(DWORD err) {
@@ -81,6 +173,9 @@ bool is_network_offline_error(DWORD err) {
         case ERROR_WINHTTP_CONNECTION_ERROR:
         case ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR:
         case ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT:
+        case ERROR_WINHTTP_AUTODETECTION_FAILED:
+        case ERROR_WINHTTP_OPERATION_CANCELLED:
+        case ERROR_NETWORK_UNREACHABLE:
             return true;
         default:
             return false;
@@ -95,11 +190,19 @@ struct HttpFetchResult {
     std::string error;
 };
 
-HttpFetchResult http_get_string(const std::wstring& url,
-                                const std::wstring& extra_headers,
-                                const std::atomic<bool>& cancel_flag,
-                                int recv_timeout_ms = 12000) {
+HttpFetchResult http_get_string_impl(const std::wstring& url,
+                                     const std::wstring& extra_headers,
+                                     const std::atomic<bool>& cancel_flag,
+                                     const ActiveHttpHandles& tracker,
+                                     DWORD access_type,
+                                     int recv_timeout_ms,
+                                     DWORD* last_winhttp_err_out) {
     HttpFetchResult res;
+    if (last_winhttp_err_out) *last_winhttp_err_out = 0;
+    if (cancel_flag.load(std::memory_order_acquire)) {
+        res.error = "Отменено";
+        return res;
+    }
 
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
@@ -115,48 +218,52 @@ HttpFetchResult http_get_string(const std::wstring& url,
     }
 
     std::wstring ua = build_user_agent();
-    ScopedWinHttp session(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session) {
-        session.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    TrackedWinHttp session(tracker.mu, tracker.session_slot,
+                           WinHttpOpen(ua.c_str(), access_type,
+                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session && access_type == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
+        session.set(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     }
     if (!session) {
         res.error = "Не удалось инициализировать WinHTTP";
         return res;
     }
 
-    WinHttpSetTimeouts(session.h, 5000, 6000, 10000, recv_timeout_ms);
+    WinHttpSetTimeouts(session.get(), 3000, 4000, 6000, recv_timeout_ms);
 
     DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(session.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
+    WinHttpSetOption(session.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
 
-    ScopedWinHttp conn(WinHttpConnect(session.h, host, uc.nPort, 0));
+    TrackedWinHttp conn(tracker.mu, tracker.conn_slot, WinHttpConnect(session.get(), host, uc.nPort, 0));
     if (!conn) {
         DWORD err = GetLastError();
+        if (last_winhttp_err_out) *last_winhttp_err_out = err;
         res.offline = is_network_offline_error(err);
         res.error = "Ошибка подключения (WinHTTP " + std::to_string(err) + ")";
         return res;
     }
 
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    ScopedWinHttp req(WinHttpOpenRequest(conn.h, L"GET", path, nullptr,
-                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+    TrackedWinHttp req(tracker.mu, tracker.req_slot,
+                       WinHttpOpenRequest(conn.get(), L"GET", path, nullptr,
+                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!req) {
         res.error = "Не удалось создать HTTP-запрос";
         return res;
     }
 
     if (!extra_headers.empty()) {
-        WinHttpAddRequestHeaders(req.h, extra_headers.c_str(),
+        WinHttpAddRequestHeaders(req.get(), extra_headers.c_str(),
                                  static_cast<DWORD>(extra_headers.size()),
                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
-    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+    if (!WinHttpSendRequest(req.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(req.h, nullptr)) {
+        !WinHttpReceiveResponse(req.get(), nullptr)) {
         DWORD err = GetLastError();
+        if (last_winhttp_err_out) *last_winhttp_err_out = err;
         res.offline = is_network_offline_error(err);
         res.error = "Нет связи с GitHub (код " + std::to_string(err) + ")";
         return res;
@@ -164,7 +271,7 @@ HttpFetchResult http_get_string(const std::wstring& url,
 
     DWORD status = 0;
     DWORD status_sz = sizeof(status);
-    WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+    WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
     res.status_code = status;
 
@@ -172,12 +279,12 @@ HttpFetchResult http_get_string(const std::wstring& url,
     char buf[8192];
     while (!cancel_flag.load(std::memory_order_acquire)) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req.h, &avail)) break;
+        if (!WinHttpQueryDataAvailable(req.get(), &avail)) break;
         if (avail == 0) break;
         while (avail > 0 && !cancel_flag.load(std::memory_order_acquire)) {
             DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
             DWORD got = 0;
-            if (!WinHttpReadData(req.h, buf, to_read, &got) || got == 0) {
+            if (!WinHttpReadData(req.get(), buf, to_read, &got) || got == 0) {
                 avail = 0;
                 break;
             }
@@ -202,12 +309,32 @@ HttpFetchResult http_get_string(const std::wstring& url,
     return res;
 }
 
+HttpFetchResult http_get_string(const std::wstring& url,
+                                const std::wstring& extra_headers,
+                                const std::atomic<bool>& cancel_flag,
+                                const ActiveHttpHandles& tracker,
+                                int recv_timeout_ms = 10000) {
+    DWORD err = 0;
+    auto res = http_get_string_impl(url, extra_headers, cancel_flag, tracker,
+                                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, recv_timeout_ms, &err);
+    if (!res.ok && !cancel_flag.load(std::memory_order_acquire) && is_proxy_autodetect_error(err)) {
+        res = http_get_string_impl(url, extra_headers, cancel_flag, tracker,
+                                   WINHTTP_ACCESS_TYPE_NO_PROXY, recv_timeout_ms, &err);
+    }
+    return res;
+}
+
 bool http_download_file(const std::wstring& url,
                         const fs::path& dest_path,
                         const std::atomic<bool>& cancel_flag,
+                        const ActiveHttpHandles& tracker,
                         uint64_t& bytes_written_out,
                         std::string& error_out) {
     bytes_written_out = 0;
+    if (cancel_flag.load(std::memory_order_acquire)) {
+        error_out = "Загрузка отменена";
+        return false;
+    }
 
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
@@ -223,45 +350,47 @@ bool http_download_file(const std::wstring& url,
     }
 
     std::wstring ua = build_user_agent();
-    ScopedWinHttp session(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    TrackedWinHttp session(tracker.mu, tracker.session_slot,
+                           WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) {
-        session.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        session.set(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     }
     if (!session) {
         error_out = "Не удалось инициализировать WinHTTP";
         return false;
     }
 
-    WinHttpSetTimeouts(session.h, 6000, 10000, 15000, 60000);
+    WinHttpSetTimeouts(session.get(), 5000, 8000, 12000, 45000);
     DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(session.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
+    WinHttpSetOption(session.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
 
-    ScopedWinHttp conn(WinHttpConnect(session.h, host, uc.nPort, 0));
+    TrackedWinHttp conn(tracker.mu, tracker.conn_slot, WinHttpConnect(session.get(), host, uc.nPort, 0));
     if (!conn) {
         error_out = "Не удалось подключиться к серверу загрузки";
         return false;
     }
 
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    ScopedWinHttp req(WinHttpOpenRequest(conn.h, L"GET", path, nullptr,
-                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+    TrackedWinHttp req(tracker.mu, tracker.req_slot,
+                       WinHttpOpenRequest(conn.get(), L"GET", path, nullptr,
+                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!req) {
         error_out = "Не удалось открыть запрос загрузки";
         return false;
     }
 
-    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+    if (!WinHttpSendRequest(req.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(req.h, nullptr)) {
+        !WinHttpReceiveResponse(req.get(), nullptr)) {
         error_out = "Ошибка при скачивании обновления (код " + std::to_string(GetLastError()) + ")";
         return false;
     }
 
     DWORD status = 0;
     DWORD status_sz = sizeof(status);
-    WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+    WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
     if (status != 200) {
         error_out = "Сервер загрузки вернул HTTP " + std::to_string(status);
@@ -280,7 +409,7 @@ bool http_download_file(const std::wstring& url,
     std::vector<char> buf(65536);
     while (!cancel_flag.load(std::memory_order_acquire)) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req.h, &avail)) {
+        if (!WinHttpQueryDataAvailable(req.get(), &avail)) {
             error_out = "Обрыв соединения при скачивании";
             return false;
         }
@@ -288,7 +417,7 @@ bool http_download_file(const std::wstring& url,
         while (avail > 0 && !cancel_flag.load(std::memory_order_acquire)) {
             DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
             DWORD got = 0;
-            if (!WinHttpReadData(req.h, buf.data(), to_read, &got)) {
+            if (!WinHttpReadData(req.get(), buf.data(), to_read, &got)) {
                 error_out = "Ошибка чтения данных обновления";
                 return false;
             }
@@ -476,8 +605,27 @@ AutoUpdater::~AutoUpdater() {
     stop();
 }
 
+void AutoUpdater::abort_active_http() {
+    HINTERNET req = nullptr;
+    HINTERNET conn = nullptr;
+    HINTERNET session = nullptr;
+    {
+        std::lock_guard lock(http_mu_);
+        req = static_cast<HINTERNET>(active_req_);
+        active_req_ = nullptr;
+        conn = static_cast<HINTERNET>(active_conn_);
+        active_conn_ = nullptr;
+        session = static_cast<HINTERNET>(active_session_);
+        active_session_ = nullptr;
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    if (session) WinHttpCloseHandle(session);
+}
+
 void AutoUpdater::stop() {
     cancel_.store(true, std::memory_order_release);
+    abort_active_http();
     std::lock_guard lock(thread_mu_);
     if (worker_.joinable()) worker_.join();
     busy_.store(false, std::memory_order_release);
@@ -511,10 +659,23 @@ void AutoUpdater::worker_run(bool manual_check, bool auto_download) {
     ev.status = UpdateStatus::Checking;
     emit(ev);
 
+    // Fast offline check (<1ms, zero network traffic) so offline startups never touch WinHTTP/WPAD.
+    // On manual checks we still allow LocalOnly (for unusual VPN/tunnel adapters), skipping only true Disconnected.
+    LocalNetState net_state = query_local_network_state();
+    if (net_state == LocalNetState::Disconnected || (!manual_check && net_state != LocalNetState::Internet)) {
+        ev.status = UpdateStatus::Offline;
+        ev.error_message = "Нет подключения к интернету";
+        emit(ev);
+        return;
+    }
+    if (cancel_.load(std::memory_order_acquire)) return;
+
+    ActiveHttpHandles tracker{ &http_mu_, &active_session_, &active_conn_, &active_req_ };
+
     std::wstring api_url = L"https://api.github.com/repos/" +
                            utf8_to_wide(kGitHubOwner) + L"/" +
                            utf8_to_wide(kGitHubRepo) + L"/releases/latest";
-    auto http = http_get_string(api_url, L"Accept: application/vnd.github+json\r\n", cancel_);
+    auto http = http_get_string(api_url, L"Accept: application/vnd.github+json\r\n", cancel_, tracker);
     if (cancel_.load(std::memory_order_acquire)) return;
 
     if (!http.ok) {
@@ -585,7 +746,7 @@ void AutoUpdater::worker_run(bool manual_check, bool auto_download) {
 
     uint64_t dl_bytes = 0;
     std::string dl_err;
-    if (!http_download_file(utf8_to_wide(asset.download_url), dl_path, cancel_, dl_bytes, dl_err)) {
+    if (!http_download_file(utf8_to_wide(asset.download_url), dl_path, cancel_, tracker, dl_bytes, dl_err)) {
         fs::remove_all(temp_root, ec);
         ev.status = UpdateStatus::Failed;
         ev.error_message = dl_err;

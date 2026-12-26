@@ -162,12 +162,23 @@ bool WindowDockManager::dock_window(const std::string& board_id, const std::stri
         if (ctx.cancel) return false;
     }
 
+    // Verify UIPI / write permission before docking so elevated/protected windows never
+    // leave half-docked tiles that corrupt Z-order or prevent the overlay from opening.
+    SetLastError(0);
+    if (!SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING)) {
+        if (GetLastError() == ERROR_ACCESS_DENIED) {
+            return false;
+        }
+    }
+
     undock_window(tile_id);
     if (auto it = by_hwnd_.find(hwnd); it != by_hwnd_.end()) {
         undock_window(it->second->tile_id);
     }
 
-    if (IsIconic(hwnd) || IsZoomed(hwnd)) {
+    bool was_zoomed = IsZoomed(hwnd) != FALSE;
+    if (IsIconic(hwnd) || was_zoomed) {
         ShowWindow(hwnd, SW_RESTORE);
     }
 
@@ -196,6 +207,11 @@ bool WindowDockManager::dock_window(const std::string& board_id, const std::stri
 
     add_pid_hook(pid);
     lock_native_resize(*raw);
+    if (was_zoomed) {
+        // Cross-process SW_RESTORE completes asynchronously; prevent sync_all() from
+        // misclassifying a freshly un-maximized window as borderless fullscreen.
+        raw->just_restored_until = now_seconds() + 0.45;
+    }
     // Defer shadow margin caching until the window is restored and placed into its target cell
     // so DWMWA_EXTENDED_FRAME_BOUNDS reflects the post-lock frame on the target monitor's DPI.
     raw->has_cached_shadows = false;
@@ -260,6 +276,13 @@ void WindowDockManager::check_alive_windows() {
 }
 
 void WindowDockManager::on_win_event(DWORD event, HWND hwnd, LONG id_object, LONG id_child) {
+    if (in_win_event_) return;
+    struct ReentrancyGuard {
+        bool& flag;
+        ~ReentrancyGuard() { flag = false; }
+    } guard{ in_win_event_ };
+    in_win_event_ = true;
+
     if (event == EVENT_OBJECT_DESTROY) {
         if (id_object == OBJID_WINDOW && id_child == 0) {
             if (auto it = by_hwnd_.find(hwnd); it != by_hwnd_.end()) {
@@ -322,7 +345,15 @@ void WindowDockManager::on_win_event(DWORD event, HWND hwnd, LONG id_object, LON
         return;
     }
     double now = now_seconds();
-    if (now < st->ignore_events_until && st->ignore_events_interactive) return;
+    if (now < st->ignore_events_until) return;
+
+    // When the overlay is hidden (HUD mode), avoid tight SetWindowPos <-> LOCATIONCHANGE
+    // feedback loops from browsers/media apps that can starve WM_TIMER and overlay rendering.
+    if (!current_overlay_open_) {
+        if (st->is_parked_anti_occlusion || st->is_scaled_preview) return;
+        if ((now - st->last_hidden_enforce_sec) < 0.15) return;
+        st->last_hidden_enforce_sec = now;
+    }
 
     evaluate_bounds_and_fullscreen(*st, true);
 }
@@ -421,6 +452,11 @@ void WindowDockManager::sync_all(
                     continue;
                 }
                 st.is_fullscreen_confined = false;
+                st.is_parked_anti_occlusion = false;
+                if (st.is_scaled_preview) {
+                    st.is_scaled_preview = false;
+                    if (cb_.on_scaled_changed) cb_.on_scaled_changed(st.tile_id, false);
+                }
             }
 
             int op = 100;
@@ -503,7 +539,7 @@ void WindowDockManager::sync_all(
         } else {
             // Synchronous TopMost placement + pixel-exact DWM frame calibration & containment
             for (const auto& m : batch_moves) {
-                m.st->ignore_events_until = now + (m.is_hidden ? 0.10 : 0.025);
+                m.st->ignore_events_until = now + (m.is_hidden ? 0.14 : 0.08);
                 m.st->ignore_events_interactive = false;
                 int w = std::max<int>(60, m.adjusted_rect.right - m.adjusted_rect.left);
                 int h = std::max<int>(50, m.adjusted_rect.bottom - m.adjusted_rect.top);
@@ -1113,6 +1149,7 @@ void WindowDockManager::clear_clip_region(DockedState& st) {
 }
 
 bool WindowDockManager::is_borderless_fullscreen(const DockedState& st, const RECT& cur_rc) const {
+    if (IsZoomed(st.handle) || now_seconds() < st.just_restored_until) return false;
     LONG_PTR style = GetWindowLongPtrW(st.handle, GWL_STYLE);
     bool has_caption = (style & WS_CAPTION) == WS_CAPTION;
     auto mon = monitors_.from_rect(cur_rc);
