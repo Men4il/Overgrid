@@ -265,6 +265,47 @@ void draw_icon(ID2D1DeviceContext* dc, IconId icon, RectF box, const ColorF& col
             line(dc, b.Get(), px(17), py(13), px(12), py(18), sw);
             break;
         }
+        case IconId::ArrowLeft: {
+            line(dc, b.Get(), px(18), py(12), px(6), py(12), sw);
+            line(dc, b.Get(), px(11), py(7), px(6), py(12), sw);
+            line(dc, b.Get(), px(11), py(17), px(6), py(12), sw);
+            break;
+        }
+        case IconId::Trash: {
+            line(dc, b.Get(), px(4), py(7), px(20), py(7), sw);
+            line(dc, b.Get(), px(9), py(4), px(15), py(4), sw);
+            line(dc, b.Get(), px(9), py(4), px(9), py(7), sw);
+            line(dc, b.Get(), px(15), py(4), px(15), py(7), sw);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px(6), py(7), px(18), py(20)), 1.8f, 1.8f), b.Get(), sw);
+            line(dc, b.Get(), px(10), py(10.5f), px(10), py(16.5f), sw * 0.9f);
+            line(dc, b.Get(), px(14), py(10.5f), px(14), py(16.5f), sw * 0.9f);
+            break;
+        }
+        case IconId::Search: {
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(px(10.5f), py(10.5f)), s * 5.8f / 24.0f, s * 5.8f / 24.0f), b.Get(), sw);
+            line(dc, b.Get(), px(15), py(15), px(20), py(20), sw * 1.1f);
+            break;
+        }
+        case IconId::Keyboard: {
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px(3), py(6), px(21), py(18)), 2.5f, 2.5f), b.Get(), sw);
+            line(dc, b.Get(), px(6.5f), py(10), px(8.5f), py(10), sw);
+            line(dc, b.Get(), px(11), py(10), px(13), py(10), sw);
+            line(dc, b.Get(), px(15.5f), py(10), px(17.5f), py(10), sw);
+            line(dc, b.Get(), px(7.5f), py(14), px(16.5f), py(14), sw);
+            break;
+        }
+        case IconId::Sliders: {
+            line(dc, b.Get(), px(4), py(8), px(20), py(8), sw);
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(px(9), py(8)), s * 2.4f / 24.0f, s * 2.4f / 24.0f), b.Get(), sw);
+            line(dc, b.Get(), px(4), py(16), px(20), py(16), sw);
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(px(15), py(16)), s * 2.4f / 24.0f, s * 2.4f / 24.0f), b.Get(), sw);
+            break;
+        }
+        case IconId::Appearance: {
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(px(12), py(12)), s * 8.0f / 24.0f, s * 5.0f / 24.0f), b.Get(), sw);
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(px(12), py(12)), s * 2.5f / 24.0f, s * 2.5f / 24.0f), b.Get(), sw);
+            break;
+        }
         default: {
             dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px(5), py(5), px(19), py(19)), 2.0f, 2.0f), b.Get(), sw);
             break;

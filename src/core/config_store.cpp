@@ -132,6 +132,10 @@ JsonValue config_to_json(const OverlayConfig& c) {
     obj["CaptureWindowHotkeyModifiers"] = c.capture_hotkey_modifiers;
     obj["CaptureWindowHotkeyVirtualKey"] = c.capture_hotkey_vk;
     obj["CaptureWindowHotkeyDisplay"] = c.capture_hotkey_display;
+    obj["DragHotkeyVirtualKey"] = c.drag_hotkey_vk;
+    obj["DragHotkeyDisplay"] = c.drag_hotkey_display;
+    obj["ControlsHotkeyVirtualKey"] = c.controls_hotkey_vk;
+    obj["ControlsHotkeyDisplay"] = c.controls_hotkey_display;
     obj["HiddenOpacity"] = c.hidden_opacity;
     obj["OpenBackdropOpacity"] = c.open_backdrop_opacity;
     obj["MonitorIndex"] = c.monitor_index;
@@ -217,6 +221,10 @@ OverlayConfig ConfigStore::load() {
                     if (auto* p = root.find_ci("CaptureWindowHotkeyModifiers")) cfg.capture_hotkey_modifiers = p->as_uint(MOD_CONTROL | MOD_SHIFT);
                     if (auto* p = root.find_ci("CaptureWindowHotkeyVirtualKey")) cfg.capture_hotkey_vk = p->as_uint(0x47);
                     if (auto* p = root.find_ci("CaptureWindowHotkeyDisplay")) cfg.capture_hotkey_display = p->as_string();
+                    if (auto* p = root.find_ci("DragHotkeyVirtualKey")) cfg.drag_hotkey_vk = p->as_uint(VK_SPACE);
+                    if (auto* p = root.find_ci("DragHotkeyDisplay")) cfg.drag_hotkey_display = p->as_string();
+                    if (auto* p = root.find_ci("ControlsHotkeyVirtualKey")) cfg.controls_hotkey_vk = p->as_uint(VK_MENU);
+                    if (auto* p = root.find_ci("ControlsHotkeyDisplay")) cfg.controls_hotkey_display = p->as_string();
                     if (auto* p = root.find_ci("HiddenOpacity")) cfg.hidden_opacity = p->as_int(35);
                     if (auto* p = root.find_ci("OpenBackdropOpacity")) cfg.open_backdrop_opacity = p->as_int(75);
                     if (auto* p = root.find_ci("MonitorIndex")) cfg.monitor_index = p->as_int(0);

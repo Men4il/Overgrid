@@ -129,15 +129,19 @@ void OverlayConfig::ensure_valid() {
     schema_version = CurrentSchemaVersion;
     hidden_opacity = std::clamp(hidden_opacity, 0, 100);
     open_backdrop_opacity = std::clamp(open_backdrop_opacity, 0, 100);
-    if (hotkey_vk == 0 || hotkey_display.empty()) {
-        hotkey_modifiers = MOD_CONTROL | MOD_SHIFT;
-        hotkey_vk = VK_SPACE;
-        hotkey_display = "Ctrl + Shift + Space";
+    if (hotkey_vk == 0) {
+        hotkey_modifiers = 0;
+        hotkey_display.clear();
     }
-    if (capture_hotkey_vk == 0 || capture_hotkey_display.empty()) {
-        capture_hotkey_modifiers = MOD_CONTROL | MOD_SHIFT;
-        capture_hotkey_vk = 0x47;
-        capture_hotkey_display = "Ctrl + Shift + G";
+    if (capture_hotkey_vk == 0) {
+        capture_hotkey_modifiers = 0;
+        capture_hotkey_display.clear();
+    }
+    if (drag_hotkey_vk == 0) {
+        drag_hotkey_display.clear();
+    }
+    if (controls_hotkey_vk == 0) {
+        controls_hotkey_display.clear();
     }
     if (boards.empty()) {
         BoardConfig b;

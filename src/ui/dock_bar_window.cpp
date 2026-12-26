@@ -25,10 +25,16 @@ int call_dock_click_seh(OvergridDockDrawerClickFn fn, float lx, float ly, float 
 
 std::string vk_to_key_name(uint32_t vk) {
     if (vk == VK_SPACE) return "Space";
+    if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) return "Alt";
+    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) return "Ctrl";
+    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return "Shift";
+    if (vk == VK_LWIN || vk == VK_RWIN) return "Win";
+    if (vk == VK_CAPITAL) return "CapsLock";
     if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string(vk - VK_F1 + 1);
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::string(1, static_cast<char>(vk));
     if (vk == VK_TAB) return "Tab";
     if (vk == VK_RETURN) return "Enter";
+    if (vk == VK_BACK) return "Backspace";
     if (vk == VK_OEM_3) return "`";
     wchar_t name[64]{};
     UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
@@ -36,6 +42,19 @@ std::string vk_to_key_name(uint32_t vk) {
         return wide_to_utf8(name);
     }
     return "Key" + std::to_string(vk);
+}
+
+std::wstring to_lower_wide(std::wstring s) {
+    if (!s.empty()) {
+        CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    }
+    return s;
+}
+
+bool contains_ci_utf8(std::string_view haystack_utf8, const std::wstring& needle_lower) {
+    if (needle_lower.empty()) return true;
+    std::wstring h = to_lower_wide(utf8_to_wide(haystack_utf8));
+    return h.find(needle_lower) != std::wstring::npos;
 }
 } // namespace
 
@@ -173,8 +192,19 @@ void DockBarWindow::start_drawer_anim(DockTab target_tab, bool immediate, const 
     if (target_tab != DockTab::None) {
         rendered_tab_ = target_tab;
         if (target_tab == DockTab::PluginTab) rendered_plugin_tab_id_ = plugin_tab_id;
+        if (target_tab == DockTab::Settings && prev_tab != DockTab::Settings) {
+            settings_page_ = SettingsPage::Main;
+            search_focused_ = false;
+            hotkey_search_.clear();
+            hotkey_scroll_ = 0;
+        }
+        if (target_tab != DockTab::Settings) {
+            cancel_hotkey_recording();
+            search_focused_ = false;
+        }
     } else {
         cancel_hotkey_recording();
+        search_focused_ = false;
     }
 
     bool opening_or_open = (target_tab != DockTab::None);
@@ -322,6 +352,37 @@ void DockBarWindow::on_autohide_toggled() {
     }
 }
 
+void DockBarWindow::set_settings_page(SettingsPage page) {
+    if (settings_page_ == page) return;
+    cancel_hotkey_recording();
+    search_focused_ = false;
+    if (page != SettingsPage::Hotkeys) {
+        hotkey_search_.clear();
+        hotkey_scroll_ = 0;
+    }
+    settings_page_ = page;
+    tab_anim_active_ = true;
+    tab_anim_start_ = now_seconds();
+    tab_t_ = 0.0f;
+
+    int x, y, w, h;
+    compute_window_rect(x, y, w, h);
+    if (is_visible()) {
+        set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+    }
+    invalidate();
+}
+
+float DockBarWindow::settings_drawer_height() const {
+    switch (settings_page_) {
+        case SettingsPage::Main:       return 320.0f;
+        case SettingsPage::Hotkeys:    return 396.0f;
+        case SettingsPage::Toggles:    return 216.0f;
+        case SettingsPage::Appearance: return 296.0f;
+    }
+    return 320.0f;
+}
+
 void DockBarWindow::on_global_mouse_move(int sx, int sy) {
     if (!overlay_open_ || !cfg_.dock_bar_auto_hide || !hwnd_) return;
 
@@ -335,7 +396,7 @@ void DockBarWindow::on_global_mouse_move(int sx, int sy) {
     }
 
     int halo = static_cast<int>(std::lround(16.0f * dpi_scale_));
-    bool busy = (record_target_ != HotkeyRecordTarget::None) || dragging_slider_ || ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+    bool busy = (record_target_ != HotkeyRecordTarget::None) || search_focused_ || dragging_slider_ || ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
     if (at_edge || busy || contains_screen_point_halo(sx, sy, halo)) {
         if (hide_timer_armed_) {
             PostMessageW(hwnd_, kMsgEdgeCancelHide, 0, 0);
@@ -371,7 +432,7 @@ void DockBarWindow::compute_window_rect(int& x, int& y, int& w, int& h) {
             }
         } else {
             drawer_w = vertical ? 610.0f : 670.0f;
-            drawer_h = dt == DockTab::Settings ? 518.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
+            drawer_h = dt == DockTab::Settings ? settings_drawer_height() : (dt == DockTab::Board ? 276.0f : 196.0f);
         }
     }
 
@@ -509,7 +570,7 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
             }
         } else {
             target_dw = vertical ? 610.0f : 670.0f;
-            target_dh = dt == DockTab::Settings ? 518.0f : (dt == DockTab::Board ? 276.0f : 196.0f);
+            target_dh = dt == DockTab::Settings ? settings_drawer_height() : (dt == DockTab::Board ? 276.0f : 196.0f);
         }
     }
     plugin_drawer_rect_ = {};
@@ -773,123 +834,346 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
         add_btn({ px + 204.0f, py, 186.0f, 34.0f }, "Вернуть окна в экран", nullptr, false, false, [this] { if (cb_.on_bring_all_in_screen) cb_.on_bring_all_in_screen(); });
         add_btn({ px + 398.0f, py, 160.0f, 34.0f }, "Сброс пропорций", nullptr, false, false, [this] { if (cb_.on_reset_grid_weights) cb_.on_reset_grid_weights(); });
     } else if (dt == DockTab::Settings) {
-        // Row 1: Hotkeys
-        ui_draw::draw_text(dc, gpu_, "Горячие клавиши", { px, py, 200.0f, 20.0f }, 12.5f, theme_.text_primary, FontStyleKey::SemiBold);
-        py += 24.0f;
-        std::string hk1 = (record_target_ == HotkeyRecordTarget::ToggleOverlay) ? "Нажмите клавиши..." : ("Оверлей: " + cfg_.hotkey_display);
-        std::string hk2 = (record_target_ == HotkeyRecordTarget::CaptureWindow) ? "Нажмите клавиши..." : ("Захват: " + cfg_.capture_hotkey_display);
-        add_btn({ px, py, pw * 0.49f, 32.0f }, hk1, nullptr, record_target_ == HotkeyRecordTarget::ToggleOverlay, false, [this] {
-            record_target_ = (record_target_ == HotkeyRecordTarget::ToggleOverlay) ? HotkeyRecordTarget::None : HotkeyRecordTarget::ToggleOverlay;
-            if (record_target_ != HotkeyRecordTarget::None) SetForegroundWindow(hwnd_);
-            invalidate();
-        });
-        add_btn({ px + pw * 0.51f, py, pw * 0.49f, 32.0f }, hk2, nullptr, record_target_ == HotkeyRecordTarget::CaptureWindow, false, [this] {
-            record_target_ = (record_target_ == HotkeyRecordTarget::CaptureWindow) ? HotkeyRecordTarget::None : HotkeyRecordTarget::CaptureWindow;
-            if (record_target_ != HotkeyRecordTarget::None) SetForegroundWindow(hwnd_);
-            invalidate();
-        });
-        py += 40.0f;
+        search_input_rect_ = {};
 
-        // Row 2: Monitor & Dock Edge
-        auto mons = monitors_.monitors();
-        std::string mon_label = cur_mon_.label;
-        add_btn({ px, py, 200.0f, 30.0f }, "Монитор: " + mon_label, nullptr, false, false, [this, count = static_cast<int>(mons.size())] {
-            if (count > 1 && cb_.on_monitor_changed) cb_.on_monitor_changed((cfg_.monitor_index + 1) % count);
-        });
-
-        static constexpr const char* kEdges[] = { "Верх", "Низ", "Лево", "Право" };
-        float ex = px + 212.0f;
-        for (int i = 0; i < 4; ++i) {
-            DockEdge e = static_cast<DockEdge>(i);
-            add_btn({ ex + i * 74.0f, py, 68.0f, 30.0f }, kEdges[i], nullptr, cfg_.dock_bar_edge == e, false,
-                    [this, e] { if (cb_.on_dock_edge_changed) cb_.on_dock_edge_changed(e); }, 8.0f, 11.5f);
-        }
-        py += 38.0f;
-
-        // Row 3: Checkboxes + Notifications
-        RectF chk1{ px, py, 195.0f, 26.0f };
-        ui_draw::draw_checkbox(dc, gpu_, theme_, chk1, "Автоскрытие панели", cfg_.dock_bar_auto_hide, chk1.contains(mouse_dip_.x, mouse_dip_.y));
-        click_regions_.push_back({ chk1, [this] { if (cb_.on_toggle_autohide) cb_.on_toggle_autohide(); }, "chk_autohide" });
-
-        RectF chk2{ px + 205.0f, py, 140.0f, 26.0f };
-        ui_draw::draw_checkbox(dc, gpu_, theme_, chk2, "Точки фона", cfg_.show_backdrop_dots, chk2.contains(mouse_dip_.x, mouse_dip_.y));
-        click_regions_.push_back({ chk2, [this] { if (cb_.on_toggle_dots) cb_.on_toggle_dots(!cfg_.show_backdrop_dots); }, "chk_dots" });
-
-        add_btn({ px + 355.0f, py - 2.0f, 95.0f, 28.0f }, "Всегда", nullptr, cfg_.notification_mode == NotificationDisplayMode::Always, false,
-                [this] { if (cb_.on_notification_mode_changed) cb_.on_notification_mode_changed(NotificationDisplayMode::Always); }, 8.0f, 11.0f);
-        add_btn({ px + 455.0f, py - 2.0f, 110.0f, 28.0f }, "В оверлее", nullptr, cfg_.notification_mode == NotificationDisplayMode::OverlayOnly, false,
-                [this] { if (cb_.on_notification_mode_changed) cb_.on_notification_mode_changed(NotificationDisplayMode::OverlayOnly); }, 8.0f, 11.0f);
-        add_btn({ px + 570.0f, py - 2.0f, 52.0f, 28.0f }, "Тест", nullptr, false, false,
-                [this] { if (cb_.on_test_notification) cb_.on_test_notification(); }, 8.0f, 11.0f);
-        py += 32.0f;
-
-        // Row 3b: Drag mode segmented toggle (Live cell drag vs Ghost outline)
-        ui_draw::draw_text(dc, gpu_, "Перенос ячейки:", { px, py, 140.0f, 28.0f }, 12.0f, theme_.text_secondary);
-        add_btn({ px + 144.0f, py, 180.0f, 28.0f }, "Сразу за курсором", nullptr, cfg_.sync_window_during_drag, false,
-                [this] { if (!cfg_.sync_window_during_drag && cb_.on_toggle_sync_window_drag) cb_.on_toggle_sync_window_drag(true); }, 8.0f, 11.5f);
-        add_btn({ px + 332.0f, py, 165.0f, 28.0f }, "Ghost (контур)", nullptr, !cfg_.sync_window_during_drag, false,
-                [this] { if (cfg_.sync_window_during_drag && cb_.on_toggle_sync_window_drag) cb_.on_toggle_sync_window_drag(false); }, 8.0f, 11.5f);
-        py += 34.0f;
-
-        // Row 3c: Cell controls (Gear / Close) visibility mode
-        ui_draw::draw_text(dc, gpu_, "Кнопки ячейки:", { px, py, 140.0f, 28.0f }, 12.0f, theme_.text_secondary);
-        add_btn({ px + 144.0f, py, 158.0f, 28.0f }, "Alt (под курсором)", nullptr, cfg_.tile_controls_mode == TileControlsDisplayMode::AltHovered, false,
-                [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::AltHovered && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::AltHovered); }, 8.0f, 11.5f);
-        add_btn({ px + 308.0f, py, 112.0f, 28.0f }, "Alt (все)", nullptr, cfg_.tile_controls_mode == TileControlsDisplayMode::AltAll, false,
-                [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::AltAll && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::AltAll); }, 8.0f, 11.5f);
-        add_btn({ px + 426.0f, py, 104.0f, 28.0f }, "Всегда", nullptr, cfg_.tile_controls_mode == TileControlsDisplayMode::Always, false,
-                [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::Always && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::Always); }, 8.0f, 11.5f);
-        py += 34.0f;
-
-        // Row 4: Global Hidden Opacity Slider
-        ui_draw::draw_text(dc, gpu_, "Общая прозрачность в скрытом режиме:", { px, py, 270.0f, 24.0f }, 12.0f, theme_.text_secondary);
-        RectF g_slider{ px + 275.0f, py, pw - 330.0f, 24.0f };
-        ui_draw::draw_slider(dc, theme_, g_slider, cfg_.hidden_opacity / 100.0f, g_slider.contains(mouse_dip_.x, mouse_dip_.y));
-        slider_regions_.push_back({ g_slider, "" });
-        ui_draw::draw_text(dc, gpu_, std::to_string(cfg_.hidden_opacity) + "%", { g_slider.right() + 6.0f, py, 46.0f, 24.0f },
-                           12.0f, theme_.text_primary, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
-        py += 34.0f;
-
-        // Row 5: Per-tile visibility & opacity list
-        ui_draw::draw_text(dc, gpu_, "Видимость окон и виджетов в скрытом режиме:", { px, py, 360.0f, 20.0f }, 12.0f, theme_.text_primary, FontStyleKey::SemiBold);
-        py += 24.0f;
-
-        const auto& tiles = cfg_.active_board().tiles;
-        if (tiles.empty()) {
-            ui_draw::draw_text(dc, gpu_, "На текущей доске пока нет окон или виджетов.", { px, py + 12.0f, pw, 24.0f },
-                               12.0f, theme_.text_muted, FontStyleKey::Regular, DWRITE_TEXT_ALIGNMENT_CENTER);
-        } else {
-            int max_rows = std::max(1, static_cast<int>((drawer_r.bottom() - py - 24.0f) / 34.0f));
-            per_tile_scroll_ = std::clamp(per_tile_scroll_, 0, std::max(0, static_cast<int>(tiles.size()) - max_rows));
-            for (int i = per_tile_scroll_; i < static_cast<int>(tiles.size()) && (i - per_tile_scroll_) < max_rows; ++i) {
-                const auto& t = tiles[i];
-                RectF row_r{ px, py, pw, 30.0f };
-                ui_draw::fill_rounded_rect(dc, row_r, 8.0f, theme_.surface_card);
-
-                RectF ckr{ row_r.x + 8.0f, row_r.y + 2.0f, 230.0f, 26.0f };
-                std::string label = t.title.empty() ? grid_layout::tile_kind_to_string(t.kind) : t.title;
-                ui_draw::draw_checkbox(dc, gpu_, theme_, ckr, label, t.visible_when_hidden, ckr.contains(mouse_dip_.x, mouse_dip_.y));
-                std::string tid = t.id;
-                bool cur_vis = t.visible_when_hidden;
-                std::optional<int> cur_op = t.hidden_opacity_override;
-                click_regions_.push_back({ ckr, [this, tid, cur_vis, cur_op] {
-                    if (cb_.on_tile_visibility_changed) cb_.on_tile_visibility_changed(tid, !cur_vis, cur_op);
-                }, "tvis_" + tid });
-
-                int eff_op = t.hidden_opacity_override.value_or(cfg_.hidden_opacity);
-                RectF tsl{ row_r.x + 248.0f, row_r.y + 3.0f, row_r.w - 314.0f, 24.0f };
-                ui_draw::draw_slider(dc, theme_, tsl, eff_op / 100.0f, tsl.contains(mouse_dip_.x, mouse_dip_.y), !t.visible_when_hidden);
-                if (t.visible_when_hidden) slider_regions_.push_back({ tsl, tid });
-
-                std::string val_s = !t.visible_when_hidden ? "Скрыто" : (std::to_string(eff_op) + "%");
-                ui_draw::draw_text(dc, gpu_, val_s, { tsl.right() + 6.0f, row_r.y, 54.0f, 30.0f },
-                                   11.5f, theme_.text_secondary, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
+        auto draw_subpage_header = [&](std::string_view title, std::string_view subtitle) {
+            ui_draw::IconId i_back = ui_draw::IconId::ArrowLeft;
+            add_btn({ px, py, 82.0f, 28.0f }, "Назад", &i_back, false, false, [this] {
+                set_settings_page(SettingsPage::Main);
+            }, 8.0f, 11.5f);
+            ui_draw::draw_text(dc, gpu_, title, { px + 92.0f, py - 1.0f, pw - 92.0f, 22.0f },
+                               14.0f, theme_.text_primary, FontStyleKey::SemiBold);
+            if (!subtitle.empty()) {
+                ui_draw::draw_text(dc, gpu_, subtitle, { px + 92.0f, py + 17.0f, pw - 92.0f, 16.0f },
+                                   11.0f, theme_.text_secondary);
+                py += 40.0f;
+            } else {
                 py += 34.0f;
             }
-        }
+        };
 
-        if (!status_hint_.empty()) {
-            ui_draw::draw_text(dc, gpu_, status_hint_, { px, drawer_r.bottom() - 22.0f, pw, 18.0f }, 11.0f, theme_.warning);
+        if (settings_page_ == SettingsPage::Main) {
+            // Compact top category navigation buttons
+            float gap = 8.0f;
+            float btn_w = (pw - gap * 2.0f) / 3.0f;
+            ui_draw::IconId i_hk = ui_draw::IconId::Keyboard;
+            ui_draw::IconId i_tg = ui_draw::IconId::Sliders;
+            ui_draw::IconId i_ap = ui_draw::IconId::Appearance;
+
+            add_btn({ px, py, btn_w, 34.0f }, "Горячие клавиши", &i_hk, false, false, [this] {
+                set_settings_page(SettingsPage::Hotkeys);
+            }, 9.0f, 12.0f);
+            add_btn({ px + btn_w + gap, py, btn_w, 34.0f }, "Переключатели", &i_tg, false, false, [this] {
+                set_settings_page(SettingsPage::Toggles);
+            }, 9.0f, 12.0f);
+            add_btn({ px + (btn_w + gap) * 2.0f, py, btn_w, 34.0f }, "Внешний вид", &i_ap, false, false, [this] {
+                set_settings_page(SettingsPage::Appearance);
+            }, 9.0f, 12.0f);
+            py += 44.0f;
+
+            ui_draw::fill_rounded_rect(dc, { px, py, pw, 1.0f }, 0.5f, theme_.border_subtle.with_alpha(0.55f));
+            py += 12.0f;
+
+            // Global Hidden Opacity Slider
+            ui_draw::draw_text(dc, gpu_, "Общая прозрачность в скрытом режиме:", { px, py, 270.0f, 24.0f }, 12.0f, theme_.text_secondary);
+            RectF g_slider{ px + 275.0f, py, pw - 330.0f, 24.0f };
+            ui_draw::draw_slider(dc, theme_, g_slider, cfg_.hidden_opacity / 100.0f, g_slider.contains(mouse_dip_.x, mouse_dip_.y));
+            slider_regions_.push_back({ g_slider, "" });
+            ui_draw::draw_text(dc, gpu_, std::to_string(cfg_.hidden_opacity) + "%", { g_slider.right() + 6.0f, py, 46.0f, 24.0f },
+                               12.0f, theme_.text_primary, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
+            py += 34.0f;
+
+            // Per-tile visibility & opacity list
+            ui_draw::draw_text(dc, gpu_, "Видимость окон и виджетов в скрытом режиме:", { px, py, 360.0f, 20.0f }, 12.0f, theme_.text_primary, FontStyleKey::SemiBold);
+            py += 24.0f;
+
+            const auto& tiles = cfg_.active_board().tiles;
+            if (tiles.empty()) {
+                ui_draw::draw_text(dc, gpu_, "На текущей доске пока нет окон или виджетов.", { px, py + 12.0f, pw, 24.0f },
+                                   12.0f, theme_.text_muted, FontStyleKey::Regular, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                int max_rows = std::max(1, static_cast<int>((drawer_r.bottom() - py - 14.0f) / 34.0f));
+                per_tile_scroll_ = std::clamp(per_tile_scroll_, 0, std::max(0, static_cast<int>(tiles.size()) - max_rows));
+                for (int i = per_tile_scroll_; i < static_cast<int>(tiles.size()) && (i - per_tile_scroll_) < max_rows; ++i) {
+                    const auto& t = tiles[i];
+                    RectF row_r{ px, py, pw, 30.0f };
+                    ui_draw::fill_rounded_rect(dc, row_r, 8.0f, theme_.surface_card);
+
+                    RectF ckr{ row_r.x + 8.0f, row_r.y + 2.0f, 230.0f, 26.0f };
+                    std::string label = t.title.empty() ? grid_layout::tile_kind_to_string(t.kind) : t.title;
+                    ui_draw::draw_checkbox(dc, gpu_, theme_, ckr, label, t.visible_when_hidden, ckr.contains(mouse_dip_.x, mouse_dip_.y));
+                    std::string tid = t.id;
+                    bool cur_vis = t.visible_when_hidden;
+                    std::optional<int> cur_op = t.hidden_opacity_override;
+                    click_regions_.push_back({ ckr, [this, tid, cur_vis, cur_op] {
+                        if (cb_.on_tile_visibility_changed) cb_.on_tile_visibility_changed(tid, !cur_vis, cur_op);
+                    }, "tvis_" + tid });
+
+                    int eff_op = t.hidden_opacity_override.value_or(cfg_.hidden_opacity);
+                    RectF tsl{ row_r.x + 248.0f, row_r.y + 3.0f, row_r.w - 314.0f, 24.0f };
+                    ui_draw::draw_slider(dc, theme_, tsl, eff_op / 100.0f, tsl.contains(mouse_dip_.x, mouse_dip_.y), !t.visible_when_hidden);
+                    if (t.visible_when_hidden) slider_regions_.push_back({ tsl, tid });
+
+                    std::string val_s = !t.visible_when_hidden ? "Скрыто" : (std::to_string(eff_op) + "%");
+                    ui_draw::draw_text(dc, gpu_, val_s, { tsl.right() + 6.0f, row_r.y, 54.0f, 30.0f },
+                                       11.5f, theme_.text_secondary, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    py += 34.0f;
+                }
+            }
+        } else if (settings_page_ == SettingsPage::Hotkeys) {
+            draw_subpage_header("Сочетания клавиш", "Сочетания клавиш для быстрой навигации и управления.");
+
+            // Search bar (matches reference design)
+            search_input_rect_ = { px, py, pw, 32.0f };
+            bool s_hov = search_input_rect_.contains(mouse_dip_.x, mouse_dip_.y);
+            ui_draw::fill_rounded_rect(dc, search_input_rect_, 8.0f, theme_.input_bg);
+            ColorF s_border = search_focused_ ? theme_.border_accent : (s_hov ? theme_.border_accent.with_alpha(0.5f) : theme_.border_subtle);
+            ui_draw::stroke_rounded_rect(dc, search_input_rect_, 8.0f, search_focused_ ? 1.4f : 1.0f, s_border);
+
+            ui_draw::draw_icon(dc, ui_draw::IconId::Search, { px + 10.0f, py + 9.0f, 14.0f, 14.0f }, theme_.text_muted, 1.6f);
+            RectF text_r{ px + 30.0f, py, pw - (hotkey_search_.empty() ? 40.0f : 64.0f), 32.0f };
+            if (hotkey_search_.empty()) {
+                std::string ph = search_focused_ ? "|" : "Поиск по сочетаниям клавиш...";
+                ui_draw::draw_text(dc, gpu_, ph, text_r, 12.0f,
+                                   search_focused_ ? theme_.text_primary : theme_.text_muted);
+            } else {
+                std::string q_utf8 = wide_to_utf8(hotkey_search_);
+                if (search_focused_) q_utf8 += "|";
+                ui_draw::draw_text(dc, gpu_, q_utf8, text_r, 12.0f, theme_.text_primary);
+
+                RectF clr_r{ search_input_rect_.right() - 26.0f, py + 4.0f, 22.0f, 24.0f };
+                bool clr_hov = clr_r.contains(mouse_dip_.x, mouse_dip_.y);
+                ui_draw::draw_icon(dc, ui_draw::IconId::Close, clr_r.inset(5.0f, 6.0f),
+                                   clr_hov ? theme_.text_primary : theme_.text_muted, 1.5f);
+                click_regions_.push_back({ clr_r, [this] {
+                    hotkey_search_.clear();
+                    hotkey_scroll_ = 0;
+                    invalidate();
+                }, "hk_search_clear" });
+            }
+            py += 42.0f;
+
+            struct HotkeyRowDef {
+                const char* group;
+                const char* title;
+                HotkeyRecordTarget target;
+                uint32_t vk;
+                std::string display;
+            };
+
+            const std::vector<HotkeyRowDef> all_rows = {
+                { "Оверлей", "Открыть / скрыть оверлей", HotkeyRecordTarget::ToggleOverlay, cfg_.hotkey_vk, cfg_.hotkey_display },
+                { "Оверлей", "Захват активного окна", HotkeyRecordTarget::CaptureWindow, cfg_.capture_hotkey_vk, cfg_.capture_hotkey_display },
+                { "Управление ячейками", "Перенос ячейки (удержание + ЛКМ)", HotkeyRecordTarget::DragModifier, cfg_.drag_hotkey_vk, cfg_.drag_hotkey_display },
+                { "Управление ячейками", "Показ кнопок ячейки (удержание)", HotkeyRecordTarget::ControlsModifier, cfg_.controls_hotkey_vk, cfg_.controls_hotkey_display }
+            };
+
+            std::wstring needle = to_lower_wide(hotkey_search_);
+            auto matches_search = [&](const HotkeyRowDef& row) {
+                if (needle.empty()) return true;
+                if (contains_ci_utf8(row.title, needle)) return true;
+                if (contains_ci_utf8(row.group, needle)) return true;
+                if (!row.display.empty() && contains_ci_utf8(row.display, needle)) return true;
+                if (row.vk == 0 && contains_ci_utf8("отключено", needle)) return true;
+                return false;
+            };
+
+            // Group matching rows while preserving order
+            struct HotkeyGroup {
+                std::string name;
+                std::vector<HotkeyRowDef> items;
+            };
+            std::vector<HotkeyGroup> groups;
+            for (const auto& r : all_rows) {
+                if (!matches_search(r)) continue;
+                if (groups.empty() || groups.back().name != r.group) {
+                    groups.push_back({ r.group, { r } });
+                } else {
+                    groups.back().items.push_back(r);
+                }
+            }
+
+            if (groups.empty()) {
+                ui_draw::draw_text(dc, gpu_, "Ничего не найдено", { px, py + 28.0f, pw, 26.0f },
+                                   12.5f, theme_.text_muted, FontStyleKey::Regular, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                constexpr float kRowH = 40.0f;
+                for (const auto& grp : groups) {
+                    ui_draw::draw_text(dc, gpu_, grp.name, { px + 2.0f, py, pw, 20.0f },
+                                       12.0f, theme_.text_secondary, FontStyleKey::SemiBold);
+                    py += 24.0f;
+
+                    float card_h = kRowH * static_cast<float>(grp.items.size());
+                    RectF card_r{ px, py, pw, card_h };
+                    ui_draw::fill_rounded_rect(dc, card_r, 10.0f, theme_.surface_card);
+                    ui_draw::stroke_rounded_rect(dc, card_r, 10.0f, 1.0f, theme_.border_subtle);
+
+                    for (size_t i = 0; i < grp.items.size(); ++i) {
+                        const auto& item = grp.items[i];
+                        float ry = py + static_cast<float>(i) * kRowH;
+                        if (i > 0) {
+                            ui_draw::fill_rounded_rect(dc, { px + 1.0f, ry, pw - 2.0f, 1.0f }, 0.0f,
+                                                       theme_.border_subtle.with_alpha(0.55f));
+                        }
+
+                        bool is_rec = (record_target_ == item.target);
+                        bool has_bind = (item.vk != 0 && !item.display.empty());
+
+                        // Action title on the left
+                        ui_draw::draw_text(dc, gpu_, item.title, { px + 14.0f, ry, pw - 230.0f, kRowH },
+                                           12.5f, theme_.text_primary, FontStyleKey::SemiBold);
+
+                        // Right side: Trash icon (when bound) + Keycap pill button
+                        float right_x = px + pw - 12.0f;
+                        if (has_bind && !is_rec) {
+                            RectF trash_r{ right_x - 26.0f, ry + (kRowH - 26.0f) * 0.5f, 26.0f, 26.0f };
+                            bool tr_hov = trash_r.contains(mouse_dip_.x, mouse_dip_.y);
+                            if (tr_hov) {
+                                ui_draw::fill_rounded_rect(dc, trash_r, 7.0f, theme_.danger_base.with_alpha(0.22f));
+                            }
+                            ui_draw::draw_icon(dc, ui_draw::IconId::Trash, trash_r.inset(5.0f, 5.0f),
+                                               tr_hov ? theme_.danger_hover : theme_.text_muted, 1.55f);
+                            HotkeyRecordTarget tgt = item.target;
+                            click_regions_.push_back({ trash_r, [this, tgt] {
+                                cancel_hotkey_recording();
+                                if (cb_.on_hotkey_recorded) cb_.on_hotkey_recorded(tgt, 0, 0, "");
+                            }, "hk_del_" + std::to_string(static_cast<int>(tgt)) });
+                            right_x = trash_r.x - 8.0f;
+                        }
+
+                        std::string pill_text = is_rec
+                            ? "Нажмите клавишу..."
+                            : (has_bind ? item.display : "+ Назначить");
+                        float pill_w = std::clamp<float>(static_cast<float>(pill_text.size()) * 7.2f + 26.0f, 76.0f, 196.0f);
+                        RectF pill_r{ right_x - pill_w, ry + (kRowH - 26.0f) * 0.5f, pill_w, 26.0f };
+                        bool p_hov = pill_r.contains(mouse_dip_.x, mouse_dip_.y);
+
+                        ColorF p_bg = is_rec
+                            ? theme_.accent_primary
+                            : (has_bind ? (p_hov ? theme_.control_hover : theme_.surface_header)
+                                        : (p_hov ? theme_.control_hover : theme_.control_idle.with_alpha(0.6f)));
+                        ColorF p_brd = is_rec
+                            ? theme_.border_accent
+                            : (p_hov ? theme_.border_accent : theme_.border_subtle);
+                        ColorF p_fg = is_rec
+                            ? theme_.text_primary
+                            : (has_bind ? theme_.text_primary : theme_.text_muted);
+
+                        ui_draw::fill_rounded_rect(dc, pill_r, 12.0f, p_bg);
+                        ui_draw::stroke_rounded_rect(dc, pill_r, 12.0f, 1.0f, p_brd);
+                        ui_draw::draw_text(dc, gpu_, pill_text, pill_r.inset(8.0f, 0.0f), 11.5f, p_fg,
+                                           FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+                        HotkeyRecordTarget tgt = item.target;
+                        click_regions_.push_back({ pill_r, [this, tgt] {
+                            search_focused_ = false;
+                            record_target_ = (record_target_ == tgt) ? HotkeyRecordTarget::None : tgt;
+                            status_hint_.clear();
+                            if (record_target_ != HotkeyRecordTarget::None) {
+                                SetForegroundWindow(hwnd_);
+                                SetFocus(hwnd_);
+                            }
+                            invalidate();
+                        }, "hk_set_" + std::to_string(static_cast<int>(tgt)) });
+                    }
+                    py += card_h + 14.0f;
+                }
+            }
+
+            if (!status_hint_.empty()) {
+                ui_draw::draw_text(dc, gpu_, status_hint_, { px, drawer_r.bottom() - 22.0f, pw, 18.0f }, 11.0f, theme_.warning);
+            }
+        } else if (settings_page_ == SettingsPage::Toggles) {
+            draw_subpage_header("Переключатели", "Режимы поведения кнопок ячейки и активного экрана.");
+
+            // Card container
+            RectF card_r{ px, py, pw, 118.0f };
+            ui_draw::fill_rounded_rect(dc, card_r, 10.0f, theme_.surface_card);
+            ui_draw::stroke_rounded_rect(dc, card_r, 10.0f, 1.0f, theme_.border_subtle);
+
+            float cy = py + 14.0f;
+            float cx = px + 14.0f;
+
+            // Row 1: Tile controls mode
+            std::string key_lbl = cfg_.controls_hotkey_display.empty() ? "Клавиша" : cfg_.controls_hotkey_display;
+            ui_draw::draw_text(dc, gpu_, "Кнопки ячейки:", { cx, cy, 136.0f, 30.0f }, 12.5f, theme_.text_primary, FontStyleKey::SemiBold);
+            add_btn({ cx + 140.0f, cy, 164.0f, 30.0f }, key_lbl + " (под курсором)", nullptr,
+                    cfg_.tile_controls_mode == TileControlsDisplayMode::AltHovered, false,
+                    [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::AltHovered && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::AltHovered); }, 8.0f, 11.5f);
+            add_btn({ cx + 312.0f, cy, 112.0f, 30.0f }, key_lbl + " (все)", nullptr,
+                    cfg_.tile_controls_mode == TileControlsDisplayMode::AltAll, false,
+                    [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::AltAll && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::AltAll); }, 8.0f, 11.5f);
+            add_btn({ cx + 432.0f, cy, 104.0f, 30.0f }, "Всегда", nullptr,
+                    cfg_.tile_controls_mode == TileControlsDisplayMode::Always, false,
+                    [this] { if (cfg_.tile_controls_mode != TileControlsDisplayMode::Always && cb_.on_tile_controls_mode_changed) cb_.on_tile_controls_mode_changed(TileControlsDisplayMode::Always); }, 8.0f, 11.5f);
+
+            cy += 44.0f;
+            ui_draw::fill_rounded_rect(dc, { px + 1.0f, cy, pw - 2.0f, 1.0f }, 0.0f, theme_.border_subtle.with_alpha(0.55f));
+            cy += 14.0f;
+
+            // Row 2: Active monitor switcher
+            auto mons = monitors_.monitors();
+            ui_draw::draw_text(dc, gpu_, "Активный монитор:", { cx, cy, 136.0f, 30.0f }, 12.5f, theme_.text_primary, FontStyleKey::SemiBold);
+            ui_draw::IconId i_mon = ui_draw::IconId::Monitor;
+            add_btn({ cx + 140.0f, cy, 240.0f, 30.0f }, cur_mon_.label, &i_mon, false, false,
+                    [this, count = static_cast<int>(mons.size())] {
+                        if (count > 1 && cb_.on_monitor_changed) cb_.on_monitor_changed((cfg_.monitor_index + 1) % count);
+                    }, 8.0f, 11.5f);
+        } else if (settings_page_ == SettingsPage::Appearance) {
+            draw_subpage_header("Внешний вид", "Перенос ячейки, уведомления, фон и расположение панели.");
+
+            RectF card_r{ px, py, pw, 206.0f };
+            ui_draw::fill_rounded_rect(dc, card_r, 10.0f, theme_.surface_card);
+            ui_draw::stroke_rounded_rect(dc, card_r, 10.0f, 1.0f, theme_.border_subtle);
+
+            float cy = py + 12.0f;
+            float cx = px + 14.0f;
+
+            // Row 1: Drag mode (Перенос ячейки)
+            ui_draw::draw_text(dc, gpu_, "Перенос ячейки:", { cx, cy, 146.0f, 30.0f }, 12.5f, theme_.text_primary, FontStyleKey::SemiBold);
+            add_btn({ cx + 150.0f, cy, 180.0f, 30.0f }, "Сразу за курсором", nullptr, cfg_.sync_window_during_drag, false,
+                    [this] { if (!cfg_.sync_window_during_drag && cb_.on_toggle_sync_window_drag) cb_.on_toggle_sync_window_drag(true); }, 8.0f, 11.5f);
+            add_btn({ cx + 338.0f, cy, 165.0f, 30.0f }, "Ghost (контур)", nullptr, !cfg_.sync_window_during_drag, false,
+                    [this] { if (cfg_.sync_window_during_drag && cb_.on_toggle_sync_window_drag) cb_.on_toggle_sync_window_drag(false); }, 8.0f, 11.5f);
+            cy += 42.0f;
+
+            ui_draw::fill_rounded_rect(dc, { px + 1.0f, cy, pw - 2.0f, 1.0f }, 0.0f, theme_.border_subtle.with_alpha(0.55f));
+            cy += 10.0f;
+
+            // Row 2: Notifications (Уведомления)
+            ui_draw::draw_text(dc, gpu_, "Уведомления:", { cx, cy, 146.0f, 30.0f }, 12.5f, theme_.text_primary, FontStyleKey::SemiBold);
+            add_btn({ cx + 150.0f, cy, 100.0f, 30.0f }, "Всегда", nullptr, cfg_.notification_mode == NotificationDisplayMode::Always, false,
+                    [this] { if (cb_.on_notification_mode_changed) cb_.on_notification_mode_changed(NotificationDisplayMode::Always); }, 8.0f, 11.5f);
+            add_btn({ cx + 258.0f, cy, 116.0f, 30.0f }, "В оверлее", nullptr, cfg_.notification_mode == NotificationDisplayMode::OverlayOnly, false,
+                    [this] { if (cb_.on_notification_mode_changed) cb_.on_notification_mode_changed(NotificationDisplayMode::OverlayOnly); }, 8.0f, 11.5f);
+            add_btn({ cx + 382.0f, cy, 68.0f, 30.0f }, "Тест", nullptr, false, false,
+                    [this] { if (cb_.on_test_notification) cb_.on_test_notification(); }, 8.0f, 11.5f);
+            cy += 42.0f;
+
+            ui_draw::fill_rounded_rect(dc, { px + 1.0f, cy, pw - 2.0f, 1.0f }, 0.0f, theme_.border_subtle.with_alpha(0.55f));
+            cy += 10.0f;
+
+            // Row 3: Panel orientation (Ориентация панели)
+            static constexpr const char* kEdges[] = { "Верх", "Низ", "Лево", "Право" };
+            ui_draw::draw_text(dc, gpu_, "Ориентация панели:", { cx, cy, 146.0f, 30.0f }, 12.5f, theme_.text_primary, FontStyleKey::SemiBold);
+            for (int i = 0; i < 4; ++i) {
+                DockEdge e = static_cast<DockEdge>(i);
+                add_btn({ cx + 150.0f + i * 80.0f, cy, 72.0f, 30.0f }, kEdges[i], nullptr, cfg_.dock_bar_edge == e, false,
+                        [this, e] { if (cb_.on_dock_edge_changed) cb_.on_dock_edge_changed(e); }, 8.0f, 11.5f);
+            }
+            cy += 42.0f;
+
+            ui_draw::fill_rounded_rect(dc, { px + 1.0f, cy, pw - 2.0f, 1.0f }, 0.0f, theme_.border_subtle.with_alpha(0.55f));
+            cy += 10.0f;
+
+            // Row 4: Checkboxes (Точки фона & Автоскрытие панели)
+            RectF chk_dots{ cx, cy, 180.0f, 28.0f };
+            ui_draw::draw_checkbox(dc, gpu_, theme_, chk_dots, "Точки фона", cfg_.show_backdrop_dots, chk_dots.contains(mouse_dip_.x, mouse_dip_.y));
+            click_regions_.push_back({ chk_dots, [this] { if (cb_.on_toggle_dots) cb_.on_toggle_dots(!cfg_.show_backdrop_dots); }, "chk_dots" });
+
+            RectF chk_auto{ cx + 200.0f, cy, 220.0f, 28.0f };
+            ui_draw::draw_checkbox(dc, gpu_, theme_, chk_auto, "Автоскрытие панели", cfg_.dock_bar_auto_hide, chk_auto.contains(mouse_dip_.x, mouse_dip_.y));
+            click_regions_.push_back({ chk_auto, [this] { if (cb_.on_toggle_autohide) cb_.on_toggle_autohide(); }, "chk_autohide" });
         }
     } else if (dt == DockTab::Plugins) {
         int active_n = plugins_.active_count();
@@ -931,6 +1215,7 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
 int DockBarWindow::hit_test_hover_key(PointF pt) const {
     if (pt.x < -500.0f) return -1;
+    if (!search_input_rect_.empty() && search_input_rect_.contains(pt.x, pt.y)) return 20000;
     for (size_t i = 0; i < slider_regions_.size(); ++i) {
         if (slider_regions_[i].rect.contains(pt.x, pt.y)) return 10000 + static_cast<int>(i);
     }
@@ -946,6 +1231,25 @@ void DockBarWindow::handle_hotkey_keydown(WPARAM vk) {
         cancel_hotkey_recording();
         return;
     }
+
+    // Hold-key hotkeys (DragModifier, ControlsModifier) accept any single key including Alt/Ctrl/Shift/Space
+    if (record_target_ == HotkeyRecordTarget::DragModifier ||
+        record_target_ == HotkeyRecordTarget::ControlsModifier) {
+        uint32_t norm_vk = static_cast<uint32_t>(vk);
+        if (norm_vk == VK_LMENU || norm_vk == VK_RMENU) norm_vk = VK_MENU;
+        else if (norm_vk == VK_LCONTROL || norm_vk == VK_RCONTROL) norm_vk = VK_CONTROL;
+        else if (norm_vk == VK_LSHIFT || norm_vk == VK_RSHIFT) norm_vk = VK_SHIFT;
+        else if (norm_vk == VK_RWIN) norm_vk = VK_LWIN;
+
+        std::string disp = vk_to_key_name(norm_vk);
+        auto target = record_target_;
+        record_target_ = HotkeyRecordTarget::None;
+        status_hint_.clear();
+        if (cb_.on_hotkey_recorded) cb_.on_hotkey_recorded(target, 0, norm_vk, disp);
+        invalidate();
+        return;
+    }
+
     if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
         vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
         vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
@@ -1041,7 +1345,7 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 handled = true;
                 cancel_auto_hide_check();
                 if (cfg_.dock_bar_auto_hide && auto_revealed_ &&
-                    record_target_ == HotkeyRecordTarget::None && !dragging_slider_ &&
+                    record_target_ == HotkeyRecordTarget::None && !search_focused_ && !dragging_slider_ &&
                     (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
                     POINT cur{};
                     GetCursorPos(&cur);
@@ -1099,6 +1403,20 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                     return 0;
                 }
             }
+            // Focus / unfocus hotkey search box
+            if (active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Hotkeys &&
+                !search_input_rect_.empty() && search_input_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                cancel_hotkey_recording();
+                search_focused_ = true;
+                SetForegroundWindow(hwnd_);
+                SetFocus(hwnd_);
+                invalidate();
+                return 0;
+            }
+            if (search_focused_) {
+                search_focused_ = false;
+                invalidate();
+            }
             return 0;
         }
         case WM_LBUTTONUP:
@@ -1112,8 +1430,28 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             }
             break;
         }
+        case WM_KILLFOCUS: {
+            if (search_focused_) {
+                search_focused_ = false;
+                invalidate();
+            }
+            break;
+        }
+        case WM_CHAR: {
+            if (search_focused_ && active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Hotkeys) {
+                handled = true;
+                wchar_t ch = static_cast<wchar_t>(wparam);
+                if (ch >= 32 && ch != 0x7F && hotkey_search_.size() < 48) {
+                    hotkey_search_.push_back(ch);
+                    hotkey_scroll_ = 0;
+                    invalidate();
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_MOUSEWHEEL: {
-            if (active_tab_ == DockTab::Settings) {
+            if (active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Main) {
                 handled = true;
                 int delta = GET_WHEEL_DELTA_WPARAM(wparam);
                 per_tile_scroll_ = std::max(0, per_tile_scroll_ + (delta > 0 ? -1 : 1));
@@ -1129,9 +1467,32 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 handle_hotkey_keydown(wparam);
                 return 0;
             }
+            if (search_focused_ && active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Hotkeys) {
+                handled = true;
+                if (wparam == VK_ESCAPE) {
+                    if (!hotkey_search_.empty()) {
+                        hotkey_search_.clear();
+                    } else {
+                        search_focused_ = false;
+                    }
+                    invalidate();
+                    return 0;
+                }
+                if (wparam == VK_BACK && !hotkey_search_.empty()) {
+                    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) hotkey_search_.clear();
+                    else hotkey_search_.pop_back();
+                    invalidate();
+                    return 0;
+                }
+                return 0;
+            }
             if (wparam == VK_ESCAPE && active_tab_ != DockTab::None) {
                 handled = true;
-                close_drawer();
+                if (active_tab_ == DockTab::Settings && settings_page_ != SettingsPage::Main) {
+                    set_settings_page(SettingsPage::Main);
+                } else {
+                    close_drawer();
+                }
                 return 0;
             }
             break;

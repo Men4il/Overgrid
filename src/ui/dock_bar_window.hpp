@@ -13,7 +13,8 @@
 namespace overgrid {
 
 enum class DockTab { None, Board, Settings, Plugins, PluginTab };
-enum class HotkeyRecordTarget { None, ToggleOverlay, CaptureWindow };
+enum class SettingsPage { Main, Hotkeys, Toggles, Appearance };
+enum class HotkeyRecordTarget { None, ToggleOverlay, CaptureWindow, DragModifier, ControlsModifier };
 
 /// Compact GPU DirectComposition configuration hub bar & 3-section drawer.
 /// Sized tightly to its active bounds (NOT full-screen) and uses a dedicated 4px Win32
@@ -59,6 +60,7 @@ public:
     void close_drawer();
     bool is_drawer_open() const { return active_tab_ != DockTab::None; }
     bool is_recording_hotkey() const { return record_target_ != HotkeyRecordTarget::None; }
+    bool is_typing_search() const { return search_focused_; }
     void cancel_hotkey_recording();
     bool contains_screen_point(int sx, int sy) const;
     bool contains_screen_point_halo(int sx, int sy, int halo_px) const;
@@ -99,7 +101,9 @@ private:
     void cancel_auto_hide_check();
     void start_reveal_anim(bool target_visible, bool immediate = false);
     void start_drawer_anim(DockTab target_tab, bool immediate = false, const std::string& plugin_tab_id = "");
+    void set_settings_page(SettingsPage page);
     void compute_window_rect(int& x, int& y, int& w, int& h);
+    float settings_drawer_height() const;
     void handle_hotkey_keydown(WPARAM vk);
     int hit_test_hover_key(PointF pt) const;
 
@@ -123,6 +127,11 @@ private:
     bool plugin_drawer_anim_requested_ = false;
     PluginDrawCache plugin_draw_cache_;
     HotkeyRecordTarget record_target_ = HotkeyRecordTarget::None;
+    SettingsPage settings_page_ = SettingsPage::Main;
+    std::wstring hotkey_search_;
+    bool search_focused_ = false;
+    RectF search_input_rect_{};
+    int hotkey_scroll_ = 0;
     std::string status_hint_;
 
     // Smooth GPU animation states (0% CPU when idle)

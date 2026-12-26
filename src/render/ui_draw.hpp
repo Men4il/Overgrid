@@ -40,7 +40,12 @@ enum class IconId {
     Folder,
     Upload,
     Monitor,
-    Check
+    Check,
+    Search,
+    ArrowLeft,
+    Keyboard,
+    Sliders,
+    Appearance
 };
 
 // RAII binding of a per-window reusable ID2D1SolidColorBrush (zero COM allocations per primitive)

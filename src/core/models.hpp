@@ -133,6 +133,14 @@ struct OverlayConfig {
     uint32_t capture_hotkey_vk = 0x47;
     std::string capture_hotkey_display = "Ctrl + Shift + G";
 
+    // Default tile drag hold hotkey: Space (+ LMB)
+    uint32_t drag_hotkey_vk = VK_SPACE;
+    std::string drag_hotkey_display = "Space";
+
+    // Default tile controls hold hotkey: Alt
+    uint32_t controls_hotkey_vk = VK_MENU;
+    std::string controls_hotkey_display = "Alt";
+
     int hidden_opacity = 35;
     int open_backdrop_opacity = 75;
     int monitor_index = 0;

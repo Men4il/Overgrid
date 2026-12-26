@@ -130,7 +130,7 @@ bool AppController::initialize() {
     input_hook_ = std::make_unique<GlobalInputHook>(GlobalInputHook::Callbacks{
         .can_intercept_space = [this]() {
             if (!is_open_ || shutting_down_) return false;
-            if (dock_bar_ && dock_bar_->is_recording_hotkey()) return false;
+            if (dock_bar_ && (dock_bar_->is_recording_hotkey() || dock_bar_->is_typing_search())) return false;
             if (picker_ && picker_->is_visible()) return false;
             if (plugin_mgr_ui_ && plugin_mgr_ui_->is_visible()) return false;
             if (board_name_ui_ && board_name_ui_->is_visible()) return false;
@@ -458,14 +458,27 @@ bool AppController::initialize() {
                 cfg_.hotkey_modifiers = mods;
                 cfg_.hotkey_vk = vk;
                 cfg_.hotkey_display = disp;
+                register_hotkeys();
             } else if (target == HotkeyRecordTarget::CaptureWindow) {
                 cfg_.capture_hotkey_modifiers = mods;
                 cfg_.capture_hotkey_vk = vk;
                 cfg_.capture_hotkey_display = disp;
+                register_hotkeys();
+            } else if (target == HotkeyRecordTarget::DragModifier) {
+                cfg_.drag_hotkey_vk = vk;
+                cfg_.drag_hotkey_display = disp;
+                if (input_hook_) input_hook_->set_hotkeys(cfg_.drag_hotkey_vk, cfg_.controls_hotkey_vk);
+            } else if (target == HotkeyRecordTarget::ControlsModifier) {
+                cfg_.controls_hotkey_vk = vk;
+                cfg_.controls_hotkey_display = disp;
+                if (input_hook_) input_hook_->set_hotkeys(cfg_.drag_hotkey_vk, cfg_.controls_hotkey_vk);
             }
-            register_hotkeys();
             config_store_.save_async(cfg_);
-            show_notification("Горячая клавиша обновлена", disp, "⌨");
+            if (vk == 0) {
+                show_notification("Горячая клавиша отключена", "Сочетание удалено", "⌨");
+            } else {
+                show_notification("Горячая клавиша обновлена", disp, "⌨");
+            }
         },
         .on_visibility_changed = [this](bool visible) {
             if (hooks_.has_subscribers(OVERGRID_HOOK_DOCKBAR_VISIBILITY)) {
@@ -490,6 +503,7 @@ bool AppController::initialize() {
     }
 
     chrome_->set_controls_mode(cfg_.tile_controls_mode);
+    input_hook_->set_hotkeys(cfg_.drag_hotkey_vk, cfg_.controls_hotkey_vk);
 
     audio_.initialize(overlay_->hwnd(), OverlayWindow::kMsgAudioChanged);
     setup_tray_icon();
@@ -501,7 +515,10 @@ bool AppController::initialize() {
     remember_external_foreground(GetForegroundWindow());
     set_overlay_open(true, true);
 
-    show_notification("Overgrid v3.0.4 Native готов", "DirectComposition GPU • Клавиша: " + cfg_.hotkey_display, "✦");
+    std::string hk_info = cfg_.hotkey_display.empty()
+        ? "Горячая клавиша оверлея отключена"
+        : ("Клавиша: " + cfg_.hotkey_display);
+    show_notification("Overgrid v3.0.5 Native готов", "DirectComposition GPU • " + hk_info, "✦");
     return true;
 }
 
@@ -513,7 +530,7 @@ void AppController::setup_tray_icon() {
     tray_nid_.uCallbackMessage = OverlayWindow::kMsgTray;
     tray_nid_.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
     if (!tray_nid_.hIcon) tray_nid_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0.4 Native");
+    wcscpy_s(tray_nid_.szTip, L"Overgrid v3.0.5 Native");
     tray_installed_ = Shell_NotifyIconW(NIM_ADD, &tray_nid_) != FALSE;
 }
 
@@ -568,8 +585,10 @@ void AppController::show_tray_menu() {
 void AppController::register_hotkeys() {
     if (!overlay_ || !overlay_->hwnd()) return;
     unregister_hotkeys();
-    bool ok1 = RegisterHotKey(overlay_->hwnd(), kHotkeyToggle, cfg_.hotkey_modifiers | MOD_NOREPEAT, cfg_.hotkey_vk) != FALSE;
-    bool ok2 = RegisterHotKey(overlay_->hwnd(), kHotkeyCapture, cfg_.capture_hotkey_modifiers | MOD_NOREPEAT, cfg_.capture_hotkey_vk) != FALSE;
+    bool ok1 = (cfg_.hotkey_vk == 0) ||
+        (RegisterHotKey(overlay_->hwnd(), kHotkeyToggle, cfg_.hotkey_modifiers | MOD_NOREPEAT, cfg_.hotkey_vk) != FALSE);
+    bool ok2 = (cfg_.capture_hotkey_vk == 0) ||
+        (RegisterHotKey(overlay_->hwnd(), kHotkeyCapture, cfg_.capture_hotkey_modifiers | MOD_NOREPEAT, cfg_.capture_hotkey_vk) != FALSE);
     if (!ok1 || !ok2) {
         dock_bar_->set_status_hint("Одна из горячих клавиш занята другой программой");
     } else {
