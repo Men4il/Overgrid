@@ -144,6 +144,20 @@ void OverlayConfig::ensure_valid() {
     if (controls_hotkey_vk == 0) {
         controls_hotkey_display.clear();
     }
+    for (auto& u : plugins.registry_urls) {
+        if (u == kFallbackPluginRegistryUrl) {
+            u = kDefaultPluginRegistryUrl;
+        }
+    }
+    {
+        std::vector<std::string> dedup;
+        for (const auto& u : plugins.registry_urls) {
+            if (!u.empty() && std::find(dedup.begin(), dedup.end(), u) == dedup.end()) {
+                dedup.push_back(u);
+            }
+        }
+        plugins.registry_urls = std::move(dedup);
+    }
     if (plugins.registry_urls.empty()) {
         plugins.registry_urls.push_back(kDefaultPluginRegistryUrl);
     }

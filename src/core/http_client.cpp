@@ -259,10 +259,18 @@ HttpGetResult request_string_impl(const std::wstring& url,
     if (body_utf8 != nullptr) {
         headers += L"Content-Type: application/json; charset=utf-8\r\n";
     }
-    if (!headers.empty()) {
-        WinHttpAddRequestHeaders(req.get(), headers.c_str(),
-                                 static_cast<DWORD>(headers.size()),
-                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    // Add each header individually so WINHTTP_ADDREQ_FLAG_REPLACE is strictly MSDN-compliant
+    size_t hpos = 0;
+    while (hpos < headers.size()) {
+        size_t hend = headers.find(L"\r\n", hpos);
+        if (hend == std::wstring::npos) hend = headers.size();
+        if (hend > hpos) {
+            std::wstring single = headers.substr(hpos, hend - hpos) + L"\r\n";
+            WinHttpAddRequestHeaders(req.get(), single.c_str(),
+                                     static_cast<DWORD>(single.size()),
+                                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+        }
+        hpos = (hend < headers.size()) ? (hend + 2) : headers.size();
     }
 
     LPVOID send_ptr = (body_utf8 && !body_utf8->empty())
