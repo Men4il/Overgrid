@@ -1,29 +1,10 @@
 {
   "schemaVersion": 1,
   "name": "Overgrid Official Open Registry",
-  "updatedAt": "2026-12-27T00:00:00Z",
+  "updatedAt": "2026-12-27T01:34:28Z",
   "submitEndpoint": "https://overgrid-plugin-submit.men4ilchannel.workers.dev/api/submit",
   "revokedIds": [],
   "plugins": [
-    {
-      "id": "overgrid.theme.violet-nebula",
-      "name": "Violet Nebula",
-      "version": "1.0.0",
-      "apiVersion": "3.0",
-      "minHostVersion": "3.0.0",
-      "author": "Overgrid",
-      "description": "Глубокая тёмно-фиолетовая тема с мягким неоновым акцентом Caelestia (Zero-Code).",
-      "kind": "theme",
-      "category": "themes",
-      "tags": ["theme", "dark", "purple", "neon"],
-      "permissions": [],
-      "trustLevel": "official",
-      "repository": "https://github.com/Men4il/Overgrid",
-      "downloadUrl": "https://raw.githubusercontent.com/Men4il/Overgrid/master/docs/registry/packages/overgrid.theme.violet-nebula-1.0.0.goplugin",
-      "sha256": "e8568d247ebc596b1902c0ed3af9523f47f4b27a6300959ad8430ac4560e3be7",
-      "sizeBytes": 793,
-      "updatedAt": "2026-12-27"
-    },
     {
       "id": "overgrid.theme.nord-frost",
       "name": "Nord Frost",
@@ -34,7 +15,12 @@
       "description": "Спокойная арктическая палитра Nord с ледяными голубыми акцентами и высокой читаемостью (Zero-Code).",
       "kind": "theme",
       "category": "themes",
-      "tags": ["theme", "nord", "blue", "minimal"],
+      "tags": [
+        "theme",
+        "nord",
+        "blue",
+        "minimal"
+      ],
       "permissions": [],
       "trustLevel": "official",
       "repository": "https://github.com/Men4il/Overgrid",
@@ -42,6 +28,52 @@
       "sha256": "8c19bd8cf338e8896a515bd640162f07259607ac199b2868b9a4d792f919ca03",
       "sizeBytes": 837,
       "updatedAt": "2026-12-27"
+    },
+    {
+      "id": "overgrid.theme.violet-nebula",
+      "name": "Violet Nebula",
+      "version": "1.0.0",
+      "apiVersion": "3.0",
+      "minHostVersion": "3.0.0",
+      "author": "Overgrid",
+      "description": "Глубокая тёмно-фиолетовая тема с мягким неоновым акцентом Caelestia (Zero-Code).",
+      "kind": "theme",
+      "category": "themes",
+      "tags": [
+        "theme",
+        "dark",
+        "purple",
+        "neon"
+      ],
+      "permissions": [],
+      "trustLevel": "official",
+      "repository": "https://github.com/Men4il/Overgrid",
+      "downloadUrl": "https://raw.githubusercontent.com/Men4il/Overgrid/master/docs/registry/packages/overgrid.theme.violet-nebula-1.0.0.goplugin",
+      "sha256": "e8568d247ebc596b1902c0ed3af9523f47f4b27a6300959ad8430ac4560e3be7",
+      "sizeBytes": 793,
+      "updatedAt": "2026-12-27"
+    },
+    {
+      "id": "ytmusic.player",
+      "name": "YouTube Music Player",
+      "version": "1.6.0",
+      "apiVersion": "3.0",
+      "minHostVersion": "3.0.0",
+      "author": "Overgrid",
+      "description": "Музыкальный центр YouTube Music для Overgrid: виджеты «Студия» и «Мини», мини-плеер в DockBar, плейлисты аккаунта, поиск с обложками, тихие фоновые запросы и прокрутка колёсиком.",
+      "kind": "logic",
+      "category": "media",
+      "tags": [],
+      "permissions": [
+        "native-dll"
+      ],
+      "trustLevel": "community",
+      "repository": "https://github.com/Men4il/overgrid-ytmusic-plugin",
+      "downloadUrl": "https://github.com/Men4il/overgrid-ytmusic-plugin/releases/download/v1.6.0/ytmusic-player.goplugin",
+      "sha256": "0eb3e6a7862524ec679e110b057f86f3b52e2e82068b642bf8ee27f5427913e8",
+      "sizeBytes": 432304,
+      "updatedAt": "2026-12-27",
+      "releaseTag": "v1.6.0"
     }
   ]
 }
