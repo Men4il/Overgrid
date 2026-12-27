@@ -1168,8 +1168,20 @@ void AppController::open_plugin_manager(PluginManagerPopup::Tab tab, const std::
             update_animation_timer_state();
         },
         .on_publish_plugin = [this] {
-            std::wstring submit_url = L"https://github.com/Men4il/Overgrid/issues/new?template=submit-plugin.yml";
-            ShellExecuteW(nullptr, L"open", submit_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (!board_name_ui_) return;
+            board_name_ui_->open(monitors_.get(cfg_.monitor_index),
+                "Опубликовать в общий каталог (ссылка GitHub с .goplugin в релизе)",
+                "https://github.com/",
+                [this](std::optional<std::string> url) {
+                    if (url && !url->empty() && plugin_store_) {
+                        show_notification("Отправка в каталог", "Проверяем релиз " + *url + "...", "↻");
+                        plugin_store_->submit_github_plugin_async(*url, cfg_.plugins.registry_urls);
+                    }
+                    raise_top_chrome();
+                },
+                512, 540.0f);
+            raise_top_chrome();
+            update_animation_timer_state();
         },
         .on_open_web_catalog = [this] {
             std::wstring web_url = L"https://men4il.github.io/Overgrid/registry/";
@@ -1216,6 +1228,9 @@ void AppController::process_plugin_store_events() {
 
     for (const auto& ev : events) {
         switch (ev.kind) {
+            case PluginStoreEventKind::CatalogSyncStateChanged:
+                ui_dirty = true;
+                break;
             case PluginStoreEventKind::CatalogUpdated:
                 ui_dirty = true;
                 if (plugin_store_ && plugins_) {
@@ -1248,6 +1263,14 @@ void AppController::process_plugin_store_events() {
                 ui_dirty = true;
                 if (ev.manual) {
                     show_notification("Обновления плагинов", ev.message, ev.updates_found > 0 ? "✦" : "✓");
+                }
+                break;
+            case PluginStoreEventKind::PluginSubmitted:
+                ui_dirty = true;
+                show_notification("Плагин отправлен в каталог", ev.message, "✦");
+                if (overlay_ && overlay_->hwnd()) {
+                    // Auto-refresh catalog after CI finishes validating & pushing registry.json
+                    SetTimer(overlay_->hwnd(), kPostSubmitRefreshTimerId, 25000, nullptr);
                 }
                 break;
             case PluginStoreEventKind::OperationFailed:
@@ -2248,6 +2271,11 @@ int AppController::run_message_loop() {
                     if (cfg_.plugins.auto_update_plugins) {
                         trigger_plugin_update_check(false);
                     }
+                } else if (msg.wParam == kPostSubmitRefreshTimerId) {
+                    KillTimer(overlay_->hwnd(), kPostSubmitRefreshTimerId);
+                    if (plugin_store_) {
+                        plugin_store_->refresh_catalog_async(cfg_.plugins.registry_urls, false);
+                    }
                 }
             }
             TranslateMessage(&msg);
@@ -2279,6 +2307,7 @@ void AppController::shutdown_cleanly(bool from_crash) {
         KillTimer(overlay_->hwnd(), kAutoUpdateTimerId);
         KillTimer(overlay_->hwnd(), kUpdateApplyTimerId);
         KillTimer(overlay_->hwnd(), kPluginAutoUpdateTimerId);
+        KillTimer(overlay_->hwnd(), kPostSubmitRefreshTimerId);
     }
     unregister_hotkeys();
     remove_tray_icon();

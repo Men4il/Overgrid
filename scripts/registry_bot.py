@@ -479,6 +479,28 @@ def upsert_plugin_from_source(
     return entry
 
 
+def cmd_submit_repo(args: argparse.Namespace) -> int:
+    source = (args.repo or "").strip()
+    if not source:
+        raise BotError("Не указана ссылка на GitHub-репозиторий (owner/repo)")
+    if parse_github_repo(source) is None:
+        raise BotError(f"Некорректный GitHub-репозиторий: '{source}'")
+
+    reg = load_registry()
+    entry = upsert_plugin_from_source(
+        reg,
+        source=source,
+        submitter_login="",
+        category_override=(args.category or "").strip().lower(),
+    )
+    validate_registry_obj_and_save(reg)
+
+    if args.result_json:
+        Path(args.result_json).write_text(json.dumps(entry, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"PUBLISHED: {entry['id']} v{entry['version']} ({entry['trustLevel']}) sha256={entry['sha256']}")
+    return 0
+
+
 def cmd_submit_issue(args: argparse.Namespace) -> int:
     body = Path(args.body_file).read_text(encoding="utf-8") if args.body_file else os.environ.get("ISSUE_BODY", "")
     submitter = args.submitter or os.environ.get("ISSUE_AUTHOR", "")
@@ -630,6 +652,11 @@ def main() -> int:
 
     sub.add_parser("validate", help="Validate docs/registry/registry.json")
 
+    p_repo = sub.add_parser("submit-repo", help="Validate & publish a plugin directly from a GitHub repo slug/URL")
+    p_repo.add_argument("--repo", required=True)
+    p_repo.add_argument("--category", default="")
+    p_repo.add_argument("--result-json", default="")
+
     p_sub = sub.add_parser("submit-issue", help="Process public GitHub Issue submission")
     p_sub.add_argument("--body-file", default="")
     p_sub.add_argument("--submitter", default="")
@@ -647,6 +674,8 @@ def main() -> int:
             count = validate_registry()
             print(f"OK: validated {count} plugin(s) in {REGISTRY_PATH}")
             return 0
+        if args.cmd == "submit-repo":
+            return cmd_submit_repo(args)
         if args.cmd == "submit-issue":
             return cmd_submit_issue(args)
         if args.cmd == "sync":

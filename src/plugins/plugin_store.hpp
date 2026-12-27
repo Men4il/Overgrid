@@ -58,13 +58,15 @@ struct InstalledPluginSnapshot {
 };
 
 enum class PluginStoreEventKind {
+    CatalogSyncStateChanged,
     CatalogUpdated,
     CatalogOffline,
     CatalogError,
     DownloadProgress,
     PackageReady,
     OperationFailed,
-    UpdatesChecked
+    UpdatesChecked,
+    PluginSubmitted
 };
 
 struct PluginStoreEvent {
@@ -116,9 +118,15 @@ public:
     void install_from_source_async(const std::string& source_input,
                                    const std::vector<std::string>& registry_urls);
 
+    /// Publishes a GitHub repository (`owner/repo` or `https://github.com/owner/repo`) with a `.goplugin`
+    /// release to the open registry via the configured serverless `submitEndpoint` (no GitHub Issues needed!).
+    void submit_github_plugin_async(const std::string& github_url_or_slug,
+                                    const std::vector<std::string>& registry_urls);
+
     // Thread-safe snapshots for Direct2D UI rendering
     std::vector<PluginCatalogEntry> catalog_snapshot() const;
     std::vector<std::string> revoked_ids_snapshot() const;
+    std::string submit_endpoint_snapshot() const;
     bool is_revoked(const std::string& plugin_id) const;
     std::optional<PluginCatalogEntry> find_catalog_entry(const std::string& plugin_id) const;
     std::optional<PluginCatalogEntry> find_available_update(const std::string& plugin_id) const;
@@ -134,7 +142,7 @@ public:
 
 private:
     struct Task {
-        enum class Type { RefreshCatalog, CheckUpdates, DownloadEntry, InstallSource };
+        enum class Type { RefreshCatalog, CheckUpdates, DownloadEntry, InstallSource, SubmitRepo };
         Type type = Type::RefreshCatalog;
         std::vector<std::string> registry_urls;
         std::vector<InstalledPluginSnapshot> installed;
@@ -150,6 +158,7 @@ private:
         std::string name;
         std::string etag;
         std::string updated_at;
+        std::string submit_endpoint;
         std::vector<std::string> revoked_ids;
         std::vector<PluginCatalogEntry> entries;
     };
@@ -180,6 +189,7 @@ private:
     std::map<std::string, RegistryCacheBucket> registry_buckets_;
     std::vector<PluginCatalogEntry> merged_catalog_;
     std::vector<std::string> merged_revoked_ids_;
+    std::string submit_endpoint_;
     std::map<std::string, PluginCatalogEntry> available_updates_;
     std::unordered_map<std::string, float> active_downloads_;
     std::string last_status_;

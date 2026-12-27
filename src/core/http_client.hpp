@@ -78,6 +78,12 @@ HttpGetResult get_string(const std::wstring& url,
                          const HttpGetOptions& opts,
                          HttpCancelToken& cancel);
 
+/// Performs a cancellable HTTP/HTTPS POST with a UTF-8 JSON body and automatic proxy fallback.
+HttpGetResult post_json(const std::wstring& url,
+                        const std::string& json_body,
+                        const HttpGetOptions& opts,
+                        HttpCancelToken& cancel);
+
 /// Streams an HTTP/HTTPS file directly to disk with optional progress callback and cancellation.
 bool download_file(const std::wstring& url,
                    const std::filesystem::path& dest_path,

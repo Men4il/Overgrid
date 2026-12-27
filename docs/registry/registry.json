@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "name": "Overgrid Official Open Registry",
   "updatedAt": "2026-12-27T00:00:00Z",
+  "submitEndpoint": "https://overgrid-plugin-submit.men4ilchannel.workers.dev/api/submit",
   "revokedIds": [],
   "plugins": [
     {

@@ -1,12 +1,22 @@
 name: Auto-Publish Community Plugin
 
 on:
-  issues:
-    types: [opened, edited, labeled]
+  repository_dispatch:
+    types: [submit-plugin]
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "GitHub repository (owner/repo or https://github.com/owner/repo)"
+        required: true
+        type: string
+      category:
+        description: "Optional category (media, widgets, themes, utilities, integrations)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
-  issues: write
 
 concurrency:
   group: overgrid-registry-write
@@ -14,7 +24,6 @@ concurrency:
 
 jobs:
   publish:
-    if: contains(github.event.issue.labels.*.name, 'plugin-submission')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,95 +31,24 @@ jobs:
           ref: master
           fetch-depth: 0
 
-      - name: Validate & publish plugin to open registry
-        id: bot
+      - name: Validate & publish plugin from GitHub release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
-          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+          SUBMIT_REPO: ${{ github.event.client_payload.repository || inputs.repository }}
+          SUBMIT_CAT: ${{ github.event.client_payload.category || inputs.category }}
         run: |
-          set +e
-          OUT=$(python3 scripts/registry_bot.py submit-issue --submitter "$ISSUE_AUTHOR" --result-json /tmp/published.json 2>&1)
-          RC=$?
-          echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
-          {
-            echo "output<<EOF"
-            echo "$OUT"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-          exit 0
+          python3 scripts/registry_bot.py submit-repo --repo "$SUBMIT_REPO" --category "$SUBMIT_CAT" --result-json /tmp/published.json
 
       - name: Commit & push updated registry.json
-        if: steps.bot.outputs.exit_code == '0'
         run: |
           git config user.name "overgrid-registry-bot[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/registry/registry.json
           if git diff --cached --quiet; then
-            echo "No changes to commit"
+            echo "Registry already contains this exact version"
           else
             PID=$(python3 -c "import json; d=json.load(open('/tmp/published.json')); print(d['id'] + ' v' + d['version'])")
-            git commit -m "registry: publish ${PID} (issue #${{ github.event.issue.number }})"
+            git commit -m "registry: publish ${PID}"
             git pull --rebase origin master
             git push origin master
           fi
-
-      - name: Comment success & close issue
-        if: steps.bot.outputs.exit_code == '0'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const p = JSON.parse(fs.readFileSync('/tmp/published.json', 'utf8'));
-            const installLink = `overgrid://install/${encodeURIComponent(p.id)}`;
-            const body = [
-              `### Плагин опубликован в открытом каталоге Overgrid!`,
-              ``,
-              `- **ID:** \`${p.id}\``,
-              `- **Название:** ${p.name} \`v${p.version}\``,
-              `- **Уровень доверия:** \`${p.trustLevel}\``,
-              `- **SHA-256:** \`${p.sha256}\``,
-              `- **Быстрая установка:** \`${installLink}\``,
-              ``,
-              `Плагин уже доступен всем пользователям Overgrid во вкладке **«Каталог сети»** (после нажатия «Обновить» или при следующем запуске).`,
-              p.repository ? `Новые релизы из ${p.repository} будут подтягиваться в каталог автоматически.` : ``
-            ].join('\n');
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body
-            });
-            await github.rest.issues.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              state: 'closed',
-              state_reason: 'completed'
-            });
-
-      - name: Comment validation error
-        if: steps.bot.outputs.exit_code != '0'
-        uses: actions/github-script@v7
-        env:
-          BOT_OUTPUT: ${{ steps.bot.outputs.output }}
-        with:
-          script: |
-            const err = (process.env.BOT_OUTPUT || 'Unknown validation error').trim();
-            const body = [
-              `### Не удалось автоматически опубликовать плагин`,
-              ``,
-              `\`\`\`text`,
-              err,
-              `\`\`\``,
-              ``,
-              `Исправьте описание Issue или релизный \`.goplugin\` и отредактируйте это Issue — бот проверит его повторно автоматически.`
-            ].join('\n');
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body
-            });

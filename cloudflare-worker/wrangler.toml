@@ -1,0 +1,13 @@
+name = "overgrid-plugin-submit"
+main = "worker.js"
+compatibility_date = "2026-12-27"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+REGISTRY_OWNER = "Men4il"
+REGISTRY_REPO = "Overgrid"

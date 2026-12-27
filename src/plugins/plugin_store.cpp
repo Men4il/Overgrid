@@ -214,6 +214,16 @@ void PluginStore::enqueue(Task task) {
     {
         std::lock_guard lock(q_mu_);
         if (stopping_) return;
+        // Deduplicate queued catalog refreshes so repeated tab clicks / button presses never pile up
+        if (task.type == Task::Type::RefreshCatalog) {
+            for (auto& existing : queue_) {
+                if (existing.type == Task::Type::RefreshCatalog) {
+                    existing.registry_urls = std::move(task.registry_urls);
+                    existing.manual = existing.manual || task.manual;
+                    return;
+                }
+            }
+        }
         queue_.push_back(std::move(task));
     }
     q_cv_.notify_one();
@@ -240,6 +250,7 @@ void PluginStore::load_cache() {
                 if (auto* n = r.find_ci("name")) b.name = n->as_string();
                 if (auto* et = r.find_ci("etag")) b.etag = et->as_string();
                 if (auto* up = r.find_ci("updatedAt")) b.updated_at = up->as_string();
+                if (auto* se = r.find_ci("submitEndpoint")) b.submit_endpoint = se->as_string();
                 if (b.url.empty()) continue;
                 if (auto* rev = r.find_ci("revokedIds"); rev && rev->is_array()) {
                     for (const auto& rv : rev->as_array()) {
@@ -271,6 +282,7 @@ void PluginStore::save_cache_locked() {
             ro["name"] = b.name;
             ro["etag"] = b.etag;
             ro["updatedAt"] = b.updated_at;
+            ro["submitEndpoint"] = b.submit_endpoint;
             JsonValue::Array rev, pls;
             for (const auto& r : b.revoked_ids) rev.emplace_back(r);
             for (const auto& e : b.entries) pls.push_back(entry_to_json(e));
@@ -298,8 +310,12 @@ void PluginStore::save_cache_locked() {
 
 void PluginStore::rebuild_merged_catalog_locked() {
     merged_revoked_ids_.clear();
+    submit_endpoint_.clear();
     std::unordered_set<std::string> revoked_low;
     for (const auto& [_, bucket] : registry_buckets_) {
+        if (submit_endpoint_.empty() && !bucket.submit_endpoint.empty()) {
+            submit_endpoint_ = bucket.submit_endpoint;
+        }
         for (const auto& rid : bucket.revoked_ids) {
             std::string low = to_lower_ascii(rid);
             if (!low.empty() && revoked_low.insert(low).second) {
@@ -380,6 +396,16 @@ void PluginStore::install_from_source_async(const std::string& source_input,
     enqueue(std::move(t));
 }
 
+void PluginStore::submit_github_plugin_async(const std::string& github_url_or_slug,
+                                             const std::vector<std::string>& registry_urls) {
+    Task t;
+    t.type = Task::Type::SubmitRepo;
+    t.source_input = trim_copy(github_url_or_slug);
+    t.registry_urls = registry_urls;
+    t.manual = true;
+    enqueue(std::move(t));
+}
+
 std::vector<PluginCatalogEntry> PluginStore::catalog_snapshot() const {
     std::lock_guard lock(data_mu_);
     return merged_catalog_;
@@ -388,6 +414,11 @@ std::vector<PluginCatalogEntry> PluginStore::catalog_snapshot() const {
 std::vector<std::string> PluginStore::revoked_ids_snapshot() const {
     std::lock_guard lock(data_mu_);
     return merged_revoked_ids_;
+}
+
+std::string PluginStore::submit_endpoint_snapshot() const {
+    std::lock_guard lock(data_mu_);
+    return submit_endpoint_;
 }
 
 bool PluginStore::is_revoked(const std::string& plugin_id) const {
@@ -461,10 +492,21 @@ bool PluginStore::refresh_registries_sync(const std::vector<std::string>& regist
     }
 
     refreshing_.store(true, std::memory_order_release);
+    {
+        PluginStoreEvent sev;
+        sev.kind = PluginStoreEventKind::CatalogSyncStateChanged;
+        emit(sev);
+    }
     struct RefreshReset {
+        PluginStore* self;
         std::atomic<bool>& flag;
-        ~RefreshReset() { flag.store(false, std::memory_order_release); }
-    } reset_guard{ refreshing_ };
+        ~RefreshReset() {
+            flag.store(false, std::memory_order_release);
+            PluginStoreEvent sev;
+            sev.kind = PluginStoreEventKind::CatalogSyncStateChanged;
+            self->emit(sev);
+        }
+    } reset_guard{ this, refreshing_ };
 
     bool any_ok = false;
     bool cache_dirty = false;
@@ -476,19 +518,46 @@ bool PluginStore::refresh_registries_sync(const std::vector<std::string>& regist
         if (url.empty()) continue;
 
         std::string cached_etag;
+        bool need_full_fetch = manual;
         {
             std::lock_guard lock(data_mu_);
             if (auto it = registry_buckets_.find(url); it != registry_buckets_.end()) {
                 cached_etag = it->second.etag;
+                if (it->second.submit_endpoint.empty()) {
+                    need_full_fetch = true;
+                }
+            } else {
+                need_full_fetch = true;
             }
         }
 
         HttpGetOptions opts;
-        opts.extra_headers = L"Accept: application/json\r\n";
-        opts.if_none_match_etag = cached_etag;
+        opts.extra_headers = need_full_fetch
+            ? L"Accept: application/json\r\nCache-Control: no-cache\r\n"
+            : L"Accept: application/json\r\n";
+        if (!need_full_fetch) {
+            opts.if_none_match_etag = cached_etag;
+        }
         opts.max_bytes = 4 * 1024 * 1024;
+
         auto http = http_client::get_string(utf8_to_wide(url), opts, cancel_);
         if (cancel_.is_cancelled()) return false;
+
+        // Automatic mirror fallback between GitHub Pages and raw.githubusercontent.com
+        if (!http.ok && !http.not_modified) {
+            std::string mirror_url;
+            if (url == kDefaultPluginRegistryUrl) mirror_url = kFallbackPluginRegistryUrl;
+            else if (url == kFallbackPluginRegistryUrl) mirror_url = kDefaultPluginRegistryUrl;
+            if (!mirror_url.empty()) {
+                HttpGetOptions mirror_opts = opts;
+                mirror_opts.if_none_match_etag.clear();
+                auto mhttp = http_client::get_string(utf8_to_wide(mirror_url), mirror_opts, cancel_);
+                if (cancel_.is_cancelled()) return false;
+                if (mhttp.ok || mhttp.not_modified) {
+                    http = std::move(mhttp);
+                }
+            }
+        }
 
         if (http.not_modified) {
             any_ok = true;
@@ -511,6 +580,7 @@ bool PluginStore::refresh_registries_sync(const std::vector<std::string>& regist
         if (auto* n = parsed->find_ci("name")) bucket.name = n->as_string();
         if (bucket.name.empty()) bucket.name = "Реестр плагинов";
         if (auto* up = parsed->find_ci("updatedAt")) bucket.updated_at = up->as_string();
+        if (auto* se = parsed->find_ci("submitEndpoint")) bucket.submit_endpoint = se->as_string();
         bucket.etag = http.etag;
 
         if (auto* rev = parsed->find_ci("revokedIds"); rev && rev->is_array()) {
@@ -972,6 +1042,81 @@ void PluginStore::worker_loop() {
             ev.kind = PluginStoreEventKind::OperationFailed;
             ev.message = "Укажите ID плагина, репозиторий GitHub (owner/repo) или ссылку на .goplugin";
             emit(ev);
+        } else if (task.type == Task::Type::SubmitRepo) {
+            std::string owner, repo;
+            if (!parse_github_repo_slug(task.source_input, owner, repo)) {
+                PluginStoreEvent ev;
+                ev.kind = PluginStoreEventKind::OperationFailed;
+                ev.message = "Укажите корректную ссылку на GitHub (например: https://github.com/owner/repo)";
+                emit(ev);
+                continue;
+            }
+
+            std::string slug = owner + "/" + repo;
+
+            // 1. Pre-check locally that the repo is public & has a .goplugin/.zip in its latest release
+            PluginCatalogEntry preview;
+            std::string rel_err;
+            if (!resolve_github_release(owner, repo, "", preview, rel_err)) {
+                PluginStoreEvent ev;
+                ev.kind = PluginStoreEventKind::OperationFailed;
+                ev.plugin_name = slug;
+                ev.message = rel_err;
+                emit(ev);
+                continue;
+            }
+
+            // 2. Ensure we have the latest submitEndpoint from registry.json
+            std::string endpoint = submit_endpoint_snapshot();
+            if (endpoint.empty()) {
+                bool off = false;
+                std::string rerr;
+                refresh_registries_sync(task.registry_urls, true, off, rerr);
+                endpoint = submit_endpoint_snapshot();
+            }
+
+            if (endpoint.empty()) {
+                PluginStoreEvent ev;
+                ev.kind = PluginStoreEventKind::OperationFailed;
+                ev.plugin_name = slug;
+                ev.message = "Шлюз автопубликации (submitEndpoint) ещё не подключён в registry.json. "
+                             "Вы можете развернуть cloudflare-worker/ за 2 минуты или добавить топик overgrid-plugin в репозиторий.";
+                emit(ev);
+                continue;
+            }
+
+            // 3. POST {"repository":"owner/repo"} directly to the serverless submission gateway
+            JsonValue payload = JsonValue::Object{};
+            payload["repository"] = slug;
+            HttpGetOptions opts;
+            opts.recv_timeout_ms = 15000;
+            auto resp = http_client::post_json(utf8_to_wide(endpoint), payload.dump(false, 0), opts, cancel_);
+            if (cancel_.is_cancelled()) break;
+
+            std::string server_msg;
+            if (auto parsed = JsonValue::parse(resp.body); parsed && parsed->is_object()) {
+                if (auto* m = parsed->find_ci("message"); m && !m->as_string().empty()) server_msg = m->as_string();
+                if (server_msg.empty()) {
+                    if (auto* e = parsed->find_ci("error"); e && !e->as_string().empty()) server_msg = e->as_string();
+                }
+            }
+
+            if (resp.ok) {
+                PluginStoreEvent ev;
+                ev.kind = PluginStoreEventKind::PluginSubmitted;
+                ev.plugin_name = slug;
+                ev.version = preview.version;
+                ev.message = !server_msg.empty()
+                    ? server_msg
+                    : ("Плагин " + slug + " (" + preview.version + ") отправлен — появится у всех через ~25 сек");
+                emit(ev);
+            } else {
+                PluginStoreEvent ev;
+                ev.kind = PluginStoreEventKind::OperationFailed;
+                ev.plugin_name = slug;
+                ev.message = !server_msg.empty() ? server_msg : resp.error;
+                emit(ev);
+            }
         }
     }
 }

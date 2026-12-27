@@ -2,7 +2,7 @@ name: Sync Open Plugin Registry & Discover Community Repos
 
 on:
   schedule:
-    - cron: '0 */2 * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 
 permissions:

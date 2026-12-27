@@ -136,11 +136,14 @@ std::wstring build_user_agent() {
     return L"Overgrid/" + utf8_to_wide(kAppVersion) + L" (Windows)";
 }
 
-bool is_proxy_autodetect_error(DWORD err) {
+bool is_proxy_fallback_error(DWORD err) {
     switch (err) {
         case ERROR_WINHTTP_AUTODETECTION_FAILED:
         case ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR:
         case ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT:
+        case ERROR_WINHTTP_CANNOT_CONNECT:
+        case ERROR_WINHTTP_TIMEOUT:
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED:
             return true;
         default:
             return false;
@@ -176,11 +179,13 @@ std::string query_header_utf8(HINTERNET req, DWORD query_flag) {
     return wide_to_utf8(buf);
 }
 
-HttpGetResult get_string_impl(const std::wstring& url,
-                              const HttpGetOptions& opts,
-                              HttpCancelToken& cancel,
-                              DWORD access_type,
-                              DWORD* err_out) {
+HttpGetResult request_string_impl(const std::wstring& url,
+                                  const wchar_t* method,
+                                  const std::string* body_utf8,
+                                  const HttpGetOptions& opts,
+                                  HttpCancelToken& cancel,
+                                  DWORD access_type,
+                                  DWORD* err_out) {
     HttpGetResult res;
     if (err_out) *err_out = 0;
     if (cancel.is_cancelled()) {
@@ -239,7 +244,7 @@ HttpGetResult get_string_impl(const std::wstring& url,
 
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
     TrackedWinHttpHandle req(&cancel, TrackedWinHttpHandle::Slot::Req,
-                             WinHttpOpenRequest(conn.get(), L"GET", path, nullptr,
+                             WinHttpOpenRequest(conn.get(), method, path, nullptr,
                                                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!req) {
         res.cancelled = cancel.is_cancelled();
@@ -251,14 +256,24 @@ HttpGetResult get_string_impl(const std::wstring& url,
     if (!opts.if_none_match_etag.empty()) {
         headers += L"If-None-Match: " + utf8_to_wide(opts.if_none_match_etag) + L"\r\n";
     }
+    if (body_utf8 != nullptr) {
+        headers += L"Content-Type: application/json; charset=utf-8\r\n";
+    }
     if (!headers.empty()) {
         WinHttpAddRequestHeaders(req.get(), headers.c_str(),
                                  static_cast<DWORD>(headers.size()),
                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
+    LPVOID send_ptr = (body_utf8 && !body_utf8->empty())
+        ? const_cast<char*>(body_utf8->data())
+        : WINHTTP_NO_REQUEST_DATA;
+    DWORD send_len = (body_utf8 && !body_utf8->empty())
+        ? static_cast<DWORD>(body_utf8->size())
+        : 0;
+
     if (!WinHttpSendRequest(req.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                            send_ptr, send_len, send_len, 0) ||
         !WinHttpReceiveResponse(req.get(), nullptr)) {
         DWORD err = GetLastError();
         if (err_out) *err_out = err;
@@ -307,7 +322,7 @@ HttpGetResult get_string_impl(const std::wstring& url,
         res.error = "Отменено";
         return res;
     }
-    if (status != 200) {
+    if (status < 200 || status >= 300) {
         res.error = "Сервер вернул HTTP " + std::to_string(status);
         return res;
     }
@@ -478,9 +493,27 @@ HttpGetResult get_string(const std::wstring& url,
                          const HttpGetOptions& opts,
                          HttpCancelToken& cancel) {
     DWORD err = 0;
-    auto res = get_string_impl(url, opts, cancel, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, &err);
-    if (!res.ok && !res.cancelled && is_proxy_autodetect_error(err)) {
-        res = get_string_impl(url, opts, cancel, WINHTTP_ACCESS_TYPE_NO_PROXY, &err);
+    auto res = request_string_impl(url, L"GET", nullptr, opts, cancel, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, &err);
+    if (!res.ok && !res.cancelled && is_proxy_fallback_error(err)) {
+        HttpGetOptions direct_opts = opts;
+        direct_opts.resolve_timeout_ms = std::min(direct_opts.resolve_timeout_ms, 2500);
+        direct_opts.connect_timeout_ms = std::min(direct_opts.connect_timeout_ms, 3000);
+        res = request_string_impl(url, L"GET", nullptr, direct_opts, cancel, WINHTTP_ACCESS_TYPE_NO_PROXY, &err);
+    }
+    return res;
+}
+
+HttpGetResult post_json(const std::wstring& url,
+                        const std::string& json_body,
+                        const HttpGetOptions& opts,
+                        HttpCancelToken& cancel) {
+    DWORD err = 0;
+    auto res = request_string_impl(url, L"POST", &json_body, opts, cancel, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, &err);
+    if (!res.ok && !res.cancelled && is_proxy_fallback_error(err)) {
+        HttpGetOptions direct_opts = opts;
+        direct_opts.resolve_timeout_ms = std::min(direct_opts.resolve_timeout_ms, 2500);
+        direct_opts.connect_timeout_ms = std::min(direct_opts.connect_timeout_ms, 3000);
+        res = request_string_impl(url, L"POST", &json_body, direct_opts, cancel, WINHTTP_ACCESS_TYPE_NO_PROXY, &err);
     }
     return res;
 }
@@ -497,7 +530,7 @@ bool download_file(const std::wstring& url,
                            bytes_written_out, error_out, on_progress, max_bytes, &err)) {
         return true;
     }
-    if (!cancel.is_cancelled() && is_proxy_autodetect_error(err)) {
+    if (!cancel.is_cancelled() && is_proxy_fallback_error(err)) {
         return download_file_impl(url, dest_path, cancel, WINHTTP_ACCESS_TYPE_NO_PROXY,
                                   bytes_written_out, error_out, on_progress, max_bytes, &err);
     }

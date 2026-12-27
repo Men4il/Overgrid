@@ -108,6 +108,28 @@
       font-family: Consolas, ui-monospace, monospace; background: #12121a;
       padding: 4px 8px; border-radius: 6px; color: #c4b5fd; font-size: 12px;
     }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(7, 7, 12, 0.72); backdrop-filter: blur(8px);
+      display: none; align-items: center; justify-content: center; padding: 20px; z-index: 100;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 520px; background: var(--surface); border: 1px solid var(--border-accent);
+      border-radius: 18px; padding: 22px; display: flex; flex-direction: column; gap: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .modal h2 { font-size: 18px; font-weight: 700; }
+    .modal p { font-size: 13px; color: var(--text-sec); line-height: 1.5; }
+    .modal input, .modal select {
+      width: 100%; padding: 10px 13px; border-radius: 10px;
+      border: 1px solid var(--border); background: #12121a; color: var(--text);
+      font-size: 14px; outline: none;
+    }
+    .modal input:focus, .modal select:focus { border-color: var(--border-accent); }
+    .modal-status { font-size: 13px; padding: 10px 12px; border-radius: 10px; display: none; line-height: 1.45; }
+    .modal-status.ok { display: block; background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.35); color: var(--success); }
+    .modal-status.err { display: block; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
   </style>
 </head>
 <body>
@@ -118,7 +140,7 @@
         <p>Открытый реестр нативных плагинов и тем (C ABI v4 + Zero-Code JSON) с установкой в 1 клик</p>
       </div>
       <div class="header-actions">
-        <a class="btn btn-primary" href="https://github.com/Men4il/Overgrid/issues/new?template=submit-plugin.yml" target="_blank" rel="noopener">+ Опубликовать плагин</a>
+        <button class="btn btn-primary" id="openPublishBtn" type="button">+ Опубликовать плагин</button>
         <a class="btn" href="overgrid://browse">Открыть в Overgrid</a>
         <a class="btn" href="https://github.com/Men4il/Overgrid" target="_blank" rel="noopener">GitHub</a>
       </div>
@@ -143,11 +165,32 @@
 
     <div class="federation">
       <div>
-        <strong>Открытая публикация для всех:</strong> нажмите «+ Опубликовать плагин» (бот проверит <code>.goplugin</code> и опубликует за 20 сек) или добавьте топик <code>overgrid-plugin</code> в свой публичный GitHub-репозиторий с релизом <code>.goplugin</code>.
+        <strong>Открытая публикация по ссылке GitHub:</strong> вставьте ссылку на репозиторий с <code>.goplugin</code> в релизе (через «+ Опубликовать плагин» здесь или прямо в Overgrid) — либо добавьте топик <code>overgrid-plugin</code> в свой репозиторий GitHub.
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
         <code id="regUrl"></code>
         <button class="btn" id="copyBtn" type="button">Копировать URL</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="publishModal">
+    <div class="modal">
+      <h2>Опубликовать плагин в общий каталог</h2>
+      <p>Вставьте ссылку на публичный GitHub-репозиторий, в последнем релизе (Releases) которого прикреплён файл <code>.goplugin</code>. Автопроверка займёт ~20 сек, после чего плагин станет виден всем пользователям Overgrid.</p>
+      <input id="pubRepo" type="text" placeholder="https://github.com/owner/repo" autocomplete="off" />
+      <select id="pubCat">
+        <option value="">Категория из plugin.json (авто)</option>
+        <option value="widgets">Виджеты</option>
+        <option value="themes">Темы</option>
+        <option value="media">Медиа</option>
+        <option value="utilities">Утилиты</option>
+        <option value="integrations">Интеграции</option>
+      </select>
+      <div id="pubStatus" class="modal-status"></div>
+      <div class="modal-actions">
+        <button class="btn" id="closePublishBtn" type="button">Закрыть</button>
+        <button class="btn btn-primary" id="submitPublishBtn" type="button">Опубликовать для всех</button>
       </div>
     </div>
   </div>
@@ -162,6 +205,7 @@
     });
 
     let plugins = [];
+    let submitEndpoint = "";
     let activeCat = "";
 
     function trustLabel(t) {
@@ -232,16 +276,75 @@
       });
     });
 
-    fetch(registryUrl, { cache: "no-cache" })
-      .then(r => r.json())
-      .then(data => {
-        plugins = Array.isArray(data.plugins) ? data.plugins : [];
-        render();
-      })
-      .catch(() => {
-        document.getElementById("empty").textContent = "Не удалось загрузить registry.json";
-        document.getElementById("empty").style.display = "block";
-      });
+    function loadRegistry() {
+      fetch(registryUrl + "?t=" + Date.now(), { cache: "no-cache" })
+        .then(r => r.json())
+        .then(data => {
+          plugins = Array.isArray(data.plugins) ? data.plugins : [];
+          submitEndpoint = typeof data.submitEndpoint === "string" ? data.submitEndpoint.trim() : "";
+          render();
+        })
+        .catch(() => {
+          document.getElementById("empty").textContent = "Не удалось загрузить registry.json";
+          document.getElementById("empty").style.display = "block";
+        });
+    }
+
+    const modal = document.getElementById("publishModal");
+    const pubRepo = document.getElementById("pubRepo");
+    const pubCat = document.getElementById("pubCat");
+    const pubStatus = document.getElementById("pubStatus");
+    const submitBtn = document.getElementById("submitPublishBtn");
+
+    function showPubStatus(cls, text) {
+      pubStatus.className = "modal-status " + cls;
+      pubStatus.textContent = text;
+    }
+
+    document.getElementById("openPublishBtn").addEventListener("click", () => {
+      pubStatus.className = "modal-status";
+      pubStatus.textContent = "";
+      modal.classList.add("open");
+      pubRepo.focus();
+    });
+    document.getElementById("closePublishBtn").addEventListener("click", () => modal.classList.remove("open"));
+    modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.remove("open"); });
+
+    submitBtn.addEventListener("click", async () => {
+      const repo = pubRepo.value.trim();
+      if (!repo) {
+        showPubStatus("err", "Введите ссылку на GitHub-репозиторий (например, https://github.com/owner/repo)");
+        return;
+      }
+      if (!submitEndpoint) {
+        showPubStatus("err", "Шлюз submitEndpoint ещё не настроен в registry.json. Разверните cloudflare-worker/ и впишите его URL в registry.json (или добавьте топик overgrid-plugin в свой репозиторий GitHub).");
+        return;
+      }
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Отправка...";
+      try {
+        const res = await fetch(submitEndpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repository: repo, category: pubCat.value })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          showPubStatus("ok", data.message || "Плагин принят! Каталог обновится автоматически через ~25 сек.");
+          pubRepo.value = "";
+          setTimeout(loadRegistry, 25000);
+        } else {
+          showPubStatus("err", data.error || ("Ошибка сервера (HTTP " + res.status + ")"));
+        }
+      } catch (e) {
+        showPubStatus("err", "Не удалось связаться со шлюзом публикации: " + e.message);
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Опубликовать для всех";
+      }
+    });
+
+    loadRegistry();
   </script>
 </body>
 </html>

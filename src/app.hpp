@@ -54,6 +54,7 @@ private:
     static constexpr UINT_PTR kAutoUpdateTimerId = 9006;
     static constexpr UINT_PTR kUpdateApplyTimerId = 9007;
     static constexpr UINT_PTR kPluginAutoUpdateTimerId = 9008;
+    static constexpr UINT_PTR kPostSubmitRefreshTimerId = 9009;
 
     void setup_tray_icon();
     void remove_tray_icon();
