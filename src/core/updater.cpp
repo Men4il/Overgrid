@@ -1,12 +1,9 @@
 #include "core/updater.hpp"
+#include "core/http_client.hpp"
 #include "core/json.hpp"
 #include "core/types.hpp"
 #include "core/version.hpp"
 #include "core/zip_util.hpp"
-#include <winhttp.h>
-#include <bcrypt.h>
-#include <netlistmgr.h>
-#include <objbase.h>
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -60,445 +57,6 @@ bool is_newer_version(std::string_view remote_tag, std::string_view current_vers
 }
 
 namespace {
-
-struct ActiveHttpHandles {
-    std::mutex* mu = nullptr;
-    void** session_slot = nullptr;
-    void** conn_slot = nullptr;
-    void** req_slot = nullptr;
-};
-
-struct TrackedWinHttp {
-    std::mutex* mu = nullptr;
-    void** slot = nullptr;
-    HINTERNET h = nullptr;
-
-    TrackedWinHttp() = default;
-    TrackedWinHttp(std::mutex* m, void** s, HINTERNET handle) : mu(m), slot(s), h(handle) {
-        if (mu && slot && h) {
-            std::lock_guard lock(*mu);
-            *slot = h;
-        }
-    }
-    ~TrackedWinHttp() { reset(); }
-    TrackedWinHttp(const TrackedWinHttp&) = delete;
-    TrackedWinHttp& operator=(const TrackedWinHttp&) = delete;
-
-    void set(HINTERNET handle) {
-        reset();
-        h = handle;
-        if (mu && slot && h) {
-            std::lock_guard lock(*mu);
-            *slot = h;
-        }
-    }
-
-    void reset() {
-        HINTERNET to_close = nullptr;
-        if (mu && slot) {
-            std::lock_guard lock(*mu);
-            if (*slot == h && h != nullptr) {
-                to_close = h;
-                *slot = nullptr;
-            }
-            h = nullptr;
-        } else {
-            to_close = h;
-            h = nullptr;
-        }
-        if (to_close) WinHttpCloseHandle(to_close);
-    }
-
-    HINTERNET get() const { return h; }
-    explicit operator bool() const { return h != nullptr; }
-};
-
-std::wstring build_user_agent() {
-    return L"Overgrid/" + utf8_to_wide(kAppVersion) + L" (Windows)";
-}
-
-enum class LocalNetState {
-    Disconnected,
-    LocalOnly,
-    Internet
-};
-
-// Fast (<1ms) local check via Windows Network List Manager (zero network packets).
-LocalNetState query_local_network_state() {
-    HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    bool com_inited = SUCCEEDED(hr_com);
-
-    LocalNetState state = LocalNetState::Internet;
-    INetworkListManager* nlm = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_NetworkListManager, nullptr, CLSCTX_ALL,
-                                   IID_INetworkListManager, reinterpret_cast<void**>(&nlm))) && nlm) {
-        NLM_CONNECTIVITY conn = NLM_CONNECTIVITY_DISCONNECTED;
-        if (SUCCEEDED(nlm->GetConnectivity(&conn))) {
-            if (conn == NLM_CONNECTIVITY_DISCONNECTED) {
-                state = LocalNetState::Disconnected;
-            } else if ((conn & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) != 0) {
-                state = LocalNetState::Internet;
-            } else {
-                state = LocalNetState::LocalOnly;
-            }
-        } else {
-            VARIANT_BOOL is_conn = VARIANT_TRUE;
-            if (SUCCEEDED(nlm->get_IsConnectedToInternet(&is_conn))) {
-                state = (is_conn != VARIANT_FALSE) ? LocalNetState::Internet : LocalNetState::Disconnected;
-            }
-        }
-        nlm->Release();
-    }
-
-    if (com_inited) CoUninitialize();
-    return state;
-}
-
-bool is_proxy_autodetect_error(DWORD err) {
-    switch (err) {
-        case ERROR_WINHTTP_AUTODETECTION_FAILED:
-        case ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR:
-        case ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool is_network_offline_error(DWORD err) {
-    switch (err) {
-        case ERROR_WINHTTP_NAME_NOT_RESOLVED:
-        case ERROR_WINHTTP_CANNOT_CONNECT:
-        case ERROR_WINHTTP_TIMEOUT:
-        case ERROR_WINHTTP_CONNECTION_ERROR:
-        case ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR:
-        case ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT:
-        case ERROR_WINHTTP_AUTODETECTION_FAILED:
-        case ERROR_WINHTTP_OPERATION_CANCELLED:
-        case ERROR_NETWORK_UNREACHABLE:
-            return true;
-        default:
-            return false;
-    }
-}
-
-struct HttpFetchResult {
-    bool ok = false;
-    bool offline = false;
-    DWORD status_code = 0;
-    std::string body;
-    std::string error;
-};
-
-HttpFetchResult http_get_string_impl(const std::wstring& url,
-                                     const std::wstring& extra_headers,
-                                     const std::atomic<bool>& cancel_flag,
-                                     const ActiveHttpHandles& tracker,
-                                     DWORD access_type,
-                                     int recv_timeout_ms,
-                                     DWORD* last_winhttp_err_out) {
-    HttpFetchResult res;
-    if (last_winhttp_err_out) *last_winhttp_err_out = 0;
-    if (cancel_flag.load(std::memory_order_acquire)) {
-        res.error = "Отменено";
-        return res;
-    }
-
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256]{};
-    wchar_t path[2048]{};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
-    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) {
-        res.error = "Некорректный URL обновления";
-        return res;
-    }
-
-    std::wstring ua = build_user_agent();
-    TrackedWinHttp session(tracker.mu, tracker.session_slot,
-                           WinHttpOpen(ua.c_str(), access_type,
-                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session && access_type == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
-        session.set(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    }
-    if (!session) {
-        res.error = "Не удалось инициализировать WinHTTP";
-        return res;
-    }
-
-    WinHttpSetTimeouts(session.get(), 3000, 4000, 6000, recv_timeout_ms);
-
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(session.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
-
-    TrackedWinHttp conn(tracker.mu, tracker.conn_slot, WinHttpConnect(session.get(), host, uc.nPort, 0));
-    if (!conn) {
-        DWORD err = GetLastError();
-        if (last_winhttp_err_out) *last_winhttp_err_out = err;
-        res.offline = is_network_offline_error(err);
-        res.error = "Ошибка подключения (WinHTTP " + std::to_string(err) + ")";
-        return res;
-    }
-
-    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    TrackedWinHttp req(tracker.mu, tracker.req_slot,
-                       WinHttpOpenRequest(conn.get(), L"GET", path, nullptr,
-                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
-    if (!req) {
-        res.error = "Не удалось создать HTTP-запрос";
-        return res;
-    }
-
-    if (!extra_headers.empty()) {
-        WinHttpAddRequestHeaders(req.get(), extra_headers.c_str(),
-                                 static_cast<DWORD>(extra_headers.size()),
-                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-    }
-
-    if (!WinHttpSendRequest(req.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(req.get(), nullptr)) {
-        DWORD err = GetLastError();
-        if (last_winhttp_err_out) *last_winhttp_err_out = err;
-        res.offline = is_network_offline_error(err);
-        res.error = "Нет связи с GitHub (код " + std::to_string(err) + ")";
-        return res;
-    }
-
-    DWORD status = 0;
-    DWORD status_sz = sizeof(status);
-    WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
-    res.status_code = status;
-
-    constexpr size_t kMaxApiBytes = 2 * 1024 * 1024;
-    char buf[8192];
-    while (!cancel_flag.load(std::memory_order_acquire)) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req.get(), &avail)) break;
-        if (avail == 0) break;
-        while (avail > 0 && !cancel_flag.load(std::memory_order_acquire)) {
-            DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
-            DWORD got = 0;
-            if (!WinHttpReadData(req.get(), buf, to_read, &got) || got == 0) {
-                avail = 0;
-                break;
-            }
-            if (res.body.size() + got > kMaxApiBytes) {
-                res.error = "Слишком большой ответ GitHub API";
-                return res;
-            }
-            res.body.append(buf, got);
-            avail -= got;
-        }
-    }
-
-    if (cancel_flag.load(std::memory_order_acquire)) {
-        res.error = "Отменено";
-        return res;
-    }
-    if (status != 200) {
-        res.error = "GitHub вернул HTTP " + std::to_string(status);
-        return res;
-    }
-    res.ok = true;
-    return res;
-}
-
-HttpFetchResult http_get_string(const std::wstring& url,
-                                const std::wstring& extra_headers,
-                                const std::atomic<bool>& cancel_flag,
-                                const ActiveHttpHandles& tracker,
-                                int recv_timeout_ms = 10000) {
-    DWORD err = 0;
-    auto res = http_get_string_impl(url, extra_headers, cancel_flag, tracker,
-                                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, recv_timeout_ms, &err);
-    if (!res.ok && !cancel_flag.load(std::memory_order_acquire) && is_proxy_autodetect_error(err)) {
-        res = http_get_string_impl(url, extra_headers, cancel_flag, tracker,
-                                   WINHTTP_ACCESS_TYPE_NO_PROXY, recv_timeout_ms, &err);
-    }
-    return res;
-}
-
-bool http_download_file(const std::wstring& url,
-                        const fs::path& dest_path,
-                        const std::atomic<bool>& cancel_flag,
-                        const ActiveHttpHandles& tracker,
-                        uint64_t& bytes_written_out,
-                        std::string& error_out) {
-    bytes_written_out = 0;
-    if (cancel_flag.load(std::memory_order_acquire)) {
-        error_out = "Загрузка отменена";
-        return false;
-    }
-
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256]{};
-    wchar_t path[4096]{};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
-    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) {
-        error_out = "Некорректный URL файла обновления";
-        return false;
-    }
-
-    std::wstring ua = build_user_agent();
-    TrackedWinHttp session(tracker.mu, tracker.session_slot,
-                           WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session) {
-        session.set(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    }
-    if (!session) {
-        error_out = "Не удалось инициализировать WinHTTP";
-        return false;
-    }
-
-    WinHttpSetTimeouts(session.get(), 5000, 8000, 12000, 45000);
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(session.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
-
-    TrackedWinHttp conn(tracker.mu, tracker.conn_slot, WinHttpConnect(session.get(), host, uc.nPort, 0));
-    if (!conn) {
-        error_out = "Не удалось подключиться к серверу загрузки";
-        return false;
-    }
-
-    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    TrackedWinHttp req(tracker.mu, tracker.req_slot,
-                       WinHttpOpenRequest(conn.get(), L"GET", path, nullptr,
-                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
-    if (!req) {
-        error_out = "Не удалось открыть запрос загрузки";
-        return false;
-    }
-
-    if (!WinHttpSendRequest(req.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(req.get(), nullptr)) {
-        error_out = "Ошибка при скачивании обновления (код " + std::to_string(GetLastError()) + ")";
-        return false;
-    }
-
-    DWORD status = 0;
-    DWORD status_sz = sizeof(status);
-    WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
-    if (status != 200) {
-        error_out = "Сервер загрузки вернул HTTP " + std::to_string(status);
-        return false;
-    }
-
-    std::error_code ec;
-    fs::create_directories(dest_path.parent_path(), ec);
-    std::ofstream ofs(dest_path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        error_out = "Не удалось создать временный файл обновления";
-        return false;
-    }
-
-    constexpr uint64_t kMaxAssetBytes = 128ull * 1024ull * 1024ull;
-    std::vector<char> buf(65536);
-    while (!cancel_flag.load(std::memory_order_acquire)) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req.get(), &avail)) {
-            error_out = "Обрыв соединения при скачивании";
-            return false;
-        }
-        if (avail == 0) break;
-        while (avail > 0 && !cancel_flag.load(std::memory_order_acquire)) {
-            DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
-            DWORD got = 0;
-            if (!WinHttpReadData(req.get(), buf.data(), to_read, &got)) {
-                error_out = "Ошибка чтения данных обновления";
-                return false;
-            }
-            if (got == 0) {
-                avail = 0;
-                break;
-            }
-            if (bytes_written_out + got > kMaxAssetBytes) {
-                error_out = "Файл обновления превышает допустимый размер";
-                return false;
-            }
-            ofs.write(buf.data(), static_cast<std::streamsize>(got));
-            if (!ofs) {
-                error_out = "Ошибка записи файла обновления на диск";
-                return false;
-            }
-            bytes_written_out += got;
-            avail -= got;
-        }
-    }
-
-    ofs.flush();
-    ofs.close();
-
-    if (cancel_flag.load(std::memory_order_acquire)) {
-        error_out = "Загрузка отменена";
-        return false;
-    }
-    if (bytes_written_out == 0) {
-        error_out = "Скачанный файл обновления пуст";
-        return false;
-    }
-    return true;
-}
-
-bool compute_file_sha256_hex(const fs::path& file_path, std::string& hex_out) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
-
-    DWORD obj_len = 0, cb_data = 0, hash_len = 0;
-    bool ok = false;
-    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len), &cb_data, 0) >= 0 &&
-        BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_len), sizeof(hash_len), &cb_data, 0) >= 0 &&
-        hash_len == 32) {
-        std::vector<UCHAR> hash_obj(obj_len);
-        std::vector<UCHAR> digest(hash_len);
-        if (BCryptCreateHash(alg, &hash, hash_obj.data(), obj_len, nullptr, 0, 0) >= 0) {
-            std::ifstream ifs(file_path, std::ios::binary);
-            if (ifs) {
-                std::vector<char> buf(65536);
-                ok = true;
-                while (ifs) {
-                    ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-                    std::streamsize got = ifs.gcount();
-                    if (got > 0) {
-                        if (BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(got), 0) < 0) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if (ok && BCryptFinishHash(hash, digest.data(), hash_len, 0) >= 0) {
-                    hex_out.clear();
-                    hex_out.reserve(64);
-                    static constexpr char kHex[] = "0123456789abcdef";
-                    for (UCHAR b : digest) {
-                        hex_out.push_back(kHex[(b >> 4) & 0xF]);
-                        hex_out.push_back(kHex[b & 0xF]);
-                    }
-                } else {
-                    ok = false;
-                }
-            }
-        }
-    }
-
-    if (hash) BCryptDestroyHash(hash);
-    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
-    return ok;
-}
 
 bool is_valid_pe_executable(const fs::path& exe_path) {
     std::error_code ec;
@@ -605,27 +163,8 @@ AutoUpdater::~AutoUpdater() {
     stop();
 }
 
-void AutoUpdater::abort_active_http() {
-    HINTERNET req = nullptr;
-    HINTERNET conn = nullptr;
-    HINTERNET session = nullptr;
-    {
-        std::lock_guard lock(http_mu_);
-        req = static_cast<HINTERNET>(active_req_);
-        active_req_ = nullptr;
-        conn = static_cast<HINTERNET>(active_conn_);
-        active_conn_ = nullptr;
-        session = static_cast<HINTERNET>(active_session_);
-        active_session_ = nullptr;
-    }
-    if (req) WinHttpCloseHandle(req);
-    if (conn) WinHttpCloseHandle(conn);
-    if (session) WinHttpCloseHandle(session);
-}
-
 void AutoUpdater::stop() {
-    cancel_.store(true, std::memory_order_release);
-    abort_active_http();
+    cancel_.cancel();
     std::lock_guard lock(thread_mu_);
     if (worker_.joinable()) worker_.join();
     busy_.store(false, std::memory_order_release);
@@ -639,7 +178,7 @@ bool AutoUpdater::check_async(bool manual_check, bool auto_download) {
 
     std::lock_guard lock(thread_mu_);
     if (worker_.joinable()) worker_.join();
-    cancel_.store(false, std::memory_order_release);
+    cancel_.reset();
     worker_ = std::thread([this, manual_check, auto_download] {
         worker_run(manual_check, auto_download);
         busy_.store(false, std::memory_order_release);
@@ -648,7 +187,7 @@ bool AutoUpdater::check_async(bool manual_check, bool auto_download) {
 }
 
 void AutoUpdater::emit(const UpdateEvent& ev) {
-    if (on_event_ && !cancel_.load(std::memory_order_acquire)) {
+    if (on_event_ && !cancel_.is_cancelled()) {
         on_event_(ev);
     }
 }
@@ -660,7 +199,6 @@ void AutoUpdater::worker_run(bool manual_check, bool auto_download) {
     emit(ev);
 
     // Fast offline check (<1ms, zero network traffic) so offline startups never touch WinHTTP/WPAD.
-    // On manual checks we still allow LocalOnly (for unusual VPN/tunnel adapters), skipping only true Disconnected.
     LocalNetState net_state = query_local_network_state();
     if (net_state == LocalNetState::Disconnected || (!manual_check && net_state != LocalNetState::Internet)) {
         ev.status = UpdateStatus::Offline;
@@ -668,15 +206,16 @@ void AutoUpdater::worker_run(bool manual_check, bool auto_download) {
         emit(ev);
         return;
     }
-    if (cancel_.load(std::memory_order_acquire)) return;
-
-    ActiveHttpHandles tracker{ &http_mu_, &active_session_, &active_conn_, &active_req_ };
+    if (cancel_.is_cancelled()) return;
 
     std::wstring api_url = L"https://api.github.com/repos/" +
                            utf8_to_wide(kGitHubOwner) + L"/" +
                            utf8_to_wide(kGitHubRepo) + L"/releases/latest";
-    auto http = http_get_string(api_url, L"Accept: application/vnd.github+json\r\n", cancel_, tracker);
-    if (cancel_.load(std::memory_order_acquire)) return;
+    HttpGetOptions opts;
+    opts.extra_headers = L"Accept: application/vnd.github+json\r\n";
+    opts.max_bytes = 2 * 1024 * 1024;
+    auto http = http_client::get_string(api_url, opts, cancel_);
+    if (cancel_.is_cancelled()) return;
 
     if (!http.ok) {
         ev.status = http.offline ? UpdateStatus::Offline : UpdateStatus::Failed;
@@ -746,7 +285,7 @@ void AutoUpdater::worker_run(bool manual_check, bool auto_download) {
 
     uint64_t dl_bytes = 0;
     std::string dl_err;
-    if (!http_download_file(utf8_to_wide(asset.download_url), dl_path, cancel_, tracker, dl_bytes, dl_err)) {
+    if (!http_client::download_file(utf8_to_wide(asset.download_url), dl_path, cancel_, dl_bytes, dl_err)) {
         fs::remove_all(temp_root, ec);
         ev.status = UpdateStatus::Failed;
         ev.error_message = dl_err;
@@ -764,7 +303,7 @@ void AutoUpdater::worker_run(bool manual_check, bool auto_download) {
 
     if (!asset.expected_sha256.empty()) {
         std::string actual_sha;
-        if (!compute_file_sha256_hex(dl_path, actual_sha) || actual_sha != asset.expected_sha256) {
+        if (!http_client::compute_file_sha256_hex(dl_path, actual_sha) || actual_sha != asset.expected_sha256) {
             fs::remove_all(temp_root, ec);
             ev.status = UpdateStatus::Failed;
             ev.error_message = "Проверка контрольной суммы SHA-256 обновления не пройдена";
@@ -821,10 +360,8 @@ bool AutoUpdater::apply_staged_update(const std::wstring& staged_exe,
     fs::path old_exe = cur_exe;
     old_exe += L".old";
 
-    // Remove any leftover .old executable from a previous update
     DeleteFileW(old_exe.c_str());
 
-    // On Windows, a running executable can be renamed in place if we have write permission
     if (!MoveFileExW(cur_exe.c_str(), old_exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DWORD err = GetLastError();
         if (err == ERROR_ACCESS_DENIED) {
@@ -837,13 +374,11 @@ bool AutoUpdater::apply_staged_update(const std::wstring& staged_exe,
 
     if (!CopyFileW(staged_exe.c_str(), cur_exe.c_str(), FALSE)) {
         DWORD err = GetLastError();
-        // Roll back immediately so the installation stays intact!
         MoveFileExW(old_exe.c_str(), cur_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
         out_error = "Не удалось скопировать новую версию (Win32 код " + std::to_string(err) + ")";
         return false;
     }
 
-    // Best-effort update of portable companion files (README.txt, SDK/overgrid_plugin_sdk.h)
     std::error_code ec;
     fs::path src_dir(staged_dir);
     if (fs::exists(src_dir / L"README.txt", ec)) {
@@ -895,7 +430,6 @@ void AutoUpdater::wait_for_previous_pid(DWORD pid) {
 }
 
 void AutoUpdater::cleanup_after_update(const std::wstring& cleanup_dir) {
-    // 1. Delete <current_exe>.old (retry briefly while OS releases old image handle)
     wchar_t cur_exe_buf[MAX_PATH]{};
     DWORD n = GetModuleFileNameW(nullptr, cur_exe_buf, MAX_PATH);
     if (n > 0 && n < MAX_PATH) {
@@ -908,7 +442,6 @@ void AutoUpdater::cleanup_after_update(const std::wstring& cleanup_dir) {
         }
     }
 
-    // 2. Delete temporary staging directory only if it resides safely inside %TEMP%\OvergridUpdate_*
     if (!cleanup_dir.empty()) {
         std::error_code ec;
         fs::path target = fs::weakly_canonical(fs::path(cleanup_dir), ec);

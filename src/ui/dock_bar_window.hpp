@@ -48,6 +48,7 @@ public:
         std::function<void(NotificationDisplayMode mode)> on_notification_mode_changed;
         std::function<void()> on_test_notification;
         std::function<void()> on_open_plugin_manager;
+        std::function<void()> on_open_plugin_catalog;
         std::function<void()> on_reset_all_plugins;
         std::function<void(HotkeyRecordTarget target, uint32_t mods, uint32_t vk, const std::string& display)> on_hotkey_recorded;
         std::function<void(bool visible)> on_visibility_changed;

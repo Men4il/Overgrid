@@ -9,6 +9,7 @@
 #include "dock/window_dock_manager.hpp"
 #include "plugins/hook_pipeline.hpp"
 #include "plugins/plugin_manager.hpp"
+#include "plugins/plugin_store.hpp"
 #include "render/gpu_context.hpp"
 #include "ui/dock_bar_window.hpp"
 #include "ui/overlay_window.hpp"
@@ -33,7 +34,8 @@ namespace overgrid {
 class AppController {
 public:
     AppController(HINSTANCE hinst, bool safe_mode, HANDLE activate_event,
-                  std::string updated_from_version = {});
+                  std::string updated_from_version = {},
+                  std::string startup_uri = {});
     ~AppController();
 
     bool initialize();
@@ -51,6 +53,7 @@ private:
     static constexpr UINT_PTR kInteractiveFlushTimerId = 9005;
     static constexpr UINT_PTR kAutoUpdateTimerId = 9006;
     static constexpr UINT_PTR kUpdateApplyTimerId = 9007;
+    static constexpr UINT_PTR kPluginAutoUpdateTimerId = 9008;
 
     void setup_tray_icon();
     void remove_tray_icon();
@@ -65,6 +68,10 @@ private:
     void trigger_update_check(bool manual);
     void process_update_events();
     void apply_pending_update_and_restart();
+    void open_plugin_manager(PluginManagerPopup::Tab tab, const std::string& initial_search = {});
+    void trigger_plugin_update_check(bool manual);
+    void process_plugin_store_events();
+    void handle_overgrid_uri(const std::string& uri);
     void complete_deferred_startup();
     void tick_animations(double now);
 
@@ -115,6 +122,7 @@ private:
     bool safe_mode_ = false;
     HANDLE activate_event_ = nullptr;
     std::string updated_from_version_;
+    std::string startup_uri_;
     bool is_open_ = true;
     bool shutting_down_ = false;
     bool deferred_startup_done_ = false;
@@ -140,6 +148,7 @@ private:
     CoreAudioController audio_;
 
     std::unique_ptr<PluginManager> plugins_;
+    std::unique_ptr<PluginStore> plugin_store_;
     std::unique_ptr<BuiltinWidgets> widgets_;
     std::unique_ptr<WindowDockManager> dock_;
     std::unique_ptr<GlobalInputHook> input_hook_;
@@ -150,6 +159,9 @@ private:
     std::optional<UpdateEvent> ready_update_;
     bool update_download_notified_ = false;
     UpdateRelaunchPlan update_relaunch_;
+
+    std::mutex plugin_store_ev_mu_;
+    std::vector<PluginStoreEvent> pending_plugin_store_events_;
 
     std::unique_ptr<OverlayWindow> overlay_;
     std::unique_ptr<TileChromeWindow> chrome_;

@@ -34,7 +34,9 @@ public:
         std::function<void()> on_drag_move_tick;
         std::function<void()> on_global_mouse_move_tick;
         std::function<void()> on_update_event;
+        std::function<void()> on_plugin_store_event;
         std::function<void()> on_deferred_startup;
+        std::function<void(const std::string& uri)> on_uri_received;
         std::function<void(WPARAM vk)> on_key_down;
         std::function<void()> on_session_ending;
     };
@@ -46,6 +48,7 @@ public:
     static constexpr UINT kMsgGlobalMouseMove = WM_APP + 105;
     static constexpr UINT kMsgUpdateEvent = WM_APP + 106;
     static constexpr UINT kMsgDeferredStartup = WM_APP + 107;
+    static constexpr UINT kMsgPluginStoreEvent = WM_APP + 108;
 
     OverlayWindow(GpuContext& gpu, OverlayConfig& cfg, ThemePalette& theme,
                   PluginManager& plugins, BuiltinWidgets& widgets, Callbacks cb);

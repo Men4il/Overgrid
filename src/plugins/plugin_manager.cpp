@@ -2,6 +2,8 @@
 #include "core/config_store.hpp"
 #include "core/crash_guard.hpp"
 #include "core/json.hpp"
+#include "core/updater.hpp"
+#include "core/version.hpp"
 #include "core/zip_util.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -143,23 +145,94 @@ bool parse_manifest(const fs::path& path, PluginManifest& m) {
     if (auto* p = o.find_ci("name")) m.name = p->as_string();
     if (auto* p = o.find_ci("version"); p && !p->as_string().empty()) m.version = p->as_string();
     if (auto* p = o.find_ci("apiVersion"); p && !p->as_string().empty()) m.api_version = p->as_string();
+    if (auto* p = o.find_ci("minHostVersion")) m.min_host_version = p->as_string();
     if (auto* p = o.find_ci("author"); p && !p->as_string().empty()) m.author = p->as_string();
     if (auto* p = o.find_ci("description")) m.description = p->as_string();
     if (auto* p = o.find_ci("kind"); p && !p->as_string().empty()) m.kind = p->as_string();
+    if (auto* p = o.find_ci("category")) m.category = p->as_string();
     if (auto* p = o.find_ci("nativeDll")) m.native_dll = p->as_string();
     if (auto* p = o.find_ci("themeFile")) m.theme_file = p->as_string();
+    if (auto* p = o.find_ci("repository")) m.repository = p->as_string();
+    if (auto* p = o.find_ci("homepage")) m.homepage = p->as_string();
+    if (auto* p = o.find_ci("updateRepo")) m.update_repo = p->as_string();
+    if (auto* p = o.find_ci("assetPattern")) m.asset_pattern = p->as_string();
+    if (auto* us = o.find_ci("updateSource"); us && us->is_object()) {
+        if (auto* r = us->find_ci("repo"); r && !r->as_string().empty()) m.update_repo = r->as_string();
+        if (auto* ap = us->find_ci("assetPattern"); ap && !ap->as_string().empty()) m.asset_pattern = ap->as_string();
+    }
     auto read_list = [&](const char* key, std::vector<std::string>& dst) {
         if (auto* arr = o.find_ci(key); arr && arr->is_array()) {
             for (const auto& x : arr->as_array()) {
-                if (x.is_string()) dst.push_back(x.as_string());
+                if (x.is_string() && !x.as_string().empty()) dst.push_back(x.as_string());
             }
         }
     };
+    read_list("tags", m.tags);
+    read_list("permissions", m.permissions);
     read_list("capabilities", m.capabilities);
     read_list("exclusiveSlots", m.exclusive_slots);
     read_list("conflictsWith", m.conflicts_with);
     if (m.name.empty()) m.name = m.id;
     return !m.id.empty();
+}
+
+bool parse_install_meta(const fs::path& dir, PluginInstallMeta& meta) {
+    std::string txt;
+    if (!read_file_utf8(dir / L".install_meta.json", txt)) return false;
+    auto parsed = JsonValue::parse(txt);
+    if (!parsed || !parsed->is_object()) return false;
+    const auto& o = *parsed;
+    if (auto* p = o.find_ci("sourceRegistry")) meta.source_registry = p->as_string();
+    if (auto* p = o.find_ci("updateRepo")) meta.update_repo = p->as_string();
+    if (auto* p = o.find_ci("downloadUrl")) meta.download_url = p->as_string();
+    if (auto* p = o.find_ci("installedSha256")) meta.installed_sha256 = p->as_string();
+    if (auto* p = o.find_ci("trustLevel")) meta.trust_level = p->as_string();
+    return true;
+}
+
+void write_install_meta(const fs::path& dir, const PluginInstallMeta& meta) {
+    try {
+        JsonValue obj = JsonValue::Object{};
+        obj["sourceRegistry"] = meta.source_registry;
+        obj["updateRepo"] = meta.update_repo;
+        obj["downloadUrl"] = meta.download_url;
+        obj["installedSha256"] = meta.installed_sha256;
+        obj["trustLevel"] = meta.trust_level;
+        std::ofstream ofs(dir / L".install_meta.json", std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            std::string s = obj.dump(true, 2);
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+            ofs.flush();
+        }
+    } catch (...) {}
+}
+
+bool is_safe_plugin_id(const std::string& id) {
+    if (id.empty() || id.size() > 96) return false;
+    for (char c : id) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    if (id.find("..") != std::string::npos) return false;
+    return true;
+}
+
+bool check_manifest_compatibility(const PluginManifest& m, std::string& err_out) {
+    if (!m.min_host_version.empty()) {
+        if (is_newer_version(m.min_host_version, kAppVersion)) {
+            err_out = "Требуется Overgrid v" + m.min_host_version + " или новее (установлена v" + std::string(kAppVersion) + ")";
+            return false;
+        }
+    }
+    if (!m.api_version.empty()) {
+        SemVer av = parse_semver(m.api_version);
+        if (av.valid && av.major > OVERGRID_PLUGIN_ABI_VERSION_V4) {
+            err_out = "Неподдерживаемая версия ABI плагина (" + m.api_version + ")";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -223,15 +296,24 @@ void PluginManager::scan_directory(const std::wstring& root_dir) {
 
             PluginRecord rec;
             rec.manifest = std::move(m);
+            parse_install_meta(entry.path(), rec.install_meta);
             rec.directory = entry.path().wstring();
             rec.status = PluginStatus::Disabled;
+
+            fs::path pending_dir = fs::path(ConfigStore::pending_plugin_updates_dir()) / utf8_to_wide(rec.manifest.id);
+            std::error_code pec;
+            rec.pending_restart_update = fs::exists(pending_dir, pec);
 
             // Check if this is a legacy C#-only DLL plugin (no themeFile and no nativeDll)
             bool has_theme = !rec.manifest.theme_file.empty();
             bool has_native = !rec.manifest.native_dll.empty();
+            std::string compat_err;
             if (!has_theme && !has_native) {
                 rec.status = PluginStatus::Incompatible;
                 rec.error_message = "Требует нативную сборку v3 (C ABI DLL)";
+            } else if (!check_manifest_compatibility(rec.manifest, compat_err)) {
+                rec.status = PluginStatus::Incompatible;
+                rec.error_message = compat_err;
             }
 
             plugins_.push_back(std::move(rec));
@@ -260,8 +342,60 @@ void PluginManager::discover_plugins() {
     }
 }
 
+void PluginManager::apply_pending_updates() {
+    std::error_code ec;
+    fs::path pending_root(ConfigStore::pending_plugin_updates_dir());
+    if (!fs::exists(pending_root, ec)) return;
+
+    fs::path plugins_root(ConfigStore::plugins_dir());
+    fs::path backup_root(ConfigStore::plugin_backup_dir());
+    fs::create_directories(plugins_root, ec);
+
+    for (const auto& entry : fs::directory_iterator(pending_root, ec)) {
+        if (!entry.is_directory()) continue;
+        std::wstring folder_name = entry.path().filename().wstring();
+        std::string pid = wide_to_utf8(folder_name);
+        if (!is_safe_plugin_id(pid)) continue;
+
+        fs::path dest = plugins_root / folder_name;
+        if (fs::exists(entry.path() / L".delete_marker", ec)) {
+            fs::remove_all(dest, ec);
+            fs::remove_all(entry.path(), ec);
+            continue;
+        }
+
+        if (!fs::exists(entry.path() / L"plugin.json", ec)) {
+            fs::remove_all(entry.path(), ec);
+            continue;
+        }
+
+        // Back up previous version before applying deferred update
+        if (fs::exists(dest, ec)) {
+            fs::create_directories(backup_root, ec);
+            fs::path bak = backup_root / folder_name;
+            fs::remove_all(bak, ec);
+            fs::rename(dest, bak, ec);
+            if (ec) {
+                ec.clear();
+                fs::remove_all(dest, ec);
+            }
+        }
+
+        fs::rename(entry.path(), dest, ec);
+        if (ec) {
+            ec.clear();
+            fs::create_directories(dest, ec);
+            fs::copy(entry.path(), dest, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+            if (!ec) {
+                fs::remove_all(entry.path(), ec);
+            }
+        }
+    }
+}
+
 void PluginManager::discover_and_restore(const std::vector<std::string>& enabled_ids,
                                          const std::vector<std::string>& prio) {
+    apply_pending_updates();
     priority_order_ = prio;
     discover_plugins();
 
@@ -520,8 +654,23 @@ void PluginManager::move_priority(const std::string& plugin_id, int delta) {
 }
 
 bool PluginManager::install_archive_or_folder(const std::wstring& path, std::string& msg_out) {
+    PluginInstallMeta meta;
+    meta.trust_level = "local";
+    bool deferred = false;
+    std::string installed_id;
+    return install_or_update_package(path, meta, true, deferred, installed_id, msg_out);
+}
+
+bool PluginManager::install_or_update_package(const std::wstring& archive_or_dir,
+                                              const PluginInstallMeta& meta,
+                                              bool auto_enable,
+                                              bool& deferred_until_restart,
+                                              std::string& installed_id_out,
+                                              std::string& msg_out) {
+    deferred_until_restart = false;
+    installed_id_out.clear();
     try {
-        fs::path src(path);
+        fs::path src(archive_or_dir);
         fs::path temp_dir = fs::temp_directory_path() / (L"overgrid_inst_" + utf8_to_wide(generate_guid_hex()));
         bool cleanup_temp = false;
         fs::path source_root = src;
@@ -535,6 +684,13 @@ bool PluginManager::install_archive_or_folder(const std::wstring& path, std::str
             cleanup_temp = true;
             source_root = temp_dir;
         }
+
+        auto cleanup = [&] {
+            if (cleanup_temp) {
+                std::error_code ec;
+                fs::remove_all(temp_dir, ec);
+            }
+        };
 
         // Locate plugin.json (either at root or one nested folder inside)
         fs::path manifest_dir;
@@ -550,38 +706,211 @@ bool PluginManager::install_archive_or_folder(const std::wstring& path, std::str
         }
 
         if (manifest_dir.empty()) {
-            if (cleanup_temp) { std::error_code ec; fs::remove_all(temp_dir, ec); }
+            cleanup();
             msg_out = "В архиве не найден файл plugin.json";
             return false;
         }
 
         PluginManifest m;
-        if (!parse_manifest(manifest_dir / L"plugin.json", m)) {
-            if (cleanup_temp) { std::error_code ec; fs::remove_all(temp_dir, ec); }
-            msg_out = "Некорректный plugin.json";
+        if (!parse_manifest(manifest_dir / L"plugin.json", m) || !is_safe_plugin_id(m.id)) {
+            cleanup();
+            msg_out = "Некорректный или небезопасный plugin.json";
             return false;
         }
 
-        disable_plugin(m.id);
-        std::erase_if(plugins_, [&](const PluginRecord& r) { return r.manifest.id == m.id; });
+        std::string compat_err;
+        if (!check_manifest_compatibility(m, compat_err)) {
+            cleanup();
+            msg_out = compat_err;
+            return false;
+        }
+
+        installed_id_out = m.id;
+        bool existed = false;
+        bool was_active = false;
+        std::string old_version;
+        if (const auto* existing = find_plugin(m.id)) {
+            existed = true;
+            was_active = (existing->status == PluginStatus::Active);
+            old_version = existing->manifest.version;
+        }
+
+        // Unload active DLL before hot-swapping files
+        if (was_active) {
+            disable_plugin(m.id);
+        }
 
         fs::path dest = fs::path(ConfigStore::plugins_dir()) / utf8_to_wide(m.id);
+        fs::path backup = fs::path(ConfigStore::plugin_backup_dir()) / utf8_to_wide(m.id);
         std::error_code ec;
-        fs::remove_all(dest, ec);
+        bool has_backup = false;
+
+        if (fs::exists(dest, ec)) {
+            fs::create_directories(backup.parent_path(), ec);
+            fs::remove_all(backup, ec);
+            ec.clear();
+            fs::rename(dest, backup, ec);
+            if (ec) {
+                // DLL or child process (e.g., WebView2) still locks files in the plugin folder:
+                // stage atomically into pending-plugin-updates/ for clean swap on next restart!
+                fs::path pending = fs::path(ConfigStore::pending_plugin_updates_dir()) / utf8_to_wide(m.id);
+                ec.clear();
+                fs::remove_all(pending, ec);
+                fs::create_directories(pending, ec);
+                fs::copy(manifest_dir, pending, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+                if (!ec) {
+                    write_install_meta(pending, meta);
+                    deferred_until_restart = true;
+                    for (auto& rec : plugins_) {
+                        if (rec.manifest.id == m.id) rec.pending_restart_update = true;
+                    }
+                    if (was_active) enable_plugin(m.id);
+                    cleanup();
+                    msg_out = "Обновление «" + m.name + "» v" + m.version + " подготовлено и применится при перезапуске";
+                    if (cb_.on_ui_refresh) cb_.on_ui_refresh();
+                    return true;
+                }
+                if (was_active) enable_plugin(m.id);
+                cleanup();
+                msg_out = "Не удалось подготовить обновление плагина (файлы заняты)";
+                return false;
+            }
+            has_backup = true;
+        }
+
         fs::create_directories(dest, ec);
-        fs::copy(manifest_dir, dest, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+        ec.clear();
+        fs::copy(manifest_dir, dest, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            fs::remove_all(dest, ec);
+            if (has_backup) {
+                ec.clear();
+                fs::rename(backup, dest, ec);
+            }
+            if (was_active) enable_plugin(m.id);
+            cleanup();
+            msg_out = "Ошибка копирования файлов плагина";
+            return false;
+        }
 
-        if (cleanup_temp) fs::remove_all(temp_dir, ec);
+        write_install_meta(dest, meta);
+        cleanup();
 
+        // Remove stale pending folder if any
+        fs::remove_all(fs::path(ConfigStore::pending_plugin_updates_dir()) / utf8_to_wide(m.id), ec);
+
+        std::erase_if(plugins_, [&](const PluginRecord& r) { return r.manifest.id == m.id; });
         discover_plugins();
-        std::string err;
-        bool ok = enable_plugin(m.id, &err);
-        msg_out = ok ? ("Плагин «" + m.name + "» установлен и включён") : ("Установлен, но не активирован: " + err);
+
+        bool should_enable = was_active || auto_enable;
+        if (should_enable) {
+            std::string err;
+            if (!enable_plugin(m.id, &err)) {
+                // Automatic rollback to previous working backup if hot-swap update failed!
+                if (has_backup) {
+                    std::string rb_msg;
+                    if (try_rollback_plugin(m.id, rb_msg)) {
+                        if (was_active) enable_plugin(m.id);
+                        msg_out = "Новая версия «" + m.name + "» не запустилась (" + err + ") — выполнен откат на v" + old_version;
+                        return false;
+                    }
+                }
+                msg_out = "Установлен, но не активирован: " + err;
+                return true;
+            }
+        }
+
+        if (existed && !old_version.empty() && old_version != m.version) {
+            msg_out = "Плагин «" + m.name + "» обновлён: v" + old_version + " → v" + m.version;
+        } else {
+            msg_out = "Плагин «" + m.name + "» v" + m.version + (should_enable ? " установлен и включён" : " установлен");
+        }
         return true;
     } catch (const std::exception& e) {
         msg_out = std::string("Ошибка установки: ") + e.what();
         return false;
     }
+}
+
+bool PluginManager::try_rollback_plugin(const std::string& plugin_id, std::string& msg_out) {
+    if (!is_safe_plugin_id(plugin_id)) return false;
+    fs::path backup = fs::path(ConfigStore::plugin_backup_dir()) / utf8_to_wide(plugin_id);
+    fs::path dest = fs::path(ConfigStore::plugins_dir()) / utf8_to_wide(plugin_id);
+    std::error_code ec;
+    if (!fs::exists(backup / L"plugin.json", ec)) return false;
+
+    disable_plugin(plugin_id);
+    std::erase_if(plugins_, [&](const PluginRecord& r) { return r.manifest.id == plugin_id; });
+
+    fs::remove_all(dest, ec);
+    ec.clear();
+    fs::rename(backup, dest, ec);
+    if (ec) {
+        ec.clear();
+        fs::create_directories(dest, ec);
+        fs::copy(backup, dest, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        if (ec) return false;
+        fs::remove_all(backup, ec);
+    }
+
+    discover_plugins();
+    msg_out = "Плагин восстановлен из резервной копии";
+    return true;
+}
+
+bool PluginManager::uninstall_plugin(const std::string& plugin_id, bool& deferred_until_restart, std::string& msg_out) {
+    deferred_until_restart = false;
+    if (!is_safe_plugin_id(plugin_id)) {
+        msg_out = "Некорректный ID плагина";
+        return false;
+    }
+
+    std::string display_name = plugin_id;
+    std::wstring dir_path;
+    if (const auto* rec = find_plugin(plugin_id)) {
+        display_name = rec->manifest.name.empty() ? plugin_id : rec->manifest.name;
+        dir_path = rec->directory;
+    }
+
+    disable_plugin(plugin_id);
+    std::erase_if(plugins_, [&](const PluginRecord& r) { return r.manifest.id == plugin_id; });
+    std::erase(priority_order_, plugin_id);
+
+    std::error_code ec;
+    fs::path target = dir_path.empty()
+        ? (fs::path(ConfigStore::plugins_dir()) / utf8_to_wide(plugin_id))
+        : fs::path(dir_path);
+    fs::remove_all(fs::path(ConfigStore::plugin_backup_dir()) / utf8_to_wide(plugin_id), ec);
+    fs::remove_all(fs::path(ConfigStore::pending_plugin_updates_dir()) / utf8_to_wide(plugin_id), ec);
+
+    ec.clear();
+    if (fs::exists(target, ec)) {
+        fs::remove_all(target, ec);
+        if (ec || fs::exists(target)) {
+            // Mark for deletion on next startup if files are still held open
+            fs::path pending = fs::path(ConfigStore::pending_plugin_updates_dir()) / utf8_to_wide(plugin_id);
+            ec.clear();
+            fs::create_directories(pending, ec);
+            std::ofstream ofs(pending / L".delete_marker", std::ios::binary | std::ios::trunc);
+            ofs << "delete";
+            deferred_until_restart = true;
+        }
+    }
+
+    if (cb_.on_state_changed) cb_.on_state_changed();
+    if (cb_.on_ui_refresh) cb_.on_ui_refresh();
+
+    msg_out = deferred_until_restart
+        ? ("Плагин «" + display_name + "» отключён и будет полностью удалён при перезапуске")
+        : ("Плагин «" + display_name + "» удалён");
+    return true;
+}
+
+const PluginRecord* PluginManager::find_plugin(const std::string& plugin_id) const {
+    for (const auto& rec : plugins_) {
+        if (rec.manifest.id == plugin_id) return &rec;
+    }
+    return nullptr;
 }
 
 void PluginManager::reset_all(bool delete_files) {

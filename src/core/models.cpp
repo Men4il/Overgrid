@@ -1,4 +1,5 @@
 #include "core/models.hpp"
+#include "core/version.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -142,6 +143,9 @@ void OverlayConfig::ensure_valid() {
     }
     if (controls_hotkey_vk == 0) {
         controls_hotkey_display.clear();
+    }
+    if (plugins.registry_urls.empty()) {
+        plugins.registry_urls.push_back(kDefaultPluginRegistryUrl);
     }
     if (boards.empty()) {
         BoardConfig b;

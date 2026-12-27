@@ -1,0 +1,116 @@
+name: Auto-Publish Community Plugin
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: overgrid-registry-write
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: contains(github.event.issue.labels.*.name, 'plugin-submission')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Validate & publish plugin to open registry
+        id: bot
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+        run: |
+          set +e
+          OUT=$(python3 scripts/registry_bot.py submit-issue --submitter "$ISSUE_AUTHOR" --result-json /tmp/published.json 2>&1)
+          RC=$?
+          echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+          {
+            echo "output<<EOF"
+            echo "$OUT"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Commit & push updated registry.json
+        if: steps.bot.outputs.exit_code == '0'
+        run: |
+          git config user.name "overgrid-registry-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/registry/registry.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            PID=$(python3 -c "import json; d=json.load(open('/tmp/published.json')); print(d['id'] + ' v' + d['version'])")
+            git commit -m "registry: publish ${PID} (issue #${{ github.event.issue.number }})"
+            git pull --rebase origin master
+            git push origin master
+          fi
+
+      - name: Comment success & close issue
+        if: steps.bot.outputs.exit_code == '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const p = JSON.parse(fs.readFileSync('/tmp/published.json', 'utf8'));
+            const installLink = `overgrid://install/${encodeURIComponent(p.id)}`;
+            const body = [
+              `### Плагин опубликован в открытом каталоге Overgrid!`,
+              ``,
+              `- **ID:** \`${p.id}\``,
+              `- **Название:** ${p.name} \`v${p.version}\``,
+              `- **Уровень доверия:** \`${p.trustLevel}\``,
+              `- **SHA-256:** \`${p.sha256}\``,
+              `- **Быстрая установка:** \`${installLink}\``,
+              ``,
+              `Плагин уже доступен всем пользователям Overgrid во вкладке **«Каталог сети»** (после нажатия «Обновить» или при следующем запуске).`,
+              p.repository ? `Новые релизы из ${p.repository} будут подтягиваться в каталог автоматически.` : ``
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              state: 'closed',
+              state_reason: 'completed'
+            });
+
+      - name: Comment validation error
+        if: steps.bot.outputs.exit_code != '0'
+        uses: actions/github-script@v7
+        env:
+          BOT_OUTPUT: ${{ steps.bot.outputs.output }}
+        with:
+          script: |
+            const err = (process.env.BOT_OUTPUT || 'Unknown validation error').trim();
+            const body = [
+              `### Не удалось автоматически опубликовать плагин`,
+              ``,
+              `\`\`\`text`,
+              err,
+              `\`\`\``,
+              ``,
+              `Исправьте описание Issue или релизный \`.goplugin\` и отредактируйте это Issue — бот проверит его повторно автоматически.`
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });

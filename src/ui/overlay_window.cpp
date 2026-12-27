@@ -1,5 +1,6 @@
 #include "ui/overlay_window.hpp"
 #include "core/crash_guard.hpp"
+#include "core/uri_protocol.hpp"
 #include "render/ui_draw.hpp"
 #include <windowsx.h>
 #include <algorithm>
@@ -364,6 +365,22 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             handled = true;
             if (cb_.on_deferred_startup) cb_.on_deferred_startup();
             return 0;
+        }
+        case kMsgPluginStoreEvent: {
+            handled = true;
+            if (cb_.on_plugin_store_event) cb_.on_plugin_store_event();
+            return 0;
+        }
+        case WM_COPYDATA: {
+            auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+            if (cds && cds->dwData == uri_protocol::kCopyDataOvergridUri &&
+                cds->lpData && cds->cbData > 0 && cds->cbData <= 2048) {
+                handled = true;
+                std::string uri(reinterpret_cast<const char*>(cds->lpData), cds->cbData);
+                if (cb_.on_uri_received) cb_.on_uri_received(uri);
+                return TRUE;
+            }
+            break;
         }
         case WM_DISPLAYCHANGE: {
             if (cb_.on_display_changed) cb_.on_display_changed();

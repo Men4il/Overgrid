@@ -151,11 +151,16 @@ JsonValue config_to_json(const OverlayConfig& c) {
     obj["TileControlsMode"] = controls_mode_str;
 
     JsonValue plugins = JsonValue::Object{};
-    JsonValue::Array enabled, prio;
+    JsonValue::Array enabled, prio, regs;
     for (const auto& id : c.plugins.enabled_ids) enabled.emplace_back(id);
     for (const auto& id : c.plugins.priority_order) prio.emplace_back(id);
+    for (const auto& url : c.plugins.registry_urls) {
+        if (!url.empty()) regs.emplace_back(url);
+    }
     plugins["EnabledIds"] = std::move(enabled);
     plugins["PriorityOrder"] = std::move(prio);
+    plugins["AutoUpdatePlugins"] = c.plugins.auto_update_plugins;
+    plugins["RegistryUrls"] = std::move(regs);
     obj["Plugins"] = std::move(plugins);
 
     JsonValue::Array boards;
@@ -200,6 +205,18 @@ std::wstring ConfigStore::plugins_dir() {
 
 std::wstring ConfigStore::plugins_data_dir() {
     return (fs::path(app_data_dir()) / L"plugins-data").wstring();
+}
+
+std::wstring ConfigStore::pending_plugin_updates_dir() {
+    return (fs::path(app_data_dir()) / L"pending-plugin-updates").wstring();
+}
+
+std::wstring ConfigStore::plugin_backup_dir() {
+    return (fs::path(app_data_dir()) / L"plugins-backup").wstring();
+}
+
+std::wstring ConfigStore::registry_cache_path() {
+    return (fs::path(app_data_dir()) / L"registry_cache.json").wstring();
 }
 
 OverlayConfig ConfigStore::load() {
@@ -269,6 +286,16 @@ OverlayConfig ConfigStore::load() {
                         if (auto* pr = pl->find_ci("PriorityOrder"); pr && pr->is_array()) {
                             for (const auto& x : pr->as_array()) {
                                 if (x.is_string()) cfg.plugins.priority_order.push_back(x.as_string());
+                            }
+                        }
+                        if (auto* au = pl->find_ci("AutoUpdatePlugins")) {
+                            cfg.plugins.auto_update_plugins = au->as_bool(true);
+                        }
+                        if (auto* ru = pl->find_ci("RegistryUrls"); ru && ru->is_array()) {
+                            for (const auto& x : ru->as_array()) {
+                                if (x.is_string() && !x.as_string().empty()) {
+                                    cfg.plugins.registry_urls.push_back(x.as_string());
+                                }
                             }
                         }
                     }

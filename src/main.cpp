@@ -1,6 +1,7 @@
 #include "app.hpp"
 #include "core/crash_guard.hpp"
 #include "core/updater.hpp"
+#include "core/uri_protocol.hpp"
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -29,6 +30,7 @@ struct StartupArgs {
     DWORD wait_pid = 0;
     std::string updated_from;
     std::wstring cleanup_dir;
+    std::string startup_uri;
 };
 
 StartupArgs parse_startup_args() {
@@ -46,6 +48,8 @@ StartupArgs parse_startup_args() {
                 out.updated_from = overgrid::wide_to_utf8(argv[++i]);
             } else if (_wcsicmp(argv[i], L"--cleanup-dir") == 0 && i + 1 < argc) {
                 out.cleanup_dir = argv[++i];
+            } else if (_wcsnicmp(argv[i], L"overgrid://", 11) == 0) {
+                out.startup_uri = overgrid::wide_to_utf8(argv[i]);
             }
         }
         LocalFree(argv);
@@ -69,10 +73,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // Single-instance check matching v2.5 Mutex & Event names
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, kActivateEventName);
-        if (ev) {
-            SetEvent(ev);
-            CloseHandle(ev);
+        if (!args.startup_uri.empty()) {
+            overgrid::uri_protocol::forward_to_running_instance(args.startup_uri);
+        } else {
+            HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, kActivateEventName);
+            if (ev) {
+                SetEvent(ev);
+                CloseHandle(ev);
+            }
         }
         CloseHandle(mutex);
         return 0;
@@ -87,7 +95,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     int exit_code = 0;
     overgrid::UpdateRelaunchPlan relaunch;
     {
-        overgrid::AppController app(hInstance, args.safe_mode, activate_event, args.updated_from);
+        overgrid::AppController app(hInstance, args.safe_mode, activate_event, args.updated_from, args.startup_uri);
         g_app = &app;
         if (app.initialize()) {
             exit_code = app.run_message_loop();

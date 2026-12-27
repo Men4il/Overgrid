@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Overgrid — Открытый каталог плагинов</title>
+  <style>
+    :root {
+      --bg: #0f0f14;
+      --surface: #181822;
+      --card: #1f1f2d;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-accent: rgba(167, 139, 250, 0.45);
+      --accent: #8b5cf6;
+      --accent-hover: #9d74f8;
+      --accent-soft: rgba(139, 92, 246, 0.16);
+      --text: #f4f4f8;
+      --text-sec: #a6a6bd;
+      --text-muted: #707089;
+      --success: #34d399;
+      --warning: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at 20% 0%, rgba(139, 92, 246, 0.16), transparent 45%), var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 36px 20px 64px;
+    }
+    .container { max-width: 1020px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 16px; margin-bottom: 28px;
+    }
+    .brand h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand p { color: var(--text-sec); font-size: 14px; margin-top: 4px; }
+    .header-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      padding: 9px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+      text-decoration: none; border: 1px solid var(--border); background: var(--card);
+      color: var(--text); cursor: pointer; transition: all 0.16s ease;
+    }
+    .btn:hover { border-color: var(--border-accent); background: #262638; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 14px; margin-bottom: 22px;
+    }
+    .search-wrap { flex: 1 1 280px; }
+    .search-wrap input {
+      width: 100%; padding: 10px 14px; border-radius: 10px;
+      border: 1px solid var(--border); background: #12121a; color: var(--text);
+      font-size: 14px; outline: none;
+    }
+    .search-wrap input:focus { border-color: var(--border-accent); }
+    .cats { display: flex; gap: 6px; flex-wrap: wrap; }
+    .cat-pill {
+      padding: 7px 12px; border-radius: 9px; font-size: 12.5px; font-weight: 600;
+      border: 1px solid var(--border); background: transparent; color: var(--text-sec);
+      cursor: pointer; transition: all 0.14s ease;
+    }
+    .cat-pill.active, .cat-pill:hover {
+      background: var(--accent-soft); color: var(--text); border-color: var(--border-accent);
+    }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(305px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 18px; display: flex; flex-direction: column; gap: 12px;
+      transition: transform 0.16s ease, border-color 0.16s ease;
+    }
+    .card:hover { transform: translateY(-2px); border-color: var(--border-accent); }
+    .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .card-title { font-size: 16px; font-weight: 700; }
+    .card-meta { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+    .trust {
+      font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px;
+      white-space: nowrap; border: 1px solid var(--border);
+    }
+    .trust.official { color: #c4b5fd; background: var(--accent-soft); border-color: var(--border-accent); }
+    .trust.verified { color: var(--success); background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.35); }
+    .trust.community { color: var(--text-sec); }
+    .desc { font-size: 13.5px; color: var(--text-sec); line-height: 1.48; flex: 1; }
+    .tags { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tag {
+      font-size: 11px; padding: 3px 8px; border-radius: 6px;
+      background: rgba(255, 255, 255, 0.05); color: var(--text-muted);
+    }
+    .perm { color: var(--warning); background: rgba(251, 191, 36, 0.09); }
+    .card-actions { display: flex; gap: 8px; margin-top: 4px; }
+    .card-actions .btn { flex: 1; padding: 8px 12px; font-size: 12.5px; }
+    .empty {
+      text-align: center; padding: 48px 20px; color: var(--text-muted);
+      background: var(--surface); border-radius: 14px; border: 1px solid var(--border);
+    }
+    .federation {
+      margin-top: 32px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px; font-size: 13px; color: var(--text-sec);
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+    }
+    code {
+      font-family: Consolas, ui-monospace, monospace; background: #12121a;
+      padding: 4px 8px; border-radius: 6px; color: #c4b5fd; font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>Overgrid — Каталог плагинов</h1>
+        <p>Открытый реестр нативных плагинов и тем (C ABI v4 + Zero-Code JSON) с установкой в 1 клик</p>
+      </div>
+      <div class="header-actions">
+        <a class="btn btn-primary" href="https://github.com/Men4il/Overgrid/issues/new?template=submit-plugin.yml" target="_blank" rel="noopener">+ Опубликовать плагин</a>
+        <a class="btn" href="overgrid://browse">Открыть в Overgrid</a>
+        <a class="btn" href="https://github.com/Men4il/Overgrid" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </header>
+
+    <div class="controls">
+      <div class="search-wrap">
+        <input id="search" type="search" placeholder="Поиск плагинов по названию, тегам, автору..." />
+      </div>
+      <div class="cats" id="cats">
+        <button class="cat-pill active" data-cat="">Все</button>
+        <button class="cat-pill" data-cat="media">Медиа</button>
+        <button class="cat-pill" data-cat="widgets">Виджеты</button>
+        <button class="cat-pill" data-cat="themes">Темы</button>
+        <button class="cat-pill" data-cat="utilities">Утилиты</button>
+        <button class="cat-pill" data-cat="integrations">Интеграции</button>
+      </div>
+    </div>
+
+    <div id="grid" class="grid"></div>
+    <div id="empty" class="empty" style="display:none;">Плагины не найдены.</div>
+
+    <div class="federation">
+      <div>
+        <strong>Открытая публикация для всех:</strong> нажмите «+ Опубликовать плагин» (бот проверит <code>.goplugin</code> и опубликует за 20 сек) или добавьте топик <code>overgrid-plugin</code> в свой публичный GitHub-репозиторий с релизом <code>.goplugin</code>.
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <code id="regUrl"></code>
+        <button class="btn" id="copyBtn" type="button">Копировать URL</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const registryUrl = new URL("./registry.json", window.location.href).href;
+    document.getElementById("regUrl").textContent = registryUrl;
+    document.getElementById("copyBtn").addEventListener("click", () => {
+      navigator.clipboard?.writeText(registryUrl);
+      document.getElementById("copyBtn").textContent = "Скопировано!";
+      setTimeout(() => (document.getElementById("copyBtn").textContent = "Копировать URL"), 1500);
+    });
+
+    let plugins = [];
+    let activeCat = "";
+
+    function trustLabel(t) {
+      if (t === "official") return ["★ Официальный", "official"];
+      if (t === "verified") return ["✓ Проверен", "verified"];
+      return ["Сообщество", "community"];
+    }
+
+    function escapeHtml(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function render() {
+      const q = document.getElementById("search").value.trim().toLowerCase();
+      const filtered = plugins.filter(p => {
+        if (activeCat && (p.category || "").toLowerCase() !== activeCat) return false;
+        if (!q) return true;
+        const hay = [p.id, p.name, p.author, p.description, ...(p.tags || [])].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+
+      const grid = document.getElementById("grid");
+      const empty = document.getElementById("empty");
+      if (!filtered.length) {
+        grid.innerHTML = "";
+        empty.style.display = "block";
+        return;
+      }
+      empty.style.display = "none";
+
+      grid.innerHTML = filtered.map(p => {
+        const [tText, tCls] = trustLabel((p.trustLevel || "").toLowerCase());
+        const installHref = "overgrid://install/" + encodeURIComponent(p.id);
+        const dlBtn = p.downloadUrl
+          ? `<a class="btn" href="${escapeHtml(p.downloadUrl)}" target="_blank" rel="noopener">Скачать</a>`
+          : (p.repository ? `<a class="btn" href="${escapeHtml(p.repository)}" target="_blank" rel="noopener">GitHub</a>` : "");
+        const perms = (p.permissions || []).map(x => `<span class="tag perm">${escapeHtml(x)}</span>`).join("");
+        const tags = (p.tags || []).slice(0, 4).map(x => `<span class="tag">#${escapeHtml(x)}</span>`).join("");
+        return `
+          <article class="card">
+            <div class="card-top">
+              <div>
+                <div class="card-title">${escapeHtml(p.name)}</div>
+                <div class="card-meta">v${escapeHtml(p.version)} • ${escapeHtml(p.author || "Community")} • ${escapeHtml(p.kind || "logic")}</div>
+              </div>
+              <span class="trust ${tCls}">${tText}</span>
+            </div>
+            <div class="desc">${escapeHtml(p.description || p.id)}</div>
+            <div class="tags">${perms}${tags}</div>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="${installHref}">Установить в Overgrid</a>
+              ${dlBtn}
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    document.getElementById("search").addEventListener("input", render);
+    document.querySelectorAll(".cat-pill").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".cat-pill").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeCat = btn.dataset.cat;
+        render();
+      });
+    });
+
+    fetch(registryUrl, { cache: "no-cache" })
+      .then(r => r.json())
+      .then(data => {
+        plugins = Array.isArray(data.plugins) ? data.plugins : [];
+        render();
+      })
+      .catch(() => {
+        document.getElementById("empty").textContent = "Не удалось загрузить registry.json";
+        document.getElementById("empty").style.display = "block";
+      });
+  </script>
+</body>
+</html>

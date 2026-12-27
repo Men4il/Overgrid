@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OvergridNative VERSION 3.0.7 LANGUAGES CXX RC)
+project(OvergridNative VERSION 3.1.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,7 +28,9 @@ add_executable(GridOverlay WIN32
     src/core/models.cpp
     src/core/config_store.cpp
     src/core/crash_guard.cpp
+    src/core/http_client.cpp
     src/core/updater.cpp
+    src/core/uri_protocol.cpp
     src/core/monitor_cache.cpp
     src/core/theme.cpp
     src/core/zip_util.cpp
@@ -43,6 +45,7 @@ add_executable(GridOverlay WIN32
     src/widgets/builtin_widgets.cpp
     src/plugins/hook_pipeline.cpp
     src/plugins/plugin_manager.cpp
+    src/plugins/plugin_store.cpp
     src/ui/toast_window.cpp
     src/ui/tile_chrome_window.cpp
     src/ui/widget_tile_window.cpp

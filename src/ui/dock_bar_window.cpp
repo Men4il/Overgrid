@@ -1273,15 +1273,17 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
         py += 30.0f;
 
         ui_draw::draw_text(dc, gpu_,
-            "Нативная система плагинов v3: Zero-Code темы (theme.json) и нативные C ABI DLL с горячей загрузкой, приоритетами и Circuit Breaker.",
+            "Нативные плагины v4 (C ABI DLL + Zero-Code темы): открытый каталог сети, установка в 1 клик, автообновление с hot-swap и откатом.",
             { px, py, pw, 40.0f }, 12.0f, theme_.text_secondary, FontStyleKey::Regular,
             DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-        py += 54.0f;
+        py += 52.0f;
 
         ui_draw::IconId i_pl = ui_draw::IconId::Plugins;
-        add_btn({ px, py, 230.0f, 38.0f }, "Открыть менеджер плагинов", &i_pl, true, false,
+        add_btn({ px, py, 206.0f, 38.0f }, "Каталог плагинов (сеть)", &i_pl, true, false,
+                [this] { if (cb_.on_open_plugin_catalog) cb_.on_open_plugin_catalog(); });
+        add_btn({ px + 216.0f, py, 198.0f, 38.0f }, "Установленные плагины", nullptr, false, false,
                 [this] { if (cb_.on_open_plugin_manager) cb_.on_open_plugin_manager(); });
-        add_btn({ px + 242.0f, py, 200.0f, 38.0f }, "Сбросить все плагины", nullptr, false, true,
+        add_btn({ px + 424.0f, py, 152.0f, 38.0f }, "Сбросить все", nullptr, false, true,
                 [this] { if (cb_.on_reset_all_plugins) cb_.on_reset_all_plugins(); });
     } else if (dt == DockTab::PluginTab) {
         const std::string& pid = (active_tab_ == DockTab::PluginTab) ? active_plugin_tab_id_ : rendered_plugin_tab_id_;

@@ -1,0 +1,19 @@
+name: Validate Open Plugin Registry
+
+on:
+  push:
+    paths:
+      - 'docs/registry/registry.json'
+      - 'scripts/registry_bot.py'
+  pull_request:
+    paths:
+      - 'docs/registry/registry.json'
+      - 'scripts/registry_bot.py'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate registry.json schema
+        run: python3 scripts/registry_bot.py validate

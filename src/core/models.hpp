@@ -115,6 +115,8 @@ struct BoardConfig {
 struct PluginSettingsConfig {
     std::vector<std::string> enabled_ids;
     std::vector<std::string> priority_order;
+    bool auto_update_plugins = true;
+    std::vector<std::string> registry_urls;
 };
 
 struct OverlayConfig {

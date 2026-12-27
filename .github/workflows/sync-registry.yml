@@ -1,0 +1,40 @@
+name: Sync Open Plugin Registry & Discover Community Repos
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: overgrid-registry-write
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Sync GitHub Releases & discover topic:overgrid-plugin repos
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/registry_bot.py sync --discover-topic
+
+      - name: Commit & push registry updates
+        run: |
+          git config user.name "overgrid-registry-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/registry/registry.json
+          if git diff --cached --quiet; then
+            echo "Registry is already up to date"
+          else
+            git commit -m "registry: auto-sync plugin releases and community discovery"
+            git pull --rebase origin master
+            git push origin master
+          fi

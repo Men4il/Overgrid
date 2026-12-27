@@ -5,6 +5,7 @@
 #include "core/theme.hpp"
 #include "dock/window_enumerator.hpp"
 #include "plugins/plugin_manager.hpp"
+#include "plugins/plugin_store.hpp"
 #include "render/dcomp_window.hpp"
 #include <functional>
 #include <string>
@@ -128,14 +129,36 @@ private:
     std::vector<std::pair<RectF, int>> row_rects_;
 };
 
-/// GPU Plugin Manager dialog: list, toggle, priority ↑/↓, install .goplugin/.zip (file dialog + Drag&Drop), reset.
+/// GPU Plugin Manager & Open-Network Plugin Browser dialog:
+/// - Installed tab: list, toggle, priority ↑/↓, one-click update, uninstall, local .goplugin/Drag&Drop, auto-update toggle
+/// - Catalog tab: federated open-network browser with ETag offline cache, search, categories, GitHub/URL install, custom registries
 class PluginManagerPopup final : public DCompWindow {
 public:
-    PluginManagerPopup(GpuContext& gpu, const ThemePalette& theme, PluginManager& plugins);
+    enum class Tab {
+        Installed = 0,
+        Catalog = 1
+    };
+
+    struct Callbacks {
+        std::function<void(const std::string& title, const std::string& msg)> notify;
+        std::function<void()> on_closed;
+        std::function<void(bool manual)> on_refresh_catalog;
+        std::function<void(bool manual)> on_check_updates;
+        std::function<void(bool enabled)> on_toggle_auto_update;
+        std::function<void(const PluginCatalogEntry& entry)> on_install_entry;
+        std::function<void()> on_prompt_install_source;
+        std::function<void()> on_prompt_add_registry;
+        std::function<void()> on_publish_plugin;
+        std::function<void()> on_open_web_catalog;
+    };
+
+    PluginManagerPopup(GpuContext& gpu, const ThemePalette& theme, OverlayConfig& cfg,
+                       PluginManager& plugins, PluginStore& store);
 
     bool create(HINSTANCE hinst);
-    void open(const MonitorInfo& mon, std::function<void(const std::string&, const std::string&)> notify,
-              std::function<void()> on_closed);
+    void open(const MonitorInfo& mon, Callbacks cb, Tab initial_tab = Tab::Installed,
+              const std::string& initial_search = {});
+    void set_tab(Tab tab);
     void close_dialog();
     bool tick(double now_sec);
     bool is_animating() const { return anim_active_; }
@@ -146,13 +169,25 @@ protected:
 
 private:
     void browse_and_install();
+    void render_installed_tab(ID2D1DeviceContext* dc, float px, float py, float pw, float H);
+    void render_catalog_tab(ID2D1DeviceContext* dc, float px, float py, float pw, float H);
 
     const ThemePalette& theme_;
+    OverlayConfig& cfg_;
     PluginManager& plugins_;
-    std::function<void(const std::string&, const std::string&)> notify_;
-    std::function<void()> on_closed_;
+    PluginStore& store_;
+    Callbacks cb_;
+
+    Tab active_tab_ = Tab::Installed;
+    std::string active_category_; // empty = all
+    std::string pending_consent_id_; // 2-step safety confirmation for community native DLLs
+    std::wstring search_text_;
+    bool search_focused_ = false;
+    RectF search_rect_{};
+
     PointF mouse_dip_{ -1000, -1000 };
-    int scroll_ = 0;
+    int installed_scroll_ = 0;
+    int catalog_scroll_ = 0;
     bool anim_active_ = false;
     double anim_start_ = 0.0;
     float anim_t_ = 1.0f;
@@ -161,7 +196,7 @@ private:
     std::vector<ClickItem> clicks_;
 };
 
-/// Compact GPU input dialog for creating or renaming a board.
+/// Compact GPU input dialog for creating/renaming a board or entering a plugin URL/repo.
 class BoardNamePopup final : public DCompWindow {
 public:
     BoardNamePopup(GpuContext& gpu, const ThemePalette& theme);
@@ -169,7 +204,8 @@ public:
 
     bool create(HINSTANCE hinst);
     void open(const MonitorInfo& mon, const std::string& title, const std::string& initial_value,
-              std::function<void(std::optional<std::string>)> on_done);
+              std::function<void(std::optional<std::string>)> on_done,
+              size_t max_len = 64, float width_dip = 360.0f);
     void close_dialog(bool emit_cancel = true);
     bool tick(double now_sec);
     bool is_animating() const { return anim_active_; }
@@ -190,11 +226,11 @@ private:
     void reset_caret_blink();
 
     static constexpr UINT_PTR kCaretTimerId = 4301;
-    static constexpr size_t kMaxNameLength = 64;
 
     const ThemePalette& theme_;
     std::string title_;
     std::wstring text_;
+    size_t max_len_ = 64;
     size_t caret_ = 0;
     size_t sel_anchor_ = 0;
     float scroll_x_ = 0.0f;

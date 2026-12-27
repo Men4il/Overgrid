@@ -16,14 +16,30 @@ struct PluginManifest {
     std::string name;
     std::string version = "1.0.0";
     std::string api_version = "3.0";
+    std::string min_host_version;
     std::string author = "Unknown";
     std::string description;
     std::string kind = "logic"; // "theme", "widget", "logic", "bundle"
+    std::string category;       // "media", "widgets", "themes", "utilities", "integrations"
     std::string native_dll;     // e.g. "my_plugin.dll"
     std::string theme_file;     // e.g. "theme.json"
+    std::string repository;
+    std::string homepage;
+    std::string update_repo;    // optional "owner/repo" for standalone GitHub Releases updates
+    std::string asset_pattern;  // optional filename match hint for GitHub Release assets
+    std::vector<std::string> tags;
+    std::vector<std::string> permissions;
     std::vector<std::string> capabilities;
     std::vector<std::string> exclusive_slots;
     std::vector<std::string> conflicts_with;
+};
+
+struct PluginInstallMeta {
+    std::string source_registry;
+    std::string update_repo;
+    std::string download_url;
+    std::string installed_sha256;
+    std::string trust_level; // "official", "verified", "community", "local"
 };
 
 enum class PluginStatus {
@@ -35,9 +51,11 @@ enum class PluginStatus {
 
 struct PluginRecord {
     PluginManifest manifest;
+    PluginInstallMeta install_meta;
     std::wstring directory;
     PluginStatus status = PluginStatus::Disabled;
     std::string error_message;
+    bool pending_restart_update = false;
     HMODULE module_handle = nullptr;
     OvergridPluginShutdownFn shutdown_fn = nullptr;
 };
@@ -108,6 +126,7 @@ public:
 
     bool is_safe_mode() const { return safe_mode_; }
 
+    void apply_pending_updates();
     void discover_and_restore(const std::vector<std::string>& enabled_ids,
                               const std::vector<std::string>& priority_order);
     void discover_plugins();
@@ -118,9 +137,18 @@ public:
     void report_runtime_fault(const std::string& plugin_id, const std::string& reason);
     void move_priority(const std::string& plugin_id, int delta);
     bool install_archive_or_folder(const std::wstring& path, std::string& msg_out);
+    bool install_or_update_package(const std::wstring& archive_or_dir,
+                                   const PluginInstallMeta& meta,
+                                   bool auto_enable,
+                                   bool& deferred_until_restart,
+                                   std::string& installed_id_out,
+                                   std::string& msg_out);
+    bool uninstall_plugin(const std::string& plugin_id, bool& deferred_until_restart, std::string& msg_out);
+    bool try_rollback_plugin(const std::string& plugin_id, std::string& msg_out);
     void reset_all(bool delete_files);
 
     const std::vector<PluginRecord>& plugins() const { return plugins_; }
+    const PluginRecord* find_plugin(const std::string& plugin_id) const;
     const std::vector<RegisteredPluginWidget>& widgets() const { return widgets_; }
     const std::vector<RegisteredDockBadge>& dock_badges() const { return dock_badges_; }
     const std::vector<RegisteredDockTab>& dock_tabs() const { return dock_tabs_; }

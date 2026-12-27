@@ -1,11 +1,13 @@
 #include "app.hpp"
 #include "core/crash_guard.hpp"
+#include "core/uri_protocol.hpp"
 #include "core/version.hpp"
 #include "dock/window_enumerator.hpp"
 #include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 
 namespace overgrid {
 
@@ -33,11 +35,13 @@ bool call_tray_plugin_seh(OvergridSimpleActionFn fn, void* ud, DWORD* exc_code_o
 } // namespace
 
 AppController::AppController(HINSTANCE hinst, bool safe_mode, HANDLE activate_event,
-                             std::string updated_from_version)
+                             std::string updated_from_version,
+                             std::string startup_uri)
     : hinst_(hinst),
       safe_mode_(safe_mode),
       activate_event_(activate_event),
-      updated_from_version_(std::move(updated_from_version)) {}
+      updated_from_version_(std::move(updated_from_version)),
+      startup_uri_(std::move(startup_uri)) {}
 
 AppController::~AppController() {
     shutdown_cleanly();
@@ -51,6 +55,17 @@ bool AppController::initialize() {
 
     cfg_ = config_store_.load();
     monitors_.refresh();
+    uri_protocol::register_current_exe();
+
+    plugin_store_ = std::make_unique<PluginStore>([this](const PluginStoreEvent& ev) {
+        {
+            std::lock_guard lock(plugin_store_ev_mu_);
+            pending_plugin_store_events_.push_back(ev);
+        }
+        if (overlay_ && overlay_->hwnd()) {
+            PostMessageW(overlay_->hwnd(), OverlayWindow::kMsgPluginStoreEvent, 0, 0);
+        }
+    });
 
     plugins_ = std::make_unique<PluginManager>(safe_mode_, theme_, hooks_, PluginManager::HostCallbacks{
         .show_notification = [this](const std::string& t, const std::string& m, const std::string& ic) {
@@ -226,8 +241,14 @@ bool AppController::initialize() {
         .on_update_event = [this] {
             process_update_events();
         },
+        .on_plugin_store_event = [this] {
+            process_plugin_store_events();
+        },
         .on_deferred_startup = [this] {
             complete_deferred_startup();
+        },
+        .on_uri_received = [this](const std::string& uri) {
+            handle_overgrid_uri(uri);
         },
         .on_key_down = [this](WPARAM vk) {
             if (vk == VK_ESCAPE) {
@@ -481,9 +502,11 @@ bool AppController::initialize() {
         },
         .on_open_plugin_manager = [this] {
             dock_bar_->close_drawer();
-            plugin_mgr_ui_->open(monitors_.get(cfg_.monitor_index),
-                [this](const std::string& t, const std::string& m) { show_notification(t, m, "🧩"); },
-                [this] { raise_top_chrome(); });
+            open_plugin_manager(PluginManagerPopup::Tab::Installed);
+        },
+        .on_open_plugin_catalog = [this] {
+            dock_bar_->close_drawer();
+            open_plugin_manager(PluginManagerPopup::Tab::Catalog);
         },
         .on_reset_all_plugins = [this] {
             plugins_->reset_all(false);
@@ -529,7 +552,7 @@ bool AppController::initialize() {
     toast_ = std::make_unique<ToastWindow>(gpu_, theme_);
     bubble_ = std::make_unique<TileBubblePopup>(gpu_, theme_, *plugins_);
     picker_ = std::make_unique<TilePickerPopup>(gpu_, theme_, *plugins_);
-    plugin_mgr_ui_ = std::make_unique<PluginManagerPopup>(gpu_, theme_, *plugins_);
+    plugin_mgr_ui_ = std::make_unique<PluginManagerPopup>(gpu_, theme_, cfg_, *plugins_, *plugin_store_);
     board_name_ui_ = std::make_unique<BoardNamePopup>(gpu_, theme_);
 
     if (!overlay_->create(hinst_) || !chrome_->create(hinst_) || !dock_bar_->create(hinst_) ||
@@ -621,6 +644,16 @@ void AppController::complete_deferred_startup() {
     sync_all_windows(true);
     render_dirty_windows();
     update_animation_timer_state();
+
+    if (overlay_ && overlay_->hwnd() && cfg_.plugins.auto_update_plugins) {
+        SetTimer(overlay_->hwnd(), kPluginAutoUpdateTimerId, 4000, nullptr);
+    }
+
+    if (!startup_uri_.empty()) {
+        std::string uri = std::move(startup_uri_);
+        startup_uri_.clear();
+        handle_overgrid_uri(uri);
+    }
 }
 
 void AppController::setup_tray_icon() {
@@ -671,9 +704,7 @@ void AppController::show_tray_menu() {
     if (cmd == CMD_TOGGLE) toggle_overlay();
     else if (cmd == CMD_PLUGINS) {
         if (!is_open_) set_overlay_open(true);
-        plugin_mgr_ui_->open(monitors_.get(cfg_.monitor_index),
-            [this](const std::string& t, const std::string& m) { show_notification(t, m, "🧩"); },
-            [this] { raise_top_chrome(); });
+        open_plugin_manager(PluginManagerPopup::Tab::Installed);
     } else if (cmd == CMD_BRING_IN) bring_all_tiles_in_screen();
     else if (cmd == CMD_RESET_GRID) reset_grid_weights();
     else if (cmd == CMD_CHECK_UPDATE) trigger_update_check(true);
@@ -1066,6 +1097,237 @@ void AppController::apply_pending_update_and_restart() {
     update_relaunch_.cleanup_dir = std::move(upd.temp_root_dir);
 
     PostQuitMessage(0);
+}
+
+void AppController::open_plugin_manager(PluginManagerPopup::Tab tab, const std::string& initial_search) {
+    if (!plugin_mgr_ui_ || shutting_down_) return;
+    auto mon = monitors_.get(cfg_.monitor_index);
+    PluginManagerPopup::Callbacks cb{
+        .notify = [this](const std::string& t, const std::string& m) { show_notification(t, m, "🧩"); },
+        .on_closed = [this] { raise_top_chrome(); },
+        .on_refresh_catalog = [this](bool manual) {
+            if (plugin_store_) {
+                plugin_store_->refresh_catalog_async(cfg_.plugins.registry_urls, manual);
+                if (plugin_mgr_ui_) plugin_mgr_ui_->invalidate();
+            }
+        },
+        .on_check_updates = [this](bool manual) {
+            trigger_plugin_update_check(manual);
+        },
+        .on_toggle_auto_update = [this](bool enabled) {
+            cfg_.plugins.auto_update_plugins = enabled;
+            config_store_.save_async(cfg_);
+            show_notification("Автообновление плагинов",
+                              enabled ? "Включено: фоновая проверка и hot-swap обновление плагинов"
+                                      : "Выключено: обновления плагинов проверяются вручную", "🧩");
+        },
+        .on_install_entry = [this](const PluginCatalogEntry& entry) {
+            if (plugin_store_) {
+                show_notification("Загрузка плагина", entry.name + " v" + entry.version + "...", "↻");
+                plugin_store_->download_entry_async(entry, false);
+                if (plugin_mgr_ui_) plugin_mgr_ui_->invalidate();
+            }
+        },
+        .on_prompt_install_source = [this] {
+            if (!board_name_ui_) return;
+            board_name_ui_->open(monitors_.get(cfg_.monitor_index),
+                "Установить плагин (GitHub owner/repo или URL .goplugin)",
+                "",
+                [this](std::optional<std::string> src) {
+                    if (src && !src->empty() && plugin_store_) {
+                        show_notification("Поиск и загрузка плагина", *src, "↻");
+                        plugin_store_->install_from_source_async(*src, cfg_.plugins.registry_urls);
+                    }
+                    raise_top_chrome();
+                },
+                512, 520.0f);
+            raise_top_chrome();
+            update_animation_timer_state();
+        },
+        .on_prompt_add_registry = [this] {
+            if (!board_name_ui_) return;
+            board_name_ui_->open(monitors_.get(cfg_.monitor_index),
+                "Добавить открытый реестр (URL registry.json)",
+                "https://",
+                [this](std::optional<std::string> url) {
+                    if (url && (url->rfind("https://", 0) == 0 || url->rfind("http://", 0) == 0)) {
+                        auto& list = cfg_.plugins.registry_urls;
+                        if (std::find(list.begin(), list.end(), *url) == list.end()) {
+                            list.push_back(*url);
+                            config_store_.save_async(cfg_);
+                            show_notification("Реестр добавлен", *url, "🧩");
+                            if (plugin_store_) plugin_store_->refresh_catalog_async(list, true);
+                        } else {
+                            show_notification("Реестр уже подключён", *url, "ℹ");
+                        }
+                    }
+                    raise_top_chrome();
+                },
+                512, 520.0f);
+            raise_top_chrome();
+            update_animation_timer_state();
+        },
+        .on_publish_plugin = [this] {
+            std::wstring submit_url = L"https://github.com/Men4il/Overgrid/issues/new?template=submit-plugin.yml";
+            ShellExecuteW(nullptr, L"open", submit_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        },
+        .on_open_web_catalog = [this] {
+            std::wstring web_url = L"https://men4il.github.io/Overgrid/registry/";
+            ShellExecuteW(nullptr, L"open", web_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    };
+    plugin_mgr_ui_->open(mon, std::move(cb), tab, initial_search);
+    raise_top_chrome();
+    update_animation_timer_state();
+}
+
+void AppController::trigger_plugin_update_check(bool manual) {
+    if (shutting_down_ || !plugin_store_ || !plugins_) return;
+    std::vector<InstalledPluginSnapshot> snaps;
+    snaps.reserve(plugins_->plugins().size());
+    for (const auto& rec : plugins_->plugins()) {
+        InstalledPluginSnapshot s;
+        s.id = rec.manifest.id;
+        s.name = rec.manifest.name;
+        s.version = rec.manifest.version;
+        s.update_repo = !rec.manifest.update_repo.empty() ? rec.manifest.update_repo : rec.install_meta.update_repo;
+        s.asset_pattern = rec.manifest.asset_pattern;
+        s.source_registry = rec.install_meta.source_registry;
+        s.is_active = (rec.status == PluginStatus::Active);
+        snaps.push_back(std::move(s));
+    }
+    if (manual) {
+        show_notification("Проверка плагинов", "Проверяем обновления в открытых реестрах...", "↻");
+    }
+    bool auto_dl = !manual && cfg_.plugins.auto_update_plugins;
+    plugin_store_->check_updates_async(cfg_.plugins.registry_urls, snaps, manual, auto_dl);
+}
+
+void AppController::process_plugin_store_events() {
+    if (shutting_down_) return;
+    std::vector<PluginStoreEvent> events;
+    {
+        std::lock_guard lock(plugin_store_ev_mu_);
+        events.swap(pending_plugin_store_events_);
+    }
+
+    namespace fs = std::filesystem;
+    bool ui_dirty = false;
+
+    for (const auto& ev : events) {
+        switch (ev.kind) {
+            case PluginStoreEventKind::CatalogUpdated:
+                ui_dirty = true;
+                if (plugin_store_ && plugins_) {
+                    for (const auto& rid : plugin_store_->revoked_ids_snapshot()) {
+                        if (const auto* rec = plugins_->find_plugin(rid); rec && rec->status == PluginStatus::Active) {
+                            plugins_->disable_plugin(rid);
+                            plugins_->mark_plugin_faulted(rid, "Отключён реестром безопасности (revokedIds)");
+                            show_notification("Плагин заблокирован",
+                                              "«" + rec->manifest.name + "» отключён по списку безопасности реестра", "🛡");
+                        }
+                    }
+                }
+                break;
+            case PluginStoreEventKind::CatalogOffline:
+                ui_dirty = true;
+                if (ev.manual) {
+                    show_notification("Каталог плагинов (оффлайн)", ev.message, "ℹ");
+                }
+                break;
+            case PluginStoreEventKind::CatalogError:
+                ui_dirty = true;
+                if (ev.manual) {
+                    show_notification("Ошибка каталога плагинов", ev.message, "⚠");
+                }
+                break;
+            case PluginStoreEventKind::DownloadProgress:
+                ui_dirty = true;
+                break;
+            case PluginStoreEventKind::UpdatesChecked:
+                ui_dirty = true;
+                if (ev.manual) {
+                    show_notification("Обновления плагинов", ev.message, ev.updates_found > 0 ? "✦" : "✓");
+                }
+                break;
+            case PluginStoreEventKind::OperationFailed:
+                ui_dirty = true;
+                if (!ev.is_auto_update || (plugin_mgr_ui_ && plugin_mgr_ui_->is_visible())) {
+                    std::string title = ev.plugin_name.empty() ? "Ошибка установки плагина" : ("Ошибка: " + ev.plugin_name);
+                    show_notification(title, ev.message, "⚠");
+                }
+                break;
+            case PluginStoreEventKind::PackageReady: {
+                bool deferred = false;
+                std::string installed_id;
+                std::string msg;
+                bool ok = plugins_->install_or_update_package(
+                    ev.downloaded_file_path, ev.install_meta, true, deferred, installed_id, msg);
+
+                // Clean up temporary plugin download directory safely inside %TEMP%
+                if (!ev.temp_root_dir.empty()) {
+                    std::error_code ec;
+                    fs::path target = fs::weakly_canonical(fs::path(ev.temp_root_dir), ec);
+                    fs::path temp_root = fs::weakly_canonical(fs::temp_directory_path(ec), ec);
+                    if (!ec && !target.empty() && !temp_root.empty()) {
+                        std::wstring fname = target.filename().wstring();
+                        if (fname.rfind(L"OvergridPluginDl_", 0) == 0 &&
+                            target.wstring().size() > temp_root.wstring().size() &&
+                            _wcsnicmp(target.wstring().c_str(), temp_root.wstring().c_str(), temp_root.wstring().size()) == 0) {
+                            fs::remove_all(target, ec);
+                        }
+                    }
+                }
+
+                show_notification(ok ? (ev.is_auto_update ? "Плагин автообновлён" : "Плагин установлен")
+                                     : "Ошибка установки плагина",
+                                  msg, ok ? "✦" : "⚠");
+                if (dock_bar_) dock_bar_->update_placement(is_open_);
+                sync_all_windows(true);
+                ui_dirty = true;
+                break;
+            }
+        }
+    }
+
+    if (ui_dirty && plugin_mgr_ui_ && plugin_mgr_ui_->is_visible()) {
+        plugin_mgr_ui_->invalidate();
+    }
+}
+
+void AppController::handle_overgrid_uri(const std::string& uri) {
+    if (shutting_down_ || !plugin_store_) return;
+    auto parsed = uri_protocol::parse(uri);
+    if (parsed.action == uri_protocol::UriAction::None) return;
+
+    if (!is_open_) set_overlay_open(true);
+
+    switch (parsed.action) {
+        case uri_protocol::UriAction::OpenBrowser:
+            open_plugin_manager(PluginManagerPopup::Tab::Catalog, parsed.value);
+            break;
+        case uri_protocol::UriAction::InstallPluginId:
+        case uri_protocol::UriAction::InstallSource:
+            open_plugin_manager(PluginManagerPopup::Tab::Catalog);
+            show_notification("Установка по ссылке overgrid://", "Загружаем «" + parsed.value + "»...", "↻");
+            plugin_store_->install_from_source_async(parsed.value, cfg_.plugins.registry_urls);
+            break;
+        case uri_protocol::UriAction::AddRegistry: {
+            if (parsed.value.rfind("https://", 0) == 0 || parsed.value.rfind("http://", 0) == 0) {
+                auto& list = cfg_.plugins.registry_urls;
+                if (std::find(list.begin(), list.end(), parsed.value) == list.end()) {
+                    list.push_back(parsed.value);
+                    config_store_.save_async(cfg_);
+                    show_notification("Реестр добавлен", parsed.value, "🧩");
+                }
+                open_plugin_manager(PluginManagerPopup::Tab::Catalog);
+                plugin_store_->refresh_catalog_async(list, true);
+            }
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 void AppController::apply_monitor_bounds() {
@@ -1980,6 +2242,12 @@ int AppController::run_message_loop() {
                 } else if (msg.wParam == kUpdateApplyTimerId) {
                     KillTimer(overlay_->hwnd(), kUpdateApplyTimerId);
                     apply_pending_update_and_restart();
+                } else if (msg.wParam == kPluginAutoUpdateTimerId) {
+                    // Check immediately on first fire (4s after startup), then every 6 hours (0% idle CPU)
+                    SetTimer(overlay_->hwnd(), kPluginAutoUpdateTimerId, 6u * 60u * 60u * 1000u, nullptr);
+                    if (cfg_.plugins.auto_update_plugins) {
+                        trigger_plugin_update_check(false);
+                    }
                 }
             }
             TranslateMessage(&msg);
@@ -2010,6 +2278,7 @@ void AppController::shutdown_cleanly(bool from_crash) {
         KillTimer(overlay_->hwnd(), kInteractiveFlushTimerId);
         KillTimer(overlay_->hwnd(), kAutoUpdateTimerId);
         KillTimer(overlay_->hwnd(), kUpdateApplyTimerId);
+        KillTimer(overlay_->hwnd(), kPluginAutoUpdateTimerId);
     }
     unregister_hotkeys();
     remove_tray_icon();
@@ -2017,6 +2286,8 @@ void AppController::shutdown_cleanly(bool from_crash) {
     if (!from_crash) {
         if (updater_) updater_->stop();
         updater_.reset();
+        if (plugin_store_) plugin_store_->stop();
+        plugin_store_.reset();
     }
 
     audio_.shutdown();

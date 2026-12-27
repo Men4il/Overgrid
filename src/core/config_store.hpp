@@ -21,6 +21,9 @@ public:
     static std::wstring config_file_path();
     static std::wstring plugins_dir();
     static std::wstring plugins_data_dir();
+    static std::wstring pending_plugin_updates_dir();
+    static std::wstring plugin_backup_dir();
+    static std::wstring registry_cache_path();
 
     OverlayConfig load();
 

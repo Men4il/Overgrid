@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "name": "Overgrid Official Open Registry",
+  "updatedAt": "2026-12-27T00:00:00Z",
+  "revokedIds": [],
+  "plugins": [
+    {
+      "id": "overgrid.theme.violet-nebula",
+      "name": "Violet Nebula",
+      "version": "1.0.0",
+      "apiVersion": "3.0",
+      "minHostVersion": "3.0.0",
+      "author": "Overgrid",
+      "description": "Глубокая тёмно-фиолетовая тема с мягким неоновым акцентом Caelestia (Zero-Code).",
+      "kind": "theme",
+      "category": "themes",
+      "tags": ["theme", "dark", "purple", "neon"],
+      "permissions": [],
+      "trustLevel": "official",
+      "repository": "https://github.com/Men4il/Overgrid",
+      "downloadUrl": "https://raw.githubusercontent.com/Men4il/Overgrid/master/docs/registry/packages/overgrid.theme.violet-nebula-1.0.0.goplugin",
+      "sha256": "e8568d247ebc596b1902c0ed3af9523f47f4b27a6300959ad8430ac4560e3be7",
+      "sizeBytes": 793,
+      "updatedAt": "2026-12-27"
+    },
+    {
+      "id": "overgrid.theme.nord-frost",
+      "name": "Nord Frost",
+      "version": "1.0.0",
+      "apiVersion": "3.0",
+      "minHostVersion": "3.0.0",
+      "author": "Overgrid",
+      "description": "Спокойная арктическая палитра Nord с ледяными голубыми акцентами и высокой читаемостью (Zero-Code).",
+      "kind": "theme",
+      "category": "themes",
+      "tags": ["theme", "nord", "blue", "minimal"],
+      "permissions": [],
+      "trustLevel": "official",
+      "repository": "https://github.com/Men4il/Overgrid",
+      "downloadUrl": "https://raw.githubusercontent.com/Men4il/Overgrid/master/docs/registry/packages/overgrid.theme.nord-frost-1.0.0.goplugin",
+      "sha256": "8c19bd8cf338e8896a515bd640162f07259607ac199b2868b9a4d792f919ca03",
+      "sizeBytes": 837,
+      "updatedAt": "2026-12-27"
+    }
+  ]
+}

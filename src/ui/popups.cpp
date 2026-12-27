@@ -1,6 +1,7 @@
 #include "ui/popups.hpp"
 #include "core/config_store.hpp"
 #include "core/crash_guard.hpp"
+#include "core/updater.hpp"
 #include "render/ui_draw.hpp"
 #include <commdlg.h>
 #include <shellapi.h>
@@ -704,25 +705,32 @@ LRESULT TilePickerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, 
 }
 
 // ============================================================================
-// PluginManagerPopup
+// PluginManagerPopup (Installed Manager + Open-Network Plugin Browser)
 // ============================================================================
-PluginManagerPopup::PluginManagerPopup(GpuContext& gpu, const ThemePalette& theme, PluginManager& plugins)
-    : DCompWindow(gpu), theme_(theme), plugins_(plugins) {}
+PluginManagerPopup::PluginManagerPopup(GpuContext& gpu, const ThemePalette& theme, OverlayConfig& cfg,
+                                       PluginManager& plugins, PluginStore& store)
+    : DCompWindow(gpu), theme_(theme), cfg_(cfg), plugins_(plugins), store_(store) {}
 
 bool PluginManagerPopup::create(HINSTANCE hinst) {
-    bool ok = create_window(hinst, L"OvergridNativePluginMgr", L"Менеджер плагинов",
-                            WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_ACCEPTFILES, 0, 0, 680, 520);
+    bool ok = create_window(hinst, L"OvergridNativePluginMgr", L"Менеджер и браузер плагинов",
+                            WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_ACCEPTFILES, 0, 0, 760, 560);
     if (ok) DragAcceptFiles(hwnd_, TRUE);
     return ok;
 }
 
-void PluginManagerPopup::open(const MonitorInfo& mon, std::function<void(const std::string&, const std::string&)> notify,
-                              std::function<void()> on_closed) {
-    notify_ = std::move(notify);
-    on_closed_ = std::move(on_closed);
+void PluginManagerPopup::open(const MonitorInfo& mon, Callbacks cb, Tab initial_tab,
+                              const std::string& initial_search) {
+    cb_ = std::move(cb);
+    active_tab_ = initial_tab;
+    search_focused_ = false;
+    pending_consent_id_.clear();
+    if (!initial_search.empty()) {
+        search_text_ = utf8_to_wide(initial_search);
+        catalog_scroll_ = 0;
+    }
     plugins_.discover_plugins();
 
-    float w_dip = 680.0f, h_dip = 520.0f;
+    float w_dip = 760.0f, h_dip = 560.0f;
     int pw = static_cast<int>(std::lround(w_dip * mon.dpi_scale));
     int ph = static_cast<int>(std::lround(h_dip * mon.dpi_scale));
     int px = mon.bounds.left + ((mon.bounds.right - mon.bounds.left) - pw) / 2;
@@ -734,6 +742,21 @@ void PluginManagerPopup::open(const MonitorInfo& mon, std::function<void(const s
     anim_t_ = 0.0f;
     show(true);
     SetForegroundWindow(hwnd_);
+    invalidate();
+
+    if (active_tab_ == Tab::Catalog && cb_.on_refresh_catalog) {
+        cb_.on_refresh_catalog(false);
+    }
+}
+
+void PluginManagerPopup::set_tab(Tab tab) {
+    if (active_tab_ == tab) return;
+    active_tab_ = tab;
+    search_focused_ = false;
+    pending_consent_id_.clear();
+    if (tab == Tab::Catalog && cb_.on_refresh_catalog) {
+        cb_.on_refresh_catalog(false);
+    }
     invalidate();
 }
 
@@ -748,9 +771,10 @@ bool PluginManagerPopup::tick(double now_sec) {
 
 void PluginManagerPopup::close_dialog() {
     if (!is_visible()) return;
+    search_focused_ = false;
     hide();
     release_gpu_resources();
-    if (on_closed_) on_closed_();
+    if (cb_.on_closed) cb_.on_closed();
 }
 
 void PluginManagerPopup::browse_and_install() {
@@ -765,13 +789,15 @@ void PluginManagerPopup::browse_and_install() {
     if (GetOpenFileNameW(&ofn)) {
         std::string msg;
         plugins_.install_archive_or_folder(file_buf, msg);
-        if (notify_) notify_("Установка плагина", msg);
+        if (cb_.notify) cb_.notify("Установка плагина", msg);
         invalidate();
     }
 }
 
 void PluginManagerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     clicks_.clear();
+    search_rect_ = {};
+
     float sc = lerp(0.95f, 1.0f, anim_t_);
     float dy = lerp(10.0f, 0.0f, anim_t_);
     dc->SetTransform(
@@ -781,94 +807,420 @@ void PluginManagerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t_));
 
     float px = 18.0f, py = 14.0f, pw = W - 36.0f;
-    ui_draw::draw_text(dc, gpu_, "Менеджер плагинов (перетащите .goplugin / .zip сюда)",
-                       { px, py, pw - 36.0f, 26.0f }, 14.5f, theme_.text_primary, FontStyleKey::SemiBold);
+
+    // Header: Title + Segmented Tabs + Close
+    ui_draw::draw_text(dc, gpu_, "Плагины Overgrid",
+                       { px, py, 190.0f, 28.0f }, 15.0f, theme_.text_primary, FontStyleKey::SemiBold);
+
+    auto updates = store_.available_updates_snapshot();
+    auto catalog = store_.catalog_snapshot();
+
+    std::string inst_lbl = "Установленные (" + std::to_string(plugins_.plugins().size()) + ")";
+    if (!updates.empty()) inst_lbl += " • " + std::to_string(updates.size()) + "↑";
+    std::string cat_lbl = "Каталог сети (" + std::to_string(catalog.size()) + ")";
+
+    float tab_x = px + 186.0f;
+    RectF t_inst{ tab_x, py - 1.0f, 192.0f, 30.0f };
+    RectF t_cat{ tab_x + 200.0f, py - 1.0f, 184.0f, 30.0f };
+    ui_draw::draw_button(dc, gpu_, theme_, t_inst, inst_lbl, nullptr,
+                         t_inst.contains(mouse_dip_.x, mouse_dip_.y), active_tab_ == Tab::Installed, false, 9.0f, 12.0f);
+    clicks_.push_back({ t_inst, [this] { set_tab(Tab::Installed); } });
+
+    ui_draw::draw_button(dc, gpu_, theme_, t_cat, cat_lbl, nullptr,
+                         t_cat.contains(mouse_dip_.x, mouse_dip_.y), active_tab_ == Tab::Catalog, false, 9.0f, 12.0f);
+    clicks_.push_back({ t_cat, [this] { set_tab(Tab::Catalog); } });
 
     ui_draw::IconId i_close = ui_draw::IconId::Close;
     RectF b_close{ W - 44.0f, 12.0f, 28.0f, 28.0f };
     ui_draw::draw_button(dc, gpu_, theme_, b_close, "", &i_close, b_close.contains(mouse_dip_.x, mouse_dip_.y), false, true, 8.0f);
     clicks_.push_back({ b_close, [this] { close_dialog(); } });
-    py += 38.0f;
+    py += 40.0f;
 
+    if (active_tab_ == Tab::Installed) {
+        render_installed_tab(dc, px, py, pw, H);
+    } else {
+        render_catalog_tab(dc, px, py, pw, H);
+    }
+
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+void PluginManagerPopup::render_installed_tab(ID2D1DeviceContext* dc, float px, float py, float pw, float H) {
     auto add_btn = [&](RectF r, std::string_view label, bool active, bool danger, std::function<void()> fn) {
         ui_draw::draw_button(dc, gpu_, theme_, r, label, nullptr, r.contains(mouse_dip_.x, mouse_dip_.y), active, danger, 9.0f, 11.5f);
         clicks_.push_back({ r, std::move(fn) });
     };
 
+    auto updates = store_.available_updates_snapshot();
+
     // Toolbar
-    add_btn({ px, py, 168.0f, 32.0f }, "Загрузить (.goplugin)", true, false, [this] { browse_and_install(); });
-    add_btn({ px + 176.0f, py, 136.0f, 32.0f }, "Открыть папку", false, false, [this] {
+    float tx = px;
+    add_btn({ tx, py, 148.0f, 30.0f }, "Из файла (.goplugin)", true, false, [this] { browse_and_install(); });
+    tx += 154.0f;
+    if (!updates.empty()) {
+        std::string upd_all = "Обновить все (" + std::to_string(updates.size()) + ")";
+        add_btn({ tx, py, 140.0f, 30.0f }, upd_all, true, false, [this, updates] {
+            for (const auto& [_, ent] : updates) {
+                if (cb_.on_install_entry) cb_.on_install_entry(ent);
+            }
+        });
+        tx += 146.0f;
+    } else {
+        add_btn({ tx, py, 134.0f, 30.0f }, "Проверить апдейты", false, false, [this] {
+            if (cb_.on_check_updates) cb_.on_check_updates(true);
+        });
+        tx += 140.0f;
+    }
+    add_btn({ tx, py, 152.0f, 30.0f }, cfg_.plugins.auto_update_plugins ? "Автоапдейт: ВКЛ" : "Автоапдейт: ВЫКЛ",
+            cfg_.plugins.auto_update_plugins, false, [this] {
+        if (cb_.on_toggle_auto_update) cb_.on_toggle_auto_update(!cfg_.plugins.auto_update_plugins);
+        invalidate();
+    });
+    tx += 158.0f;
+    add_btn({ tx, py, 78.0f, 30.0f }, "Папка", false, false, [this] {
         ShellExecuteW(nullptr, L"open", ConfigStore::plugins_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     });
-    add_btn({ px + 320.0f, py, 102.0f, 32.0f }, "Обновить", false, false, [this] { plugins_.discover_plugins(); invalidate(); });
-    add_btn({ px + 430.0f, py, 104.0f, 32.0f }, "Сбросить все", false, true, [this] {
+    tx += 84.0f;
+    add_btn({ tx, py, 86.0f, 30.0f }, "Сбросить", false, true, [this] {
         plugins_.reset_all(false);
-        if (notify_) notify_("Плагины сброшены", "Все плагины отключены");
+        if (cb_.notify) cb_.notify("Плагины сброшены", "Все плагины отключены");
         invalidate();
     });
-    add_btn({ px + 542.0f, py, 102.0f, 32.0f }, "Удалить все", false, true, [this] {
+    tx += 92.0f;
+    add_btn({ tx, py, pw - (tx - px), 30.0f }, "Очистить", false, true, [this] {
         plugins_.reset_all(true);
-        if (notify_) notify_("Плагины очищены", "Все файлы плагинов удалены");
+        if (cb_.notify) cb_.notify("Плагины удалены", "Все файлы плагинов удалены");
         invalidate();
     });
-    py += 44.0f;
+    py += 40.0f;
 
-    // Plugin list
+    // Installed list container
     RectF list_r{ px, py, pw, H - py - 18.0f };
     ui_draw::fill_rounded_rect(dc, list_r, 12.0f, theme_.surface_card);
     ui_draw::stroke_rounded_rect(dc, list_r, 12.0f, 1.0f, theme_.border_subtle);
 
     const auto& plist = plugins_.plugins();
     if (plist.empty()) {
-        ui_draw::draw_text(dc, gpu_, "Плагины не найдены. Нажмите «Загрузить» или перетащите .goplugin сюда.",
-                           list_r, 12.5f, theme_.text_muted, FontStyleKey::Regular, DWRITE_TEXT_ALIGNMENT_CENTER);
+        ui_draw::draw_text(dc, gpu_,
+            "Плагины ещё не установлены.\nПерейдите во вкладку «Каталог сети» или перетащите файл .goplugin сюда.",
+            list_r.inset(24.0f, 24.0f), 12.5f, theme_.text_muted, FontStyleKey::Regular,
+            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
         return;
     }
 
-    float card_h = 74.0f;
+    float card_h = 78.0f;
     int max_vis = std::max(1, static_cast<int>((list_r.h - 12.0f) / (card_h + 6.0f)));
-    scroll_ = std::clamp(scroll_, 0, std::max(0, static_cast<int>(plist.size()) - max_vis));
+    installed_scroll_ = std::clamp(installed_scroll_, 0, std::max(0, static_cast<int>(plist.size()) - max_vis));
     float cy = list_r.y + 8.0f;
 
-    for (int i = scroll_; i < static_cast<int>(plist.size()) && (i - scroll_) < max_vis; ++i) {
+    for (int i = installed_scroll_; i < static_cast<int>(plist.size()) && (i - installed_scroll_) < max_vis; ++i) {
         const auto& rec = plist[i];
         RectF cr{ list_r.x + 8.0f, cy, list_r.w - 16.0f, card_h };
         ui_draw::fill_rounded_rect(dc, cr, 10.0f, theme_.surface_header);
-        ui_draw::stroke_rounded_rect(dc, cr, 10.0f, 1.0f, rec.status == PluginStatus::Active ? theme_.border_accent : theme_.border_subtle);
+        ColorF brd = rec.status == PluginStatus::Active ? theme_.border_accent : theme_.border_subtle;
+        ui_draw::stroke_rounded_rect(dc, cr, 10.0f, 1.0f, brd);
 
         std::string status_str = "Выключен";
         ColorF status_col = theme_.text_muted;
-        if (rec.status == PluginStatus::Active) { status_str = "Активен"; status_col = theme_.success; }
+        if (rec.pending_restart_update) { status_str = "Перезапуск"; status_col = theme_.accent_glow; }
+        else if (rec.status == PluginStatus::Active) { status_str = "Активен"; status_col = theme_.success; }
         else if (rec.status == PluginStatus::Faulted) { status_str = "Ошибка"; status_col = theme_.danger_hover; }
-        else if (rec.status == PluginStatus::Incompatible) { status_str = "Legacy C#"; status_col = theme_.warning; }
+        else if (rec.status == PluginStatus::Incompatible) { status_str = "Несовм."; status_col = theme_.warning; }
 
-        ui_draw::draw_text(dc, gpu_, rec.manifest.name + "  v" + rec.manifest.version + "  [" + rec.manifest.kind + "]",
-                           { cr.x + 12.0f, cr.y + 8.0f, cr.w - 210.0f, 20.0f }, 13.0f, theme_.text_primary, FontStyleKey::SemiBold);
-        std::string sub = !rec.error_message.empty() ? rec.error_message : (rec.manifest.description.empty() ? rec.manifest.id : rec.manifest.description);
-        ui_draw::draw_text(dc, gpu_, sub, { cr.x + 12.0f, cr.y + 30.0f, cr.w - 210.0f, 36.0f }, 11.5f,
-                           rec.error_message.empty() ? theme_.text_secondary : theme_.warning, FontStyleKey::Regular,
-                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+        auto upd_it = updates.find(rec.manifest.id);
+        bool has_update = (upd_it != updates.end());
+        auto dl_prog = store_.active_download_progress(rec.manifest.id);
 
-        ui_draw::draw_text(dc, gpu_, status_str, { cr.right() - 196.0f, cr.y + 8.0f, 70.0f, 20.0f }, 11.0f, status_col, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        float controls_w = (has_update || dl_prog) ? 290.0f : 210.0f;
+        std::string hdr = rec.manifest.name + "  v" + rec.manifest.version + "  [" + rec.manifest.kind + "]";
+        if (!rec.manifest.author.empty() && rec.manifest.author != "Unknown") {
+            hdr += "  • " + rec.manifest.author;
+        }
+        ui_draw::draw_text(dc, gpu_, hdr,
+                           { cr.x + 12.0f, cr.y + 8.0f, cr.w - controls_w - 20.0f, 20.0f },
+                           13.0f, theme_.text_primary, FontStyleKey::SemiBold);
 
+        std::string sub = !rec.error_message.empty()
+            ? rec.error_message
+            : (rec.manifest.description.empty() ? rec.manifest.id : rec.manifest.description);
+        ui_draw::draw_text(dc, gpu_, sub,
+                           { cr.x + 12.0f, cr.y + 30.0f, cr.w - controls_w - 20.0f, 40.0f },
+                           11.5f, rec.error_message.empty() ? theme_.text_secondary : theme_.warning,
+                           FontStyleKey::Regular, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+
+        // Status label
+        ui_draw::draw_text(dc, gpu_, status_str,
+                           { cr.right() - controls_w, cr.y + 7.0f, controls_w - 12.0f, 18.0f },
+                           11.0f, status_col, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+        // Action buttons row
+        float rx = cr.right() - 10.0f;
+        float by = cr.y + 32.0f;
         std::string pid = rec.manifest.id;
-        add_btn({ cr.right() - 120.0f, cr.y + 20.0f, 26.0f, 30.0f }, "↑", false, false, [this, pid] { plugins_.move_priority(pid, -1); invalidate(); });
-        add_btn({ cr.right() - 90.0f, cr.y + 20.0f, 26.0f, 30.0f }, "↓", false, false, [this, pid] { plugins_.move_priority(pid, 1); invalidate(); });
 
+        // Uninstall button
+        RectF b_del{ rx - 28.0f, by, 28.0f, 30.0f };
+        ui_draw::IconId i_tr = ui_draw::IconId::Trash;
+        ui_draw::draw_button(dc, gpu_, theme_, b_del, "", &i_tr, b_del.contains(mouse_dip_.x, mouse_dip_.y), false, true, 8.0f);
+        clicks_.push_back({ b_del, [this, pid] {
+            bool def = false;
+            std::string msg;
+            plugins_.uninstall_plugin(pid, def, msg);
+            if (cb_.notify) cb_.notify("Удаление плагина", msg);
+            invalidate();
+        } });
+        rx -= 34.0f;
+
+        // Enable / Disable button
         bool is_active = rec.status == PluginStatus::Active;
-        add_btn({ cr.right() - 60.0f, cr.y + 20.0f, 52.0f, 30.0f }, is_active ? "Выкл" : "Вкл", is_active, false, [this, pid, is_active] {
+        RectF b_tog{ rx - 56.0f, by, 56.0f, 30.0f };
+        add_btn(b_tog, is_active ? "Выкл" : "Вкл", is_active, false, [this, pid, is_active] {
             if (is_active) {
                 plugins_.disable_plugin(pid);
             } else {
                 std::string err;
-                if (!plugins_.enable_plugin(pid, &err) && notify_) notify_("Ошибка плагина", err);
+                if (!plugins_.enable_plugin(pid, &err) && cb_.notify) cb_.notify("Ошибка плагина", err);
             }
             invalidate();
         });
+        rx -= 62.0f;
+
+        // Priority ↓ / ↑
+        add_btn({ rx - 26.0f, by, 26.0f, 30.0f }, "↓", false, false, [this, pid] { plugins_.move_priority(pid, 1); invalidate(); });
+        rx -= 30.0f;
+        add_btn({ rx - 26.0f, by, 26.0f, 30.0f }, "↑", false, false, [this, pid] { plugins_.move_priority(pid, -1); invalidate(); });
+        rx -= 34.0f;
+
+        // Download progress or Update button
+        if (dl_prog) {
+            RectF pr{ rx - 104.0f, by + 4.0f, 104.0f, 22.0f };
+            ui_draw::fill_rounded_rect(dc, pr, 7.0f, theme_.control_idle);
+            ui_draw::fill_rounded_rect(dc, { pr.x, pr.y, pr.w * (*dl_prog), pr.h }, 7.0f, theme_.accent_primary);
+            std::string pct = std::to_string(static_cast<int>(std::lround(*dl_prog * 100.0f))) + "%";
+            ui_draw::draw_text(dc, gpu_, pct, pr, 11.0f, theme_.text_primary, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
+        } else if (has_update) {
+            auto upd_ent = upd_it->second;
+            std::string ulbl = "↑ v" + upd_ent.version;
+            add_btn({ rx - 104.0f, by, 104.0f, 30.0f }, ulbl, true, false, [this, upd_ent] {
+                if (cb_.on_install_entry) cb_.on_install_entry(upd_ent);
+            });
+        }
 
         cy += card_h + 6.0f;
     }
-    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+void PluginManagerPopup::render_catalog_tab(ID2D1DeviceContext* dc, float px, float py, float pw, float H) {
+    auto add_btn = [&](RectF r, std::string_view label, bool active, bool danger, std::function<void()> fn) {
+        ui_draw::draw_button(dc, gpu_, theme_, r, label, nullptr, r.contains(mouse_dip_.x, mouse_dip_.y), active, danger, 9.0f, 11.5f);
+        clicks_.push_back({ r, std::move(fn) });
+    };
+
+    // Row 1: Search bar + Install by URL/GitHub + Refresh
+    float right_btns_w = 246.0f;
+    search_rect_ = { px, py, pw - right_btns_w - 8.0f, 32.0f };
+    bool s_hov = search_rect_.contains(mouse_dip_.x, mouse_dip_.y);
+    ui_draw::fill_rounded_rect(dc, search_rect_, 9.0f, theme_.input_bg);
+    ColorF s_brd = search_focused_ ? theme_.border_accent : (s_hov ? theme_.border_accent.with_alpha(0.5f) : theme_.border_subtle);
+    ui_draw::stroke_rounded_rect(dc, search_rect_, 9.0f, search_focused_ ? 1.4f : 1.0f, s_brd);
+
+    ui_draw::draw_icon(dc, ui_draw::IconId::Search, { search_rect_.x + 10.0f, search_rect_.y + 9.0f, 14.0f, 14.0f }, theme_.text_muted, 1.6f);
+    RectF txt_r{ search_rect_.x + 30.0f, search_rect_.y, search_rect_.w - (search_text_.empty() ? 38.0f : 62.0f), 32.0f };
+    if (search_text_.empty()) {
+        ui_draw::draw_text(dc, gpu_, search_focused_ ? "|" : "Поиск по названию, тегу, автору...", txt_r, 12.0f,
+                           search_focused_ ? theme_.text_primary : theme_.text_muted);
+    } else {
+        std::string q = wide_to_utf8(search_text_);
+        if (search_focused_) q += "|";
+        ui_draw::draw_text(dc, gpu_, q, txt_r, 12.0f, theme_.text_primary);
+
+        RectF clr_r{ search_rect_.right() - 26.0f, search_rect_.y + 4.0f, 22.0f, 24.0f };
+        ui_draw::draw_icon(dc, ui_draw::IconId::Close, clr_r.inset(5.0f, 6.0f),
+                           clr_r.contains(mouse_dip_.x, mouse_dip_.y) ? theme_.text_primary : theme_.text_muted, 1.5f);
+        clicks_.push_back({ clr_r, [this] {
+            search_text_.clear();
+            catalog_scroll_ = 0;
+            invalidate();
+        } });
+    }
+
+    float bx = search_rect_.right() + 8.0f;
+    add_btn({ bx, py, 144.0f, 32.0f }, "+ GitHub / URL", true, false, [this] {
+        if (cb_.on_prompt_install_source) cb_.on_prompt_install_source();
+    });
+    add_btn({ bx + 150.0f, py, 96.0f, 32.0f }, store_.is_refreshing_catalog() ? "Загрузка..." : "Обновить",
+            false, false, [this] {
+        if (cb_.on_refresh_catalog) cb_.on_refresh_catalog(true);
+    });
+    py += 40.0f;
+
+    // Row 2: Category pills + status indicator
+    struct CatDef { const char* id; const char* label; float w; };
+    static constexpr CatDef kCats[] = {
+        { "",             "Все",         50.0f },
+        { "media",        "Медиа",       64.0f },
+        { "widgets",      "Виджеты",     74.0f },
+        { "themes",       "Темы",        58.0f },
+        { "utilities",    "Утилиты",     74.0f },
+        { "integrations", "Интеграции",  88.0f }
+    };
+    float cx = px;
+    for (const auto& cat : kCats) {
+        bool act = (active_category_ == cat.id);
+        std::string cid = cat.id;
+        add_btn({ cx, py, cat.w, 26.0f }, cat.label, act, false, [this, cid] {
+            active_category_ = cid;
+            catalog_scroll_ = 0;
+            invalidate();
+        });
+        cx += cat.w + 6.0f;
+    }
+
+    std::string st_txt = store_.is_refreshing_catalog()
+        ? "Синхронизация реестров..."
+        : (store_.is_catalog_offline() ? "Оффлайн (кэш)" : store_.last_status_message());
+    ColorF st_col = store_.is_catalog_offline() ? theme_.warning : theme_.text_muted;
+    ui_draw::draw_text(dc, gpu_, st_txt, { cx + 4.0f, py, pw - (cx - px) - 4.0f, 26.0f },
+                       11.0f, st_col, FontStyleKey::Regular, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    py += 34.0f;
+
+    // Filter catalog entries
+    auto all_entries = store_.catalog_snapshot();
+    std::string q_utf8 = wide_to_utf8(search_text_);
+    std::vector<PluginCatalogEntry> filtered;
+    filtered.reserve(all_entries.size());
+    for (const auto& e : all_entries) {
+        if (!active_category_.empty() && e.category != active_category_) continue;
+        if (!q_utf8.empty()) {
+            bool match = icontains_utf8(e.name, q_utf8) ||
+                         icontains_utf8(e.id, q_utf8) ||
+                         icontains_utf8(e.description, q_utf8) ||
+                         icontains_utf8(e.author, q_utf8);
+            if (!match) {
+                for (const auto& t : e.tags) {
+                    if (icontains_utf8(t, q_utf8)) { match = true; break; }
+                }
+            }
+            if (!match) continue;
+        }
+        filtered.push_back(e);
+    }
+
+    // Catalog list container (leave 44 DIP at bottom for footer)
+    float footer_h = 38.0f;
+    RectF list_r{ px, py, pw, std::max(80.0f, H - py - footer_h - 14.0f) };
+    ui_draw::fill_rounded_rect(dc, list_r, 12.0f, theme_.surface_card);
+    ui_draw::stroke_rounded_rect(dc, list_r, 12.0f, 1.0f, theme_.border_subtle);
+
+    if (filtered.empty()) {
+        std::string empty_msg = all_entries.empty()
+            ? (store_.is_refreshing_catalog()
+                ? "Загрузка открытого каталога плагинов..."
+                : "Каталог пуст. Нажмите «Обновить» или установите плагин по ссылке «+ GitHub / URL».")
+            : "По вашему запросу ничего не найдено.";
+        ui_draw::draw_text(dc, gpu_, empty_msg, list_r.inset(24.0f, 24.0f), 12.5f, theme_.text_muted,
+                           FontStyleKey::Regular, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    } else {
+        float card_h = 84.0f;
+        int max_vis = std::max(1, static_cast<int>((list_r.h - 12.0f) / (card_h + 6.0f)));
+        catalog_scroll_ = std::clamp(catalog_scroll_, 0, std::max(0, static_cast<int>(filtered.size()) - max_vis));
+        float cy = list_r.y + 8.0f;
+
+        for (int i = catalog_scroll_; i < static_cast<int>(filtered.size()) && (i - catalog_scroll_) < max_vis; ++i) {
+            const auto& e = filtered[i];
+            RectF cr{ list_r.x + 8.0f, cy, list_r.w - 16.0f, card_h };
+            ui_draw::fill_rounded_rect(dc, cr, 10.0f, theme_.surface_header);
+
+            const auto* inst = plugins_.find_plugin(e.id);
+            bool has_upd = inst && !e.version.empty() && is_newer_version(e.version, inst->manifest.version);
+            ui_draw::stroke_rounded_rect(dc, cr, 10.0f, 1.0f, has_upd ? theme_.border_accent : theme_.border_subtle);
+
+            // Title + version + trust pill + author
+            std::string trust_badge = "Сообщество";
+            ColorF trust_col = theme_.text_muted;
+            if (e.trust == PluginTrustLevel::Official) { trust_badge = "★ Официальный"; trust_col = theme_.accent_glow; }
+            else if (e.trust == PluginTrustLevel::Verified) { trust_badge = "✓ Проверен"; trust_col = theme_.success; }
+
+            std::string title_line = e.name + "  v" + e.version + "  • " + e.author;
+            ui_draw::draw_text(dc, gpu_, title_line, { cr.x + 12.0f, cr.y + 8.0f, cr.w - 255.0f, 20.0f },
+                               13.0f, theme_.text_primary, FontStyleKey::SemiBold);
+            ui_draw::draw_text(dc, gpu_, trust_badge, { cr.right() - 242.0f, cr.y + 9.0f, 112.0f, 18.0f },
+                               11.0f, trust_col, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+            // Description
+            ui_draw::draw_text(dc, gpu_, e.description.empty() ? e.id : e.description,
+                               { cr.x + 12.0f, cr.y + 29.0f, cr.w - 150.0f, 32.0f },
+                               11.5f, theme_.text_secondary, FontStyleKey::Regular,
+                               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+
+            // Bottom meta line: permissions / kind / tags
+            std::string meta_line = "[" + e.kind + "]";
+            if (!e.permissions.empty()) {
+                meta_line += "  Права: ";
+                for (size_t k = 0; k < e.permissions.size(); ++k) {
+                    if (k > 0) meta_line += ", ";
+                    meta_line += e.permissions[k];
+                }
+            }
+            ui_draw::draw_text(dc, gpu_, meta_line, { cr.x + 12.0f, cr.bottom() - 20.0f, cr.w - 150.0f, 16.0f },
+                               10.5f, theme_.text_muted);
+
+            // Right action button / progress bar
+            RectF act_r{ cr.right() - 122.0f, cr.y + 27.0f, 110.0f, 30.0f };
+            auto dl_prog = store_.active_download_progress(e.id);
+            if (dl_prog) {
+                ui_draw::fill_rounded_rect(dc, act_r, 8.0f, theme_.control_idle);
+                ui_draw::fill_rounded_rect(dc, { act_r.x, act_r.y, act_r.w * (*dl_prog), act_r.h }, 8.0f, theme_.accent_primary);
+                std::string pct = std::to_string(static_cast<int>(std::lround(*dl_prog * 100.0f))) + "%";
+                ui_draw::draw_text(dc, gpu_, pct, act_r, 11.5f, theme_.text_primary, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else if (has_upd) {
+                PluginCatalogEntry cap = e;
+                add_btn(act_r, "Обновить", true, false, [this, cap] {
+                    if (cb_.on_install_entry) cb_.on_install_entry(cap);
+                });
+            } else if (inst) {
+                ui_draw::fill_rounded_rect(dc, act_r, 8.0f, theme_.control_idle.with_alpha(0.65f));
+                ui_draw::stroke_rounded_rect(dc, act_r, 8.0f, 1.0f, theme_.success.with_alpha(0.55f));
+                ui_draw::draw_text(dc, gpu_, "✓ Установлен", act_r, 11.5f, theme_.success,
+                                   FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                PluginCatalogEntry cap = e;
+                bool needs_consent = (e.trust == PluginTrustLevel::Community && to_lower_ascii(e.kind) != "theme");
+                bool confirming = needs_consent && (pending_consent_id_ == e.id);
+                add_btn(act_r, confirming ? "Подтвердить" : "Установить", !confirming, confirming, [this, cap, needs_consent, confirming] {
+                    if (needs_consent && !confirming) {
+                        pending_consent_id_ = cap.id;
+                        if (cb_.notify) {
+                            cb_.notify("Сторонний нативный плагин",
+                                       "«" + cap.name + "» (" + cap.author + ") содержит DLL-код сообщества. Нажмите «Подтвердить», чтобы установить.");
+                        }
+                        invalidate();
+                        return;
+                    }
+                    pending_consent_id_.clear();
+                    if (cb_.on_install_entry) cb_.on_install_entry(cap);
+                });
+            }
+
+            cy += card_h + 6.0f;
+        }
+    }
+
+    // Footer: federated registries info + Publish + Add Registry + Open Web Browser
+    float fy = H - footer_h - 4.0f;
+    std::string reg_info = "Реестров: " + std::to_string(cfg_.plugins.registry_urls.size()) +
+                           "  •  overgrid:// активен";
+    ui_draw::draw_text(dc, gpu_, reg_info, { px, fy, pw - 446.0f, 30.0f }, 11.5f, theme_.text_muted);
+
+    add_btn({ px + pw - 440.0f, fy, 152.0f, 30.0f }, "+ Опубликовать", true, false, [this] {
+        if (cb_.on_publish_plugin) cb_.on_publish_plugin();
+    });
+    add_btn({ px + pw - 282.0f, fy, 140.0f, 30.0f }, "+ Реестр URL", false, false, [this] {
+        if (cb_.on_prompt_add_registry) cb_.on_prompt_add_registry();
+    });
+    add_btn({ px + pw - 136.0f, fy, 136.0f, 30.0f }, "Веб-каталог ↗", false, false, [this] {
+        if (cb_.on_open_web_catalog) cb_.on_open_web_catalog();
+    });
 }
 
 LRESULT PluginManagerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) {
@@ -882,7 +1234,7 @@ LRESULT PluginManagerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lpara
                 if (DragQueryFileW(drop, i, path, MAX_PATH) > 0) {
                     std::string msg_out;
                     plugins_.install_archive_or_folder(path, msg_out);
-                    if (notify_) notify_("Плагин", msg_out);
+                    if (cb_.notify) cb_.notify("Плагин", msg_out);
                 }
             }
             DragFinish(drop);
@@ -907,16 +1259,61 @@ LRESULT PluginManagerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lpara
                     return 0;
                 }
             }
+            if (active_tab_ == Tab::Catalog && !search_rect_.empty() && search_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                search_focused_ = true;
+                SetFocus(hwnd_);
+                invalidate();
+                return 0;
+            }
+            if (search_focused_) {
+                search_focused_ = false;
+                invalidate();
+            }
             return 0;
         }
         case WM_MOUSEWHEEL: {
             handled = true;
             int delta = GET_WHEEL_DELTA_WPARAM(wparam);
-            scroll_ = std::max(0, scroll_ + (delta > 0 ? -1 : 1));
+            if (active_tab_ == Tab::Installed) {
+                installed_scroll_ = std::max(0, installed_scroll_ + (delta > 0 ? -1 : 1));
+            } else {
+                catalog_scroll_ = std::max(0, catalog_scroll_ + (delta > 0 ? -1 : 1));
+            }
             invalidate();
             return 0;
         }
+        case WM_CHAR: {
+            if (active_tab_ == Tab::Catalog && search_focused_) {
+                handled = true;
+                wchar_t ch = static_cast<wchar_t>(wparam);
+                if (ch >= 32 && ch != 0x7F && search_text_.size() < 64) {
+                    search_text_.push_back(ch);
+                    catalog_scroll_ = 0;
+                    invalidate();
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_KEYDOWN: {
+            if (active_tab_ == Tab::Catalog && search_focused_) {
+                handled = true;
+                if (wparam == VK_ESCAPE) {
+                    if (!search_text_.empty()) search_text_.clear();
+                    else search_focused_ = false;
+                    catalog_scroll_ = 0;
+                    invalidate();
+                    return 0;
+                }
+                if (wparam == VK_BACK && !search_text_.empty()) {
+                    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) search_text_.clear();
+                    else search_text_.pop_back();
+                    catalog_scroll_ = 0;
+                    invalidate();
+                    return 0;
+                }
+                return 0;
+            }
             if (wparam == VK_ESCAPE) {
                 handled = true;
                 close_dialog();
@@ -944,12 +1341,14 @@ bool BoardNamePopup::create(HINSTANCE hinst) {
 }
 
 void BoardNamePopup::open(const MonitorInfo& mon, const std::string& title, const std::string& initial_value,
-                          std::function<void(std::optional<std::string>)> on_done) {
+                          std::function<void(std::optional<std::string>)> on_done,
+                          size_t max_len, float width_dip) {
     title_ = title;
     on_done_ = std::move(on_done);
+    max_len_ = std::max<size_t>(16, max_len);
 
     text_ = utf8_to_wide(initial_value);
-    if (text_.size() > kMaxNameLength) text_.resize(kMaxNameLength);
+    if (text_.size() > max_len_) text_.resize(max_len_);
     caret_ = text_.size();
     sel_anchor_ = 0;
     scroll_x_ = 0.0f;
@@ -957,7 +1356,7 @@ void BoardNamePopup::open(const MonitorInfo& mon, const std::string& title, cons
     dragging_text_ = false;
     reset_caret_blink();
 
-    float w_dip = 360.0f, h_dip = 154.0f;
+    float w_dip = std::clamp(width_dip, 320.0f, 640.0f), h_dip = 154.0f;
     int pw = static_cast<int>(std::lround(w_dip * mon.dpi_scale));
     int ph = static_cast<int>(std::lround(h_dip * mon.dpi_scale));
     int px = mon.bounds.left + ((mon.bounds.right - mon.bounds.left) - pw) / 2;
@@ -1049,7 +1448,7 @@ void BoardNamePopup::paste_from_clipboard() {
             GlobalUnlock(h);
             if (!cleaned.empty()) {
                 delete_selection();
-                size_t avail = text_.size() < kMaxNameLength ? (kMaxNameLength - text_.size()) : 0;
+                size_t avail = text_.size() < max_len_ ? (max_len_ - text_.size()) : 0;
                 if (cleaned.size() > avail) cleaned.resize(avail);
                 if (!cleaned.empty()) {
                     text_.insert(caret_, cleaned);
@@ -1145,7 +1544,7 @@ void BoardNamePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     }
 
     if (text_.empty()) {
-        ui_draw::draw_text(dc, gpu_, "Введите название доски...", text_clip, 13.0f,
+        ui_draw::draw_text(dc, gpu_, "Введите текст...", text_clip, 13.0f,
                            theme_.text_muted.with_alpha(theme_.text_muted.a * anim_t_));
     } else if (layout) {
         ComPtr<ID2D1SolidColorBrush> text_brush;
@@ -1280,7 +1679,7 @@ LRESULT BoardNamePopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, b
             wchar_t ch = static_cast<wchar_t>(wparam);
             if (ch >= 32 && ch != 0x7F) {
                 delete_selection();
-                if (text_.size() < kMaxNameLength) {
+                if (text_.size() < max_len_) {
                     text_.insert(text_.begin() + static_cast<ptrdiff_t>(caret_), ch);
                     caret_++;
                     sel_anchor_ = caret_;
