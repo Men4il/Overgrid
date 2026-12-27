@@ -1792,4 +1792,257 @@ LRESULT BoardNamePopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, b
     return DCompWindow::handle_message(msg, wparam, lparam, handled);
 }
 
+// ============================================================================
+// ContextMenuPopup (SDK v4 native themed context menu)
+// ============================================================================
+ContextMenuPopup::ContextMenuPopup(GpuContext& gpu, const ThemePalette& theme)
+    : DCompWindow(gpu), theme_(theme) {}
+
+bool ContextMenuPopup::create(HINSTANCE hinst) {
+    return create_window(
+        hinst,
+        L"OvergridNativeContextMenu",
+        L"Overgrid Menu",
+        WS_POPUP,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        -32000, -32000, 180, 120);
+}
+
+void ContextMenuPopup::open(const MonitorInfo& mon, POINT screen_px, std::string plugin_id,
+                            std::vector<PluginMenuItem> items,
+                            std::function<void(int item_id)> on_select,
+                            std::function<void()> on_closed) {
+    if (items.empty() || !hwnd_) {
+        close_menu();
+        return;
+    }
+
+    owner_plugin_id_ = std::move(plugin_id);
+    items_ = std::move(items);
+    on_select_ = std::move(on_select);
+    on_closed_ = std::move(on_closed);
+    hovered_index_ = -1;
+    mouse_dip_ = { -10000.0f, -10000.0f };
+
+    constexpr float kPadY = 8.0f;
+    constexpr float kItemH = 30.0f;
+    constexpr float kSepH = 9.0f;
+
+    float max_label_w = 130.0f;
+    bool any_check_or_icon = false;
+    for (const auto& it : items_) {
+        if (it.is_separator) continue;
+        if (it.is_checked || !it.icon.empty()) any_check_or_icon = true;
+        float est_w = static_cast<float>(it.label.size()) * 6.8f;
+        if (est_w > max_label_w) max_label_w = est_w;
+    }
+
+    float w_dip = std::clamp(max_label_w + (any_check_or_icon ? 56.0f : 36.0f), 160.0f, 340.0f);
+    float h_dip = kPadY * 2.0f;
+    for (const auto& it : items_) {
+        h_dip += it.is_separator ? kSepH : kItemH;
+    }
+    h_dip = std::clamp(h_dip, 36.0f, 520.0f);
+
+    int pw = static_cast<int>(std::lround(w_dip * mon.dpi_scale));
+    int ph = static_cast<int>(std::lround(h_dip * mon.dpi_scale));
+    int pad = static_cast<int>(std::lround(8.0f * mon.dpi_scale));
+
+    int tx = screen_px.x;
+    int ty = screen_px.y;
+    if (tx + pw > mon.bounds.right - pad) tx = std::max<int>(mon.bounds.left + pad, screen_px.x - pw);
+    if (ty + ph > mon.bounds.bottom - pad) ty = std::max<int>(mon.bounds.top + pad, screen_px.y - ph);
+    if (tx < mon.bounds.left + pad) tx = mon.bounds.left + pad;
+    if (ty < mon.bounds.top + pad) ty = mon.bounds.top + pad;
+
+    set_bounds(tx, ty, pw, ph, mon.dpi_scale, HWND_TOPMOST);
+    anim_active_ = true;
+    anim_start_ = now_seconds();
+    anim_t_ = 0.0f;
+    show(true);
+    SetForegroundWindow(hwnd_);
+    SetFocus(hwnd_);
+    invalidate();
+}
+
+void ContextMenuPopup::close_menu() {
+    if (!is_visible() && items_.empty()) return;
+    anim_active_ = false;
+    anim_t_ = 0.0f;
+    hide();
+    owner_plugin_id_.clear();
+    items_.clear();
+    hits_.clear();
+    hovered_index_ = -1;
+    auto closed_cb = std::move(on_closed_);
+    on_select_ = nullptr;
+    on_closed_ = nullptr;
+    if (closed_cb) closed_cb();
+}
+
+void ContextMenuPopup::close_for_plugin(const std::string& plugin_id) {
+    if (!owner_plugin_id_.empty() && owner_plugin_id_ == plugin_id) {
+        close_menu();
+    }
+}
+
+bool ContextMenuPopup::contains_screen_point(int sx, int sy) const {
+    if (!is_visible()) return false;
+    RECT rc{};
+    if (!GetWindowRect(hwnd_, &rc)) return false;
+    return sx >= rc.left && sx <= rc.right && sy >= rc.top && sy <= rc.bottom;
+}
+
+bool ContextMenuPopup::tick(double now_sec) {
+    if (!anim_active_) return false;
+    float t = static_cast<float>((now_sec - anim_start_) / 0.14);
+    if (t >= 1.0f) {
+        anim_active_ = false;
+        anim_t_ = 1.0f;
+    } else {
+        anim_t_ = ease_out_quint(t);
+    }
+    invalidate();
+    return anim_active_;
+}
+
+void ContextMenuPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
+    hits_.clear();
+    if (items_.empty() || anim_t_ <= 0.01f) return;
+
+    float sc = lerp(0.95f, 1.0f, anim_t_);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(0.0f, 0.0f)));
+
+    RectF shell{ 1.5f, 1.5f, std::max(1.0f, W - 3.0f), std::max(1.0f, H - 3.0f) };
+    ui_draw::fill_rounded_rect(dc, shell, 12.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t_));
+    ui_draw::stroke_rounded_rect(dc, shell, 12.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t_));
+
+    bool any_lead = false;
+    for (const auto& it : items_) {
+        if (!it.is_separator && (it.is_checked || !it.icon.empty())) {
+            any_lead = true;
+            break;
+        }
+    }
+
+    float y = 8.0f;
+    constexpr float kItemH = 30.0f;
+    constexpr float kSepH = 9.0f;
+
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const auto& it = items_[i];
+        if (it.is_separator) {
+            ui_draw::fill_rounded_rect(dc, { 12.0f, y + 4.0f, W - 24.0f, 1.0f }, 0.5f,
+                                       theme_.border_subtle.with_alpha(0.65f * anim_t_));
+            y += kSepH;
+            continue;
+        }
+
+        RectF row{ 6.0f, y, W - 12.0f, kItemH };
+        bool hov = !it.is_disabled && row.contains(mouse_dip_.x, mouse_dip_.y);
+        if (hov) {
+            ui_draw::fill_rounded_rect(dc, row, 7.0f, theme_.control_hover.with_alpha(anim_t_));
+        }
+
+        ColorF fg = it.is_disabled ? theme_.text_muted : theme_.text_primary;
+        fg = fg.with_alpha(fg.a * anim_t_);
+
+        float text_x = row.x + 10.0f;
+        if (any_lead) {
+            RectF lead_r{ row.x + 8.0f, row.y + 6.0f, 18.0f, 18.0f };
+            if (it.is_checked) {
+                ui_draw::draw_icon(dc, ui_draw::IconId::Check, lead_r.inset(2.0f, 2.0f),
+                                   theme_.accent_glow.with_alpha(anim_t_), 2.0f);
+            } else if (!it.icon.empty()) {
+                ui_draw::draw_text(dc, gpu_, it.icon, lead_r, 12.0f, fg, FontStyleKey::Regular,
+                                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+            text_x = row.x + 30.0f;
+        }
+
+        ui_draw::draw_text(dc, gpu_, it.label,
+                           { text_x, row.y, std::max(1.0f, row.right() - text_x - 10.0f), row.h },
+                           12.5f, fg, FontStyleKey::Regular,
+                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        hits_.push_back({ row, it.id, it.is_disabled });
+        y += kItemH;
+    }
+
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+LRESULT ContextMenuPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) {
+    switch (msg) {
+        case WM_ACTIVATE: {
+            if (LOWORD(wparam) == WA_INACTIVE && is_visible()) {
+                close_menu();
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            handled = true;
+            if (!tracking_mouse_) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+                TrackMouseEvent(&tme);
+                tracking_mouse_ = true;
+            }
+            mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
+                           static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+            int next_hov = -1;
+            for (size_t i = 0; i < hits_.size(); ++i) {
+                if (!hits_[i].disabled && hits_[i].rect.contains(mouse_dip_.x, mouse_dip_.y)) {
+                    next_hov = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (next_hov != hovered_index_) {
+                hovered_index_ = next_hov;
+                invalidate();
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            handled = true;
+            tracking_mouse_ = false;
+            mouse_dip_ = { -10000.0f, -10000.0f };
+            if (hovered_index_ != -1) {
+                hovered_index_ = -1;
+                invalidate();
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP: {
+            handled = true;
+            mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
+                           static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+            int picked_id = 0;
+            bool picked = false;
+            for (const auto& h : hits_) {
+                if (!h.disabled && h.rect.contains(mouse_dip_.x, mouse_dip_.y)) {
+                    picked_id = h.item_id;
+                    picked = true;
+                    break;
+                }
+            }
+            auto sel_cb = on_select_;
+            close_menu();
+            if (picked && picked_id > 0 && sel_cb) {
+                sel_cb(picked_id);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (wparam == VK_ESCAPE) {
+                handled = true;
+                close_menu();
+                return 0;
+            }
+            break;
+        }
+    }
+    return DCompWindow::handle_message(msg, wparam, lparam, handled);
+}
+
 } // namespace overgrid

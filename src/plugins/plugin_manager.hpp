@@ -71,6 +71,15 @@ struct RegisteredPluginWidget {
     OvergridWidgetRenderFn on_render = nullptr;
     OvergridWidgetClickFn on_click = nullptr;
     void* user_data = nullptr;
+
+    // SDK v4 optional callbacks
+    OvergridWidgetPointerFn on_pointer_event = nullptr;
+    OvergridWidgetWheelFn on_wheel = nullptr;
+    OvergridWidgetKeyFn on_key_event = nullptr;
+    OvergridWidgetFocusFn on_focus_changed = nullptr;
+    OvergridWidgetTileCreatedFn on_tile_created = nullptr;
+    OvergridWidgetTileDestroyedFn on_tile_destroyed = nullptr;
+    OvergridWidgetVisChangedFn on_tile_visibility_changed = nullptr;
 };
 
 struct RegisteredDockBadge {
@@ -91,6 +100,20 @@ struct RegisteredDockTab {
     OvergridDockDrawerRenderFn on_render_drawer = nullptr;
     OvergridDockDrawerClickFn on_click_drawer = nullptr;
     void* user_data = nullptr;
+
+    // SDK v4 optional callbacks
+    OvergridDockPointerFn on_pointer_event = nullptr;
+    OvergridDockWheelFn on_wheel = nullptr;
+    OvergridDockKeyFn on_key_event = nullptr;
+};
+
+struct PluginMenuItem {
+    int id = 0;
+    std::string label;
+    std::string icon;
+    bool is_checked = false;
+    bool is_disabled = false;
+    bool is_separator = false;
 };
 
 struct RegisteredTileAction {
@@ -119,6 +142,26 @@ public:
         std::function<void()> on_ui_refresh;
         std::function<void()> on_state_changed;
         std::function<void(const std::string& tile_id, double width_dip, double height_dip)> on_resize_tile;
+
+        // SDK v4 host callbacks
+        std::function<void(const std::string& plugin_id)> on_plugin_enabled;
+        std::function<void(const std::string& plugin_id)> on_plugin_unloading;
+        std::function<uint64_t(const std::string& plugin_id, const std::string& tile_id, const OvergridSurfaceDesc& desc)> on_attach_tile_surface;
+        std::function<void(uint64_t surface_id, float x, float y, float w, float h, float r, bool visible)> on_update_tile_surface_rect;
+        std::function<void(uint64_t surface_id)> on_detach_tile_surface;
+        std::function<void(const std::string& tile_id, bool capture)> on_set_pointer_capture;
+        std::function<void(const std::string& tile_id, bool focus)> on_request_widget_focus;
+        std::function<void(const std::string& tile_id)> on_invalidate_tile;
+        std::function<void(const std::string& tile_id, bool fullscreen)> on_set_tile_fullscreen;
+        std::function<bool(OvergridHostEnvV4& out_env)> on_get_host_env;
+        std::function<bool(const std::string& tile_id, OvergridTileSnapshot& out_snap)> on_get_tile_snapshot;
+        std::function<size_t(const std::string& plugin_id, const std::string& tile_id, char* out_buf, size_t buf_size)> on_get_tile_state_json;
+        std::function<void(const std::string& plugin_id, const std::string& tile_id, const std::string& json_utf8)> on_set_tile_state_json;
+        std::function<void(uint64_t cache_key)> on_evict_cached_image;
+        std::function<bool(OvergridGpuContextV4& out_gpu)> on_get_shared_gpu_context;
+        std::function<void(const std::string& plugin_id, const std::string& tile_id, float lx, float ly,
+                           std::vector<PluginMenuItem> items, OvergridMenuSelectFn on_select, void* user_data)> on_show_context_menu;
+        std::function<bool(const std::string& plugin_id, const OvergridHotkeyDescV4& desc)> on_register_hotkey;
     };
 
     PluginManager(bool safe_mode, ThemePalette& theme, HookPipeline& hooks, HostCallbacks cb);
@@ -164,6 +207,14 @@ public:
     // Periodic tick for plugin widgets that request refresh_interval_ms > 0
     bool needs_widget_redraw(double now_sec);
 
+    // SEH-protected SDK v4 lifecycle dispatchers
+    void notify_tile_created(const std::string& widget_type_id, const std::string& tile_id, const OvergridTileSnapshot& snap);
+    void notify_tile_destroyed(const std::string& widget_type_id, const std::string& tile_id);
+    void notify_tile_visibility_changed(const std::string& widget_type_id, const std::string& tile_id,
+                                        OvergridTileVisibility vis, int hud_opacity, int is_click_through);
+    void invoke_menu_select_safe(const std::string& plugin_id, OvergridMenuSelectFn fn, int item_id, void* user_data);
+    void invoke_hotkey_safe(const std::string& plugin_id, OvergridSimpleActionFn fn, void* user_data);
+
 private:
     int get_order(const std::string& id) const;
     std::map<std::string, int> build_order_map() const;
@@ -184,6 +235,27 @@ private:
     static void api_request_redraw(void* host);
     static void api_resize_tile(void* host, const char* tile_id, double width_dip, double height_dip);
     static void api_register_dock_tab(void* host, const char* pid, const OvergridDockTabDesc* desc);
+
+    // SDK v4 C ABI trampolines
+    static void api_register_widget_v4(void* host, const char* pid, const OvergridWidgetDescV4* desc);
+    static void api_register_dock_tab_v4(void* host, const char* pid, const OvergridDockTabDescV4* desc);
+    static uint64_t api_attach_tile_surface(void* host, const char* pid, const char* tile_id, const OvergridSurfaceDesc* desc);
+    static void api_update_tile_surface_rect(void* host, uint64_t surface_id, float lx, float ly, float lw, float lh, float r, int visible);
+    static void api_detach_tile_surface(void* host, uint64_t surface_id);
+    static void api_set_pointer_capture(void* host, const char* tile_id, int capture);
+    static void api_request_widget_focus(void* host, const char* tile_id, int focus);
+    static void api_invalidate_tile(void* host, const char* tile_id);
+    static void api_set_tile_fullscreen(void* host, const char* tile_id, int fullscreen);
+    static int api_get_host_env(void* host, OvergridHostEnvV4* out_env);
+    static int api_get_tile_snapshot(void* host, const char* tile_id, OvergridTileSnapshot* out_snap);
+    static size_t api_get_tile_state_json(void* host, const char* pid, const char* tile_id, char* out_buf, size_t buf_size);
+    static void api_set_tile_state_json(void* host, const char* pid, const char* tile_id, const char* json_utf8);
+    static void api_evict_cached_image(void* host, uint64_t cache_key);
+    static int api_get_shared_gpu_context(void* host, OvergridGpuContextV4* out_gpu);
+    static void api_show_context_menu(void* host, const char* pid, const char* tile_id, float lx, float ly,
+                                      const OvergridMenuItemV4* items, int count,
+                                      OvergridMenuSelectFn on_select, void* user_data);
+    static int api_register_hotkey(void* host, const char* pid, const OvergridHotkeyDescV4* desc);
 
     bool safe_mode_ = false;
     ThemePalette& theme_;

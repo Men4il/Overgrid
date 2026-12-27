@@ -40,6 +40,11 @@ TileItem tile_from_json(const JsonValue& v) {
             if (val.is_string()) t.plugin_widget_state[k] = val.as_string();
         }
     }
+    if (auto* p = v.find_ci("PluginState"); p && p->is_object()) {
+        for (const auto& [k, val] : p->as_object()) {
+            if (val.is_string()) t.plugin_state[k] = val.as_string();
+        }
+    }
     if (auto* p = v.find_ci("LastProcessName"); p && p->is_string()) t.last_process_name = p->as_string();
     if (auto* p = v.find_ci("LastWindowTitleHint"); p && p->is_string()) t.last_window_title_hint = p->as_string();
     t.window_handle = nullptr;
@@ -73,6 +78,11 @@ JsonValue tile_to_json(const TileItem& t) {
     JsonValue::Object state_obj;
     for (const auto& [k, v] : t.plugin_widget_state) state_obj[k] = v;
     obj["PluginWidgetState"] = std::move(state_obj);
+    if (!t.plugin_state.empty()) {
+        JsonValue::Object pstate_obj;
+        for (const auto& [k, v] : t.plugin_state) pstate_obj[k] = v;
+        obj["PluginState"] = std::move(pstate_obj);
+    }
     obj["LastProcessName"] = t.last_process_name.empty() ? JsonValue(nullptr) : JsonValue(t.last_process_name);
     obj["LastWindowTitleHint"] = t.last_window_title_hint.empty() ? JsonValue(nullptr) : JsonValue(t.last_window_title_hint);
     return obj;

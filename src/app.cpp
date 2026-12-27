@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 
 namespace overgrid {
@@ -52,6 +53,18 @@ bool AppController::initialize() {
         MessageBoxW(nullptr, L"Не удалось инициализировать Direct3D 11 / DirectComposition.", L"Overgrid", MB_ICONERROR);
         return false;
     }
+
+    gpu_.set_device_lifecycle_callbacks(
+        [this] {
+            if (hooks_.has_subscribers(OVERGRID_HOOK_GPU_DEVICE_LOST)) {
+                hooks_.invoke(OVERGRID_HOOK_GPU_DEVICE_LOST, nullptr);
+            }
+        },
+        [this] {
+            if (hooks_.has_subscribers(OVERGRID_HOOK_GPU_DEVICE_RESTORED)) {
+                hooks_.invoke(OVERGRID_HOOK_GPU_DEVICE_RESTORED, nullptr);
+            }
+        });
 
     cfg_ = config_store_.load();
     monitors_.refresh();
@@ -105,6 +118,164 @@ bool AppController::initialize() {
             config_store_.save_async(cfg_);
             sync_all_windows(true, false);
             render_dirty_windows();
+        },
+        .on_plugin_enabled = [this](const std::string& plugin_id) {
+            if (!shutting_down_) {
+                notify_plugin_tiles_on_enable(plugin_id);
+            }
+        },
+        .on_plugin_unloading = [this](const std::string& plugin_id) {
+            cleanup_plugin_runtime_resources(plugin_id);
+        },
+        .on_attach_tile_surface = [this](const std::string& plugin_id, const std::string& tile_id, const OvergridSurfaceDesc& desc) -> uint64_t {
+            if (shutting_down_) return 0;
+            auto it = widget_windows_.find(tile_id);
+            if (it == widget_windows_.end()) {
+                sync_widget_windows(false);
+                it = widget_windows_.find(tile_id);
+            }
+            if (it == widget_windows_.end() || !it->second) return 0;
+            uint64_t sid = next_surface_id_++;
+            if (!it->second->attach_surface(sid, plugin_id, desc)) return 0;
+            surface_to_tile_[sid] = tile_id;
+            return sid;
+        },
+        .on_update_tile_surface_rect = [this](uint64_t sid, float x, float y, float w, float h, float r, bool vis) {
+            if (shutting_down_) return;
+            auto sit = surface_to_tile_.find(sid);
+            if (sit == surface_to_tile_.end()) return;
+            if (auto wit = widget_windows_.find(sit->second); wit != widget_windows_.end() && wit->second) {
+                wit->second->update_surface_rect(sid, x, y, w, h, r, vis);
+            }
+        },
+        .on_detach_tile_surface = [this](uint64_t sid) {
+            auto sit = surface_to_tile_.find(sid);
+            if (sit == surface_to_tile_.end()) return;
+            std::string tid = sit->second;
+            surface_to_tile_.erase(sit);
+            if (auto wit = widget_windows_.find(tid); wit != widget_windows_.end() && wit->second) {
+                wit->second->detach_surface(sid);
+            }
+        },
+        .on_set_pointer_capture = [this](const std::string& tile_id, bool capture) {
+            if (shutting_down_) return;
+            if (auto it = widget_windows_.find(tile_id); it != widget_windows_.end() && it->second) {
+                it->second->set_plugin_pointer_capture(capture);
+            }
+        },
+        .on_request_widget_focus = [this](const std::string& tile_id, bool focus) {
+            if (shutting_down_) return;
+            if (focus) clear_widget_focus();
+            if (auto it = widget_windows_.find(tile_id); it != widget_windows_.end() && it->second) {
+                it->second->set_plugin_focus(focus);
+            }
+        },
+        .on_invalidate_tile = [this](const std::string& tile_id) {
+            if (shutting_down_) return;
+            if (auto it = widget_windows_.find(tile_id); it != widget_windows_.end() && it->second) {
+                it->second->invalidate();
+                if (overlay_ && overlay_->hwnd()) {
+                    PostMessageW(overlay_->hwnd(), WM_NULL, 0, 0);
+                }
+            }
+        },
+        .on_set_tile_fullscreen = [this](const std::string& tile_id, bool fullscreen) {
+            if (!shutting_down_) {
+                set_tile_fullscreen(tile_id, fullscreen);
+            }
+        },
+        .on_get_host_env = [this](OvergridHostEnvV4& out_env) -> bool {
+            auto mon = monitors_.get(cfg_.monitor_index);
+            out_env.struct_size = sizeof(OvergridHostEnvV4);
+            out_env.is_overlay_open = is_open_ ? 1 : 0;
+            out_env.dock_edge = static_cast<OvergridDockEdge>(cfg_.dock_bar_edge);
+            out_env.dpi_scale = mon.dpi_scale;
+            out_env.safe_zone_right_dip = 88.0f;
+            out_env.safe_zone_top_dip = 36.0f;
+            out_env.monitor_left = mon.bounds.left;
+            out_env.monitor_top = mon.bounds.top;
+            out_env.monitor_width = mon.bounds.right - mon.bounds.left;
+            out_env.monitor_height = mon.bounds.bottom - mon.bounds.top;
+            return true;
+        },
+        .on_get_tile_snapshot = [this](const std::string& tile_id, OvergridTileSnapshot& out_snap) -> bool {
+            if (const auto* t = find_tile_any_board(tile_id)) {
+                out_snap = build_tile_snapshot(*t);
+                return true;
+            }
+            return false;
+        },
+        .on_get_tile_state_json = [this](const std::string& plugin_id, const std::string& tile_id, char* out_buf, size_t buf_size) -> size_t {
+            const auto* t = find_tile_any_board(tile_id);
+            if (!t) return 0;
+            auto it = t->plugin_state.find(plugin_id);
+            if (it == t->plugin_state.end() || it->second.empty()) return 0;
+            const std::string& val = it->second;
+            if (out_buf && buf_size > 0) {
+                size_t copy_len = std::min(val.size(), buf_size - 1);
+                std::memcpy(out_buf, val.data(), copy_len);
+                out_buf[copy_len] = '\0';
+            }
+            return val.size();
+        },
+        .on_set_tile_state_json = [this](const std::string& plugin_id, const std::string& tile_id, const std::string& json_utf8) {
+            if (shutting_down_) return;
+            auto* t = find_tile_any_board(tile_id);
+            if (!t) return;
+            if (json_utf8.empty()) {
+                t->plugin_state.erase(plugin_id);
+            } else {
+                t->plugin_state[plugin_id] = json_utf8;
+            }
+            config_store_.save_async(cfg_);
+        },
+        .on_evict_cached_image = [this](uint64_t cache_key) {
+            for (auto& [_, w] : widget_windows_) {
+                if (w) w->evict_cached_image(cache_key);
+            }
+            if (dock_bar_) dock_bar_->evict_cached_image(cache_key);
+        },
+        .on_get_shared_gpu_context = [this](OvergridGpuContextV4& out_gpu) -> bool {
+            if (!gpu_.d3d_device() || !gpu_.dcomp_device() || !gpu_.dwrite_factory()) return false;
+            out_gpu.struct_size = sizeof(OvergridGpuContextV4);
+            out_gpu.d3d11_device = gpu_.d3d_device();
+            out_gpu.dcomp_device = gpu_.dcomp_device();
+            out_gpu.dwrite_factory = gpu_.dwrite_factory();
+            return true;
+        },
+        .on_show_context_menu = [this](const std::string& plugin_id, const std::string& tile_id, float lx, float ly,
+                                       std::vector<PluginMenuItem> items, OvergridMenuSelectFn on_select, void* user_data) {
+            if (shutting_down_ || !context_menu_ || !is_open_ || items.empty()) return;
+            auto mon = monitors_.get(cfg_.monitor_index);
+            POINT screen_pt{};
+            if (!tile_id.empty()) {
+                if (auto it = widget_windows_.find(tile_id); it != widget_windows_.end() && it->second && it->second->hwnd()) {
+                    RECT rc{};
+                    if (GetWindowRect(it->second->hwnd(), &rc)) {
+                        screen_pt.x = rc.left + static_cast<LONG>(std::lround((0.5f + lx) * mon.dpi_scale));
+                        screen_pt.y = rc.top + static_cast<LONG>(std::lround((0.5f + ly) * mon.dpi_scale));
+                    } else {
+                        GetCursorPos(&screen_pt);
+                    }
+                } else {
+                    GetCursorPos(&screen_pt);
+                }
+            } else {
+                GetCursorPos(&screen_pt);
+            }
+            context_menu_->open(
+                mon, screen_pt, plugin_id, std::move(items),
+                [this, plugin_id, on_select, user_data](int item_id) {
+                    if (plugins_ && on_select) {
+                        plugins_->invoke_menu_select_safe(plugin_id, on_select, item_id, user_data);
+                    }
+                },
+                [this] { raise_top_chrome(); });
+            raise_top_chrome();
+            update_animation_timer_state();
+        },
+        .on_register_hotkey = [this](const std::string& plugin_id, const OvergridHotkeyDescV4& desc) -> bool {
+            return register_plugin_hotkey(plugin_id, desc);
         }
     });
 
@@ -183,6 +354,9 @@ bool AppController::initialize() {
             }
         },
         .on_mouse_down = [this](int sx, int sy) {
+            if (context_menu_ && context_menu_->is_visible() && !context_menu_->contains_screen_point(sx, sy)) {
+                context_menu_->close_menu();
+            }
             if (picker_ && picker_->is_visible() && !picker_->contains_screen_point(sx, sy)) {
                 picker_->close_picker(true);
                 return true;
@@ -198,9 +372,11 @@ bool AppController::initialize() {
         .on_empty_cell_click = [this](int r, int c) { open_picker_for_cell(r, c); },
         .on_board_double_click = [this](float fx, float fy) { open_picker_for_free(PointF{ fx, fy }); },
         .on_backdrop_click = [this] {
+            if (context_menu_ && context_menu_->is_visible()) context_menu_->close_menu();
             if (picker_ && picker_->is_visible()) picker_->close_picker(true);
             if (bubble_) bubble_->close_bubble(true);
             if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
+            clear_widget_focus();
             raise_top_chrome();
         },
         .on_overlay_activated = [this] {
@@ -223,6 +399,19 @@ bool AppController::initialize() {
         .on_hotkey = [this](int id) {
             if (id == kHotkeyToggle) toggle_overlay();
             else if (id == kHotkeyCapture) capture_focused_window();
+            else {
+                for (const auto& hk : plugin_hotkeys_) {
+                    if (hk.win_id == id) {
+                        std::string pid = hk.plugin_id;
+                        auto fn = hk.on_trigger;
+                        void* ud = hk.user_data;
+                        if (plugins_ && fn) {
+                            plugins_->invoke_hotkey_safe(pid, fn, ud);
+                        }
+                        break;
+                    }
+                }
+            }
         },
         .on_tray_event = [this](UINT ev) {
             if (ev == WM_LBUTTONDBLCLK) toggle_overlay();
@@ -252,7 +441,12 @@ bool AppController::initialize() {
         },
         .on_key_down = [this](WPARAM vk) {
             if (vk == VK_ESCAPE) {
-                if (bubble_ && bubble_->is_visible()) bubble_->close_bubble();
+                if (context_menu_ && context_menu_->is_visible()) context_menu_->close_menu();
+                else if (fullscreen_tile_id_) {
+                    std::string fid = *fullscreen_tile_id_;
+                    set_tile_fullscreen(fid, false);
+                }
+                else if (bubble_ && bubble_->is_visible()) bubble_->close_bubble();
                 else if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
             }
         },
@@ -270,6 +464,7 @@ bool AppController::initialize() {
                 .on_changed = [this] {
                     config_store_.save_async(cfg_);
                     if (dock_bar_) dock_bar_->invalidate();
+                    sync_plugin_tile_visibility();
                     if (!is_open_) sync_all_windows(true);
                 },
                 .on_anchor_changed = [this, tid] {
@@ -383,6 +578,18 @@ bool AppController::initialize() {
         .on_delete_board = [this] {
             if (cfg_.boards.size() <= 1) return;
             std::string del_id = cfg_.active_board_id;
+            for (const auto& b : cfg_.boards) {
+                if (b.id == del_id) {
+                    for (const auto& t : b.tiles) {
+                        if (t.kind == TileKind::PluginWidget && plugins_) {
+                            plugins_->notify_tile_destroyed(t.plugin_widget_type_id, t.id);
+                            last_tile_vis_.erase(t.id);
+                        }
+                    }
+                    break;
+                }
+            }
+            if (fullscreen_tile_id_) fullscreen_tile_id_.reset();
             dock_->undock_board(del_id);
             std::erase_if(cfg_.boards, [&](const BoardConfig& b) { return b.id == del_id; });
             cfg_.active_board_id = cfg_.boards.front().id;
@@ -415,6 +622,11 @@ bool AppController::initialize() {
             cfg_.active_board().resize_grid(cols, rows, [this](const TileItem& rem) {
                 dock_->undock_window(rem.id);
                 widgets_->remove_tile(rem.id);
+                if (fullscreen_tile_id_ && *fullscreen_tile_id_ == rem.id) fullscreen_tile_id_.reset();
+                if (rem.kind == TileKind::PluginWidget && plugins_) {
+                    plugins_->notify_tile_destroyed(rem.plugin_widget_type_id, rem.id);
+                    last_tile_vis_.erase(rem.id);
+                }
             });
             config_store_.save_async(cfg_);
             overlay_->sync_notes_editors();
@@ -434,6 +646,7 @@ bool AppController::initialize() {
         .on_global_opacity_changed = [this](int op) {
             cfg_.hidden_opacity = std::clamp(op, 0, 100);
             config_store_.save_async(cfg_);
+            sync_plugin_tile_visibility();
             dock_bar_->invalidate();
         },
         .on_tile_visibility_changed = [this](const std::string& tid, bool vis, std::optional<int> op) {
@@ -441,6 +654,7 @@ bool AppController::initialize() {
                 t->visible_when_hidden = vis;
                 t->hidden_opacity_override = op;
                 config_store_.save_async(cfg_);
+                sync_plugin_tile_visibility();
                 dock_bar_->invalidate();
             }
         },
@@ -554,10 +768,11 @@ bool AppController::initialize() {
     picker_ = std::make_unique<TilePickerPopup>(gpu_, theme_, *plugins_);
     plugin_mgr_ui_ = std::make_unique<PluginManagerPopup>(gpu_, theme_, cfg_, *plugins_, *plugin_store_);
     board_name_ui_ = std::make_unique<BoardNamePopup>(gpu_, theme_);
+    context_menu_ = std::make_unique<ContextMenuPopup>(gpu_, theme_);
 
     if (!overlay_->create(hinst_) || !chrome_->create(hinst_) || !dock_bar_->create(hinst_) ||
         !toast_->create(hinst_) || !bubble_->create(hinst_) || !picker_->create(hinst_) ||
-        !plugin_mgr_ui_->create(hinst_) || !board_name_ui_->create(hinst_)) {
+        !plugin_mgr_ui_->create(hinst_) || !board_name_ui_->create(hinst_) || !context_menu_->create(hinst_)) {
         return false;
     }
 
@@ -750,6 +965,234 @@ void AppController::unregister_hotkeys() {
     UnregisterHotKey(overlay_->hwnd(), kHotkeyCapture);
 }
 
+bool AppController::register_plugin_hotkey(const std::string& plugin_id, const OvergridHotkeyDescV4& desc) {
+    if (!overlay_ || !overlay_->hwnd() || !desc.id || !desc.on_trigger || desc.default_vk == 0) return false;
+
+    uint32_t win_mods = MOD_NOREPEAT;
+    if (desc.default_modifiers & OVERGRID_MOD_SHIFT) win_mods |= MOD_SHIFT;
+    if (desc.default_modifiers & OVERGRID_MOD_CTRL)  win_mods |= MOD_CONTROL;
+    if (desc.default_modifiers & OVERGRID_MOD_ALT)   win_mods |= MOD_ALT;
+    if (desc.default_modifiers & OVERGRID_MOD_WIN)   win_mods |= MOD_WIN;
+
+    // Reject duplicate registration of the same plugin hotkey ID
+    for (const auto& existing : plugin_hotkeys_) {
+        if (existing.plugin_id == plugin_id && existing.id == desc.id) return false;
+    }
+
+    int win_id = next_plugin_hotkey_id_++;
+    if (!RegisterHotKey(overlay_->hwnd(), win_id, win_mods, desc.default_vk)) {
+        OutputDebugStringW(utf8_to_wide(
+            "[Overgrid Plugin WARN " + plugin_id + "] Не удалось зарегистрировать горячую клавишу '" +
+            std::string(desc.id) + "' (конфликт комбинации)\n").c_str());
+        return false;
+    }
+
+    plugin_hotkeys_.push_back(PluginHotkeyEntry{
+        win_id,
+        plugin_id,
+        desc.id,
+        desc.label_utf8 ? desc.label_utf8 : desc.id,
+        win_mods,
+        desc.default_vk,
+        desc.on_trigger,
+        desc.user_data
+    });
+    return true;
+}
+
+void AppController::unregister_plugin_hotkeys(const std::string& plugin_id) {
+    HWND h = (overlay_ && overlay_->hwnd()) ? overlay_->hwnd() : nullptr;
+    for (auto it = plugin_hotkeys_.begin(); it != plugin_hotkeys_.end(); ) {
+        if (it->plugin_id == plugin_id) {
+            if (h) UnregisterHotKey(h, it->win_id);
+            it = plugin_hotkeys_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void AppController::unregister_all_plugin_hotkeys() {
+    HWND h = (overlay_ && overlay_->hwnd()) ? overlay_->hwnd() : nullptr;
+    if (h) {
+        for (const auto& hk : plugin_hotkeys_) {
+            UnregisterHotKey(h, hk.win_id);
+        }
+    }
+    plugin_hotkeys_.clear();
+}
+
+TileItem* AppController::find_tile_any_board(const std::string& tile_id, BoardConfig** out_board) {
+    if (auto* t = cfg_.active_board().find_tile(tile_id)) {
+        if (out_board) *out_board = &cfg_.active_board();
+        return t;
+    }
+    for (auto& b : cfg_.boards) {
+        if (auto* t = b.find_tile(tile_id)) {
+            if (out_board) *out_board = &b;
+            return t;
+        }
+    }
+    return nullptr;
+}
+
+const TileItem* AppController::find_tile_any_board(const std::string& tile_id, const BoardConfig** out_board) const {
+    if (const auto* t = cfg_.active_board().find_tile(tile_id)) {
+        if (out_board) *out_board = &cfg_.active_board();
+        return t;
+    }
+    for (const auto& b : cfg_.boards) {
+        if (const auto* t = b.find_tile(tile_id)) {
+            if (out_board) *out_board = &b;
+            return t;
+        }
+    }
+    return nullptr;
+}
+
+void AppController::clear_widget_focus() {
+    for (auto& [_, w] : widget_windows_) {
+        if (w && w->has_plugin_focus()) {
+            w->set_plugin_focus(false);
+        }
+    }
+}
+
+void AppController::set_tile_fullscreen(const std::string& tile_id, bool fullscreen) {
+    if (fullscreen) {
+        const auto* t = cfg_.active_board().find_tile(tile_id);
+        if (!t || t->kind == TileKind::Window) return;
+        if (fullscreen_tile_id_ && *fullscreen_tile_id_ == tile_id) return;
+        fullscreen_tile_id_ = tile_id;
+        if (bubble_) bubble_->close_bubble(true);
+        if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
+    } else {
+        if (!fullscreen_tile_id_ || *fullscreen_tile_id_ != tile_id) return;
+        fullscreen_tile_id_.reset();
+    }
+    sync_all_windows(true);
+    render_dirty_windows();
+}
+
+void AppController::notify_plugin_tiles_on_enable(const std::string& plugin_id) {
+    if (!plugins_) return;
+    std::string prefix = plugin_id + ":";
+    // Ensure active board widget windows exist before notifying created so attach_tile_surface works immediately!
+    sync_widget_windows(false);
+
+    struct PendingTile {
+        std::string widget_type_id;
+        std::string tile_id;
+    };
+    std::vector<PendingTile> matching;
+    for (const auto& b : cfg_.boards) {
+        for (const auto& t : b.tiles) {
+            if (t.kind == TileKind::PluginWidget && t.plugin_widget_type_id.rfind(prefix, 0) == 0) {
+                matching.push_back({ t.plugin_widget_type_id, t.id });
+            }
+        }
+    }
+
+    for (const auto& m : matching) {
+        if (const auto* t = find_tile_any_board(m.tile_id)) {
+            OvergridTileSnapshot snap = build_tile_snapshot(*t);
+            plugins_->notify_tile_created(m.widget_type_id, m.tile_id, snap);
+        }
+    }
+    sync_plugin_tile_visibility();
+}
+
+void AppController::cleanup_plugin_runtime_resources(const std::string& plugin_id) {
+    std::string prefix = plugin_id + ":";
+
+    // 1. Detach all embedded GPU/HWND surfaces owned by this plugin across all widget tiles
+    for (auto& [tid, w] : widget_windows_) {
+        if (!w) continue;
+        w->detach_surfaces_for_plugin(plugin_id);
+        if (const auto* t = cfg_.active_board().find_tile(tid);
+            t && t->kind == TileKind::PluginWidget && t->plugin_widget_type_id.rfind(prefix, 0) == 0) {
+            w->cancel_pointer_capture();
+            if (w->has_plugin_focus()) w->set_plugin_focus(false);
+            w->clear_plugin_cache();
+        }
+    }
+    std::erase_if(surface_to_tile_, [this](const auto& kv) {
+        auto wit = widget_windows_.find(kv.second);
+        return wit == widget_windows_.end() || !wit->second || !wit->second->has_surface(kv.first);
+    });
+
+    // 2. Exit fullscreen if a tile belonging to this plugin was fullscreen
+    if (fullscreen_tile_id_) {
+        if (const auto* t = find_tile_any_board(*fullscreen_tile_id_);
+            t && t->kind == TileKind::PluginWidget && t->plugin_widget_type_id.rfind(prefix, 0) == 0) {
+            fullscreen_tile_id_.reset();
+            sync_all_windows(true);
+        }
+    }
+
+    // 3. Close context menu and dock tab if owned by this plugin
+    if (context_menu_) context_menu_->close_for_plugin(plugin_id);
+    if (dock_bar_) {
+        dock_bar_->close_plugin_tab_if_owned_by(plugin_id);
+        dock_bar_->clear_plugin_cache();
+    }
+
+    // 4. Unregister all global hotkeys registered by this plugin
+    unregister_plugin_hotkeys(plugin_id);
+
+    // 5. Clear visibility cache for this plugin's tiles so re-enabling delivers fresh initial states
+    for (const auto& b : cfg_.boards) {
+        for (const auto& t : b.tiles) {
+            if (t.kind == TileKind::PluginWidget && t.plugin_widget_type_id.rfind(prefix, 0) == 0) {
+                last_tile_vis_.erase(t.id);
+            }
+        }
+    }
+}
+
+void AppController::sync_plugin_tile_visibility() {
+    if (!plugins_ || shutting_down_) return;
+
+    struct VisChange {
+        std::string widget_type_id;
+        std::string tile_id;
+        TileVisCache state;
+    };
+    std::vector<VisChange> changes;
+
+    const std::string& active_bid = cfg_.active_board().id;
+    for (const auto& b : cfg_.boards) {
+        bool is_active_board = (b.id == active_bid);
+        for (const auto& t : b.tiles) {
+            if (t.kind != TileKind::PluginWidget) continue;
+            const auto* pw = plugins_->find_widget(t.plugin_widget_type_id);
+            if (!pw || !pw->on_tile_visibility_changed) continue;
+
+            TileVisCache cur{};
+            if (!is_active_board) {
+                cur = { OVERGRID_VIS_PARKED_BOARD, 0, 1 };
+            } else if (is_open_) {
+                cur = { OVERGRID_VIS_OPEN, 100, 0 };
+            } else {
+                int eff = t.effective_hidden_opacity(cfg_.hidden_opacity);
+                if (eff > 0) cur = { OVERGRID_VIS_HUD, eff, 1 };
+                else cur = { OVERGRID_VIS_HIDDEN, 0, 1 };
+            }
+
+            auto it = last_tile_vis_.find(t.id);
+            if (it == last_tile_vis_.end() || it->second != cur) {
+                last_tile_vis_[t.id] = cur;
+                changes.push_back({ t.plugin_widget_type_id, t.id, cur });
+            }
+        }
+    }
+
+    for (const auto& c : changes) {
+        plugins_->notify_tile_visibility_changed(c.widget_type_id, c.tile_id,
+                                                 c.state.vis, c.state.hud_opacity, c.state.is_click_through);
+    }
+}
+
 bool AppController::is_valid_external_window(HWND hwnd, bool require_app_window) const {
     if (!hwnd || !IsWindow(hwnd)) return false;
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
@@ -919,10 +1362,12 @@ void AppController::set_overlay_open(bool open, bool immediate) {
             // foreground activation cleanly while Overgrid is still the foreground process.
             restore_foreground_window(restore_target);
         }
+        if (context_menu_) context_menu_->close_menu();
         if (bubble_) bubble_->close_bubble(true);
         if (picker_) picker_->close_picker(true);
         if (plugin_mgr_ui_) plugin_mgr_ui_->close_dialog();
         if (board_name_ui_) board_name_ui_->close_dialog(true);
+        clear_widget_focus();
     }
 
     overlay_->set_overlay_open(open, immediate);
@@ -931,6 +1376,7 @@ void AppController::set_overlay_open(bool open, bool immediate) {
     else chrome_->hide();
 
     sync_all_windows(true);
+    sync_plugin_tile_visibility();
     update_animation_timer_state();
 
     if (!open && was_open && restore_target) {
@@ -1371,6 +1817,7 @@ void AppController::sync_tile_chrome() {
     std::vector<TileChromeItem> items;
     items.reserve(board.tiles.size());
     for (const auto& t : board.tiles) {
+        if (fullscreen_tile_id_ && *fullscreen_tile_id_ == t.id) continue;
         bool is_drag = (!drag_tile_id_.empty() && drag_tile_id_ == t.id);
         bool ghost = is_drag && drag_moved_ && !cfg_.sync_window_during_drag;
         RectF r{};
@@ -1421,6 +1868,7 @@ void AppController::sync_widget_windows(bool interactive) {
     }
     for (const auto& tid : stale) {
         widget_windows_.erase(tid);
+        std::erase_if(surface_to_tile_, [&](const auto& kv) { return kv.second == tid; });
     }
 
     for (const auto& t : board.tiles) {
@@ -1436,13 +1884,21 @@ void AppController::sync_widget_windows(bool interactive) {
                         if (auto* tile = cfg_.active_board().find_tile(tid)) {
                             tile->z_index = ++z_counter_;
                         }
+                        if (context_menu_ && context_menu_->is_visible()) context_menu_->close_menu();
                         if (bubble_) bubble_->close_bubble(true);
                         if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
                         sync_tile_chrome();
                         raise_top_chrome();
                     },
                     .on_notes_changed = [this] { config_store_.save_async(cfg_); },
-                    .on_anim_needed = [this] { update_animation_timer_state(); }
+                    .on_anim_needed = [this] { update_animation_timer_state(); },
+                    .on_escape_unhandled = [this](const std::string& tid) {
+                        if (fullscreen_tile_id_ && *fullscreen_tile_id_ == tid) {
+                            set_tile_fullscreen(tid, false);
+                        } else if (auto wit = widget_windows_.find(tid); wit != widget_windows_.end() && wit->second) {
+                            wit->second->set_plugin_focus(false);
+                        }
+                    }
                 });
             if (!w->create(hinst_)) continue;
             it = widget_windows_.emplace(t.id, std::move(w)).first;
@@ -1459,11 +1915,20 @@ void AppController::sync_widget_windows(bool interactive) {
             tile_alpha = eff > 0 ? (eff / 100.0f) : 0.0f;
         }
 
-        RectF r = grid_layout::compute_tile_rect(board, geom, t, ws);
-        int px = mon.bounds.left + static_cast<int>(std::lround(r.x * mon.dpi_scale));
-        int py = mon.bounds.top + static_cast<int>(std::lround(r.y * mon.dpi_scale));
-        int pw = static_cast<int>(std::lround(r.w * mon.dpi_scale));
-        int ph = static_cast<int>(std::lround(r.h * mon.dpi_scale));
+        bool is_fs = (fullscreen_tile_id_ && *fullscreen_tile_id_ == t.id);
+        int px = 0, py = 0, pw = 0, ph = 0;
+        if (is_fs) {
+            px = mon.bounds.left;
+            py = mon.bounds.top;
+            pw = mon.bounds.right - mon.bounds.left;
+            ph = mon.bounds.bottom - mon.bounds.top;
+        } else {
+            RectF r = grid_layout::compute_tile_rect(board, geom, t, ws);
+            px = mon.bounds.left + static_cast<int>(std::lround(r.x * mon.dpi_scale));
+            py = mon.bounds.top + static_cast<int>(std::lround(r.y * mon.dpi_scale));
+            pw = static_cast<int>(std::lround(r.w * mon.dpi_scale));
+            ph = static_cast<int>(std::lround(r.h * mon.dpi_scale));
+        }
         bool is_drag = (!drag_tile_id_.empty() && drag_tile_id_ == t.id);
 
         it->second->sync_state(px, py, pw, ph, mon.dpi_scale, is_open_, tile_alpha, is_drag);
@@ -1562,6 +2027,12 @@ void AppController::raise_top_chrome() {
     };
 
     if (toast_) place(toast_->hwnd());
+    if (context_menu_ && context_menu_->is_visible()) place(context_menu_->hwnd());
+    if (fullscreen_tile_id_) {
+        if (auto it = widget_windows_.find(*fullscreen_tile_id_); it != widget_windows_.end() && it->second && it->second->is_visible()) {
+            place(it->second->hwnd());
+        }
+    }
     if (picker_ && picker_->is_visible()) place(picker_->hwnd());
     if (plugin_mgr_ui_ && plugin_mgr_ui_->is_visible()) place(plugin_mgr_ui_->hwnd());
     if (board_name_ui_ && board_name_ui_->is_visible()) place(board_name_ui_->hwnd());
@@ -1578,6 +2049,7 @@ void AppController::raise_top_chrome() {
     std::vector<const TileItem*> ordered;
     ordered.reserve(board.tiles.size());
     for (const auto& t : board.tiles) {
+        if (fullscreen_tile_id_ && *fullscreen_tile_id_ == t.id) continue;
         ordered.push_back(&t);
     }
     std::stable_sort(ordered.begin(), ordered.end(), [](const TileItem* a, const TileItem* b) {
@@ -1691,10 +2163,20 @@ bool AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
 
     suppress_fg_z_bump_until_ = now_seconds() + 0.50;
     HWND newly_added_hwnd = (tile.kind == TileKind::Window) ? tile.window_handle : nullptr;
+    bool is_plugin_widget = (tile.kind == TileKind::PluginWidget);
+    std::string new_tid = tile.id;
+    std::string new_pwt = tile.plugin_widget_type_id;
     board.tiles.push_back(std::move(tile));
     config_store_.save_async(cfg_);
     overlay_->sync_notes_editors();
     sync_all_windows(true);
+    if (is_plugin_widget && plugins_) {
+        if (const auto* added = cfg_.active_board().find_tile(new_tid)) {
+            OvergridTileSnapshot snap = build_tile_snapshot(*added);
+            plugins_->notify_tile_created(new_pwt, new_tid, snap);
+            sync_plugin_tile_visibility();
+        }
+    }
     if (newly_added_hwnd && IsWindow(newly_added_hwnd) && is_open_) {
         SetForegroundWindow(newly_added_hwnd);
     }
@@ -1705,7 +2187,19 @@ bool AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
 }
 
 void AppController::remove_tile(const std::string& tile_id) {
+    if (context_menu_) context_menu_->close_menu();
     if (bubble_) bubble_->close_bubble();
+    if (fullscreen_tile_id_ && *fullscreen_tile_id_ == tile_id) {
+        fullscreen_tile_id_.reset();
+    }
+    std::string removed_pwt;
+    if (const auto* t = cfg_.active_board().find_tile(tile_id); t && t->kind == TileKind::PluginWidget) {
+        removed_pwt = t->plugin_widget_type_id;
+    }
+    if (!removed_pwt.empty() && plugins_) {
+        plugins_->notify_tile_destroyed(removed_pwt, tile_id);
+        last_tile_vis_.erase(tile_id);
+    }
     dock_->undock_window(tile_id);
     widgets_->remove_tile(tile_id);
     auto& tiles = cfg_.active_board().tiles;
@@ -1722,7 +2216,10 @@ void AppController::switch_board(const std::string& board_id) {
         hooks_.invoke(OVERGRID_HOOK_BOARD_SWITCHING, &ctx);
         if (ctx.cancel) return;
     }
+    if (context_menu_) context_menu_->close_menu();
     if (bubble_) bubble_->close_bubble();
+    fullscreen_tile_id_.reset();
+    clear_widget_focus();
     cfg_.active_board_id = board_id;
     cfg_.ensure_valid();
     dock_->set_active_board(cfg_.active_board_id);
@@ -1730,6 +2227,7 @@ void AppController::switch_board(const std::string& board_id) {
     overlay_->sync_notes_editors();
     dock_bar_->update_placement(is_open_);
     sync_all_windows(true);
+    sync_plugin_tile_visibility();
 }
 
 void AppController::bring_all_tiles_in_screen() {
@@ -1811,9 +2309,10 @@ std::optional<OvergridTileSnapshot> AppController::build_tile_snapshot_by_id(con
 }
 
 bool AppController::on_space_drag_start(int sx, int sy) {
-    if (!is_open_ || shutting_down_) return false;
+    if (!is_open_ || shutting_down_ || fullscreen_tile_id_) return false;
     if (dock_bar_->is_recording_hotkey() || dock_bar_->contains_screen_point(sx, sy)) return false;
     if (bubble_->contains_screen_point(sx, sy)) return false;
+    if (context_menu_ && context_menu_->is_visible()) context_menu_->close_menu();
     if (picker_->is_visible() || plugin_mgr_ui_->is_visible() || board_name_ui_->is_visible()) return false;
 
     auto mon = monitors_.get(cfg_.monitor_index);
@@ -1845,6 +2344,9 @@ bool AppController::on_space_drag_start(int sx, int sy) {
             drag_tile_h_ = std::max<double>(110.0, static_cast<double>(r.h));
             drag_moved_ = false;
             t->z_index = ++z_counter_;
+            for (auto& [_, w] : widget_windows_) {
+                if (w) w->cancel_pointer_capture();
+            }
             if (bubble_) bubble_->close_bubble(true);
             if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
             overlay_->set_drag_tile(drag_tile_id_, cfg_.sync_window_during_drag);
@@ -2012,6 +2514,7 @@ void AppController::on_space_drag_end() {
 void AppController::on_resize_start(const std::string& tile_id, uint32_t edges) {
     auto* tile = cfg_.active_board().find_tile(tile_id);
     if (!tile) return;
+    if (context_menu_) context_menu_->close_menu();
     if (bubble_) bubble_->close_bubble();
     if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
 
@@ -2117,7 +2620,8 @@ void AppController::update_animation_timer_state() {
                   || (bubble_ && bubble_->is_animating())
                   || (picker_ && picker_->is_animating())
                   || (plugin_mgr_ui_ && plugin_mgr_ui_->is_animating())
-                  || (board_name_ui_ && board_name_ui_->is_animating());
+                  || (board_name_ui_ && board_name_ui_->is_animating())
+                  || (context_menu_ && context_menu_->is_animating());
 
     if (need_anim && !anim_timer_running_) {
         // 8ms interval (~125Hz silky-smooth animations; shuts off completely to 0% CPU when idle!)
@@ -2186,6 +2690,7 @@ void AppController::render_dirty_windows() {
     render_one(picker_.get());
     render_one(plugin_mgr_ui_.get());
     render_one(board_name_ui_.get());
+    render_one(context_menu_.get());
 
     if (any_presented) {
         gpu_.commit_dcomp();
@@ -2205,6 +2710,7 @@ void AppController::tick_animations(double now) {
     if (picker_) picker_->tick(now);
     if (plugin_mgr_ui_) plugin_mgr_ui_->tick(now);
     if (board_name_ui_) board_name_ui_->tick(now);
+    if (context_menu_) context_menu_->tick(now);
     update_animation_timer_state();
 }
 
@@ -2310,6 +2816,7 @@ void AppController::shutdown_cleanly(bool from_crash) {
         KillTimer(overlay_->hwnd(), kPostSubmitRefreshTimerId);
     }
     unregister_hotkeys();
+    unregister_all_plugin_hotkeys();
     remove_tray_icon();
 
     if (!from_crash) {
@@ -2330,6 +2837,7 @@ void AppController::shutdown_cleanly(bool from_crash) {
         crash_guard::mark_session_clean_exit();
     }
 
+    context_menu_.reset();
     board_name_ui_.reset();
     plugin_mgr_ui_.reset();
     picker_.reset();

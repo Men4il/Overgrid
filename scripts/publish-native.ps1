@@ -23,6 +23,7 @@ function New-ZipFromDirectory {
 }
 
 Write-Host "==> Building Overgrid v$Version (C++23 + DirectComposition + Direct2D)..." -ForegroundColor Cyan
+$env:VSLANG = "1033"
 cmd.exe /c "`"$vcvars`" && `"$cmake`" -S `"$repoRoot`" -B `"$buildDir`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_BUILD_TYPE=Release && `"$cmake`" --build `"$buildDir`" --parallel"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -78,6 +78,9 @@ public:
     bool is_auto_revealed() const { return auto_revealed_; }
 
     void raise_above_all();
+    void evict_cached_image(uint64_t key) { plugin_draw_cache_.evict_bitmap(key); }
+    void clear_plugin_cache() { plugin_draw_cache_.clear_bitmaps(); }
+    void close_plugin_tab_if_owned_by(const std::string& plugin_id);
 
 protected:
     void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
@@ -109,6 +112,10 @@ private:
     float settings_drawer_height() const;
     void handle_hotkey_keydown(WPARAM vk);
     int hit_test_hover_key(PointF pt) const;
+    bool dispatch_plugin_tab_pointer(OvergridPointerEventKind kind, OvergridMouseButton btn,
+                                     float lx, float ly, uint32_t buttons_down);
+    bool dispatch_plugin_tab_wheel(float lx, float ly, float dx, float dy);
+    bool dispatch_plugin_tab_key(OvergridKeyEventKind kind, uint32_t vk, uint32_t codepoint, bool is_repeat);
 
     OverlayConfig& cfg_;
     MonitorCache& monitors_;
@@ -128,6 +135,8 @@ private:
     std::string rendered_plugin_tab_id_;
     RectF plugin_drawer_rect_{};
     bool plugin_drawer_anim_requested_ = false;
+    bool plugin_drawer_focused_ = false;
+    OvergridCursorKind plugin_drawer_cursor_ = OVERGRID_CURSOR_ARROW;
     PluginDrawCache plugin_draw_cache_;
     HotkeyRecordTarget record_target_ = HotkeyRecordTarget::None;
     SettingsPage settings_page_ = SettingsPage::Main;

@@ -49,6 +49,64 @@ bool call_dock_click_seh(OvergridDockDrawerClickFn fn, float lx, float ly, float
     }
 }
 
+bool call_dock_pointer_seh(OvergridDockPointerFn fn, const OvergridPointerEvent* ev,
+                           void* ud, int* ret_out, DWORD* exc_code_out) {
+    __try {
+        int r = fn(ev, ud);
+        if (ret_out) *ret_out = r;
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+bool call_dock_wheel_seh(OvergridDockWheelFn fn, float lx, float ly, float dx, float dy,
+                         uint32_t mods, void* ud, int* ret_out, DWORD* exc_code_out) {
+    __try {
+        int r = fn(lx, ly, dx, dy, mods, ud);
+        if (ret_out) *ret_out = r;
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+bool call_dock_key_seh(OvergridDockKeyFn fn, const OvergridKeyEvent* ev,
+                       void* ud, int* ret_out, DWORD* exc_code_out) {
+    __try {
+        int r = fn(ev, ud);
+        if (ret_out) *ret_out = r;
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+uint32_t dock_current_modifiers() {
+    uint32_t m = OVERGRID_MOD_NONE;
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) m |= OVERGRID_MOD_SHIFT;
+    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) m |= OVERGRID_MOD_CTRL;
+    if ((GetKeyState(VK_MENU) & 0x8000) != 0) m |= OVERGRID_MOD_ALT;
+    if ((GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0) m |= OVERGRID_MOD_WIN;
+    return m;
+}
+
+uint32_t dock_buttons_mask(WPARAM wparam) {
+    uint32_t mask = 0;
+    if (wparam & MK_LBUTTON)  mask |= (1u << OVERGRID_BTN_LEFT);
+    if (wparam & MK_RBUTTON)  mask |= (1u << OVERGRID_BTN_RIGHT);
+    if (wparam & MK_MBUTTON)  mask |= (1u << OVERGRID_BTN_MIDDLE);
+    if (wparam & MK_XBUTTON1) mask |= (1u << OVERGRID_BTN_X1);
+    if (wparam & MK_XBUTTON2) mask |= (1u << OVERGRID_BTN_X2);
+    return mask;
+}
+
 bool call_simple_action_seh(OvergridSimpleActionFn fn, void* ud, DWORD* exc_code_out) {
     __try {
         fn(ud);
@@ -554,8 +612,18 @@ void DockBarWindow::update_placement(bool overlay_open) {
 }
 
 void DockBarWindow::close_drawer() {
+    plugin_drawer_focused_ = false;
     if (active_tab_ == DockTab::None) return;
     start_drawer_anim(DockTab::None, false);
+}
+
+void DockBarWindow::close_plugin_tab_if_owned_by(const std::string& plugin_id) {
+    std::string prefix = plugin_id + ":";
+    if ((active_tab_ == DockTab::PluginTab && active_plugin_tab_id_.rfind(prefix, 0) == 0) ||
+        (rendered_tab_ == DockTab::PluginTab && rendered_plugin_tab_id_.rfind(prefix, 0) == 0)) {
+        plugin_drawer_focused_ = false;
+        start_drawer_anim(DockTab::None, true);
+    }
 }
 
 void DockBarWindow::cancel_hotkey_recording() {
@@ -1303,11 +1371,17 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 crash_guard::PluginCallScope scope(fault_pid.c_str());
                 ok = call_dock_drawer_seh(pt->on_render_drawer, content_r.w, content_r.h, &dapi, pt->user_data, &exc_code);
             }
+            dbridge.cleanup_clips();
             if (!ok) {
                 close_drawer();
                 plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("отрисовке вкладки панели", exc_code));
-            } else if (dbridge.anim_requested) {
-                plugin_drawer_anim_requested_ = true;
+            } else {
+                if (dbridge.requested_cursor.has_value()) {
+                    plugin_drawer_cursor_ = *dbridge.requested_cursor;
+                }
+                if (dbridge.anim_requested) {
+                    plugin_drawer_anim_requested_ = true;
+                }
             }
         }
     }
@@ -1326,6 +1400,90 @@ int DockBarWindow::hit_test_hover_key(PointF pt) const {
         if (click_regions_[i].rect.contains(pt.x, pt.y)) return static_cast<int>(i);
     }
     return -1;
+}
+
+bool DockBarWindow::dispatch_plugin_tab_pointer(OvergridPointerEventKind kind, OvergridMouseButton btn,
+                                                float lx, float ly, uint32_t buttons_down) {
+    if (active_tab_ != DockTab::PluginTab || plugin_drawer_rect_.empty()) return false;
+    const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_);
+    if (!pt || !pt->on_pointer_event) return false;
+
+    OvergridPointerEvent ev{};
+    ev.kind = kind;
+    ev.button = btn;
+    ev.local_x = lx;
+    ev.local_y = ly;
+    ev.width = plugin_drawer_rect_.w;
+    ev.height = plugin_drawer_rect_.h;
+    ev.modifiers = dock_current_modifiers();
+    ev.buttons_down = buttons_down;
+
+    std::string fault_pid = pt->plugin_id;
+    int handled_ret = 0;
+    DWORD exc_code = 0;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(fault_pid.c_str());
+        ok = call_dock_pointer_seh(pt->on_pointer_event, &ev, pt->user_data, &handled_ret, &exc_code);
+    }
+    if (!ok) {
+        close_drawer();
+        plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("обработке указателя вкладки панели", exc_code));
+        return true;
+    }
+    if (handled_ret) invalidate();
+    return true;
+}
+
+bool DockBarWindow::dispatch_plugin_tab_wheel(float lx, float ly, float dx, float dy) {
+    if (active_tab_ != DockTab::PluginTab || plugin_drawer_rect_.empty()) return false;
+    const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_);
+    if (!pt || !pt->on_wheel) return false;
+
+    std::string fault_pid = pt->plugin_id;
+    int handled_ret = 0;
+    DWORD exc_code = 0;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(fault_pid.c_str());
+        ok = call_dock_wheel_seh(pt->on_wheel, lx, ly, dx, dy, dock_current_modifiers(), pt->user_data, &handled_ret, &exc_code);
+    }
+    if (!ok) {
+        close_drawer();
+        plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("прокрутке вкладки панели", exc_code));
+        return true;
+    }
+    if (handled_ret) invalidate();
+    return handled_ret != 0;
+}
+
+bool DockBarWindow::dispatch_plugin_tab_key(OvergridKeyEventKind kind, uint32_t vk, uint32_t codepoint, bool is_repeat) {
+    if (active_tab_ != DockTab::PluginTab) return false;
+    const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_);
+    if (!pt || !pt->on_key_event) return false;
+
+    OvergridKeyEvent ev{};
+    ev.kind = kind;
+    ev.vk_code = vk;
+    ev.codepoint = codepoint;
+    ev.modifiers = dock_current_modifiers();
+    ev.is_repeat = is_repeat ? 1 : 0;
+
+    std::string fault_pid = pt->plugin_id;
+    int handled_ret = 0;
+    DWORD exc_code = 0;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(fault_pid.c_str());
+        ok = call_dock_key_seh(pt->on_key_event, &ev, pt->user_data, &handled_ret, &exc_code);
+    }
+    if (!ok) {
+        close_drawer();
+        plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("обработке клавиши вкладки панели", exc_code));
+        return true;
+    }
+    if (handled_ret) invalidate();
+    return handled_ret != 0;
 }
 
 void DockBarWindow::handle_hotkey_keydown(WPARAM vk) {
@@ -1425,8 +1583,16 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 invalidate();
                 return 0;
             }
+            if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                bool dispatched_v4 = dispatch_plugin_tab_pointer(
+                    OVERGRID_POINTER_MOVE, OVERGRID_BTN_NONE,
+                    mouse_dip_.x - plugin_drawer_rect_.x, mouse_dip_.y - plugin_drawer_rect_.y,
+                    dock_buttons_mask(wparam));
+                if (!dispatched_v4) invalidate();
+                return 0;
+            }
             int hk = hit_test_hover_key(mouse_dip_);
-            if (hk != last_hover_key_ || (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y))) {
+            if (hk != last_hover_key_) {
                 last_hover_key_ = hk;
                 invalidate();
             }
@@ -1436,12 +1602,34 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             handled = true;
             tracking_mouse_ = false;
             mouse_dip_ = { -10000, -10000 };
+            plugin_drawer_cursor_ = OVERGRID_CURSOR_ARROW;
+            if (active_tab_ == DockTab::PluginTab) {
+                dispatch_plugin_tab_pointer(OVERGRID_POINTER_LEAVE, OVERGRID_BTN_NONE, -10000.0f, -10000.0f, 0);
+            }
             if (last_hover_key_ != -1 || active_tab_ == DockTab::PluginTab) {
                 last_hover_key_ = -1;
                 invalidate();
             }
             schedule_auto_hide_check();
             return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lparam) == HTCLIENT && active_tab_ == DockTab::PluginTab &&
+                plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                HCURSOR cur = LoadCursorW(nullptr, IDC_ARROW);
+                switch (plugin_drawer_cursor_) {
+                    case OVERGRID_CURSOR_HAND:    cur = LoadCursorW(nullptr, IDC_HAND); break;
+                    case OVERGRID_CURSOR_IBEAM:   cur = LoadCursorW(nullptr, IDC_IBEAM); break;
+                    case OVERGRID_CURSOR_SIZE_WE: cur = LoadCursorW(nullptr, IDC_SIZEWE); break;
+                    case OVERGRID_CURSOR_SIZE_NS: cur = LoadCursorW(nullptr, IDC_SIZENS); break;
+                    case OVERGRID_CURSOR_HIDDEN:  cur = nullptr; break;
+                    default: break;
+                }
+                SetCursor(cur);
+                handled = true;
+                return TRUE;
+            }
+            break;
         }
         case WM_TIMER: {
             if (wparam == kAutoHideTimerId) {
@@ -1487,29 +1675,45 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             }
             // Forward clicks inside an open plugin drawer tab
             if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
-                if (const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_); pt && pt->on_click_drawer) {
-                    std::string fault_pid = pt->plugin_id;
-                    int clicked = 0;
-                    DWORD exc_code = 0;
-                    bool ok = true;
-                    {
-                        crash_guard::PluginCallScope scope(fault_pid.c_str());
-                        ok = call_dock_click_seh(pt->on_click_drawer,
-                                                 mouse_dip_.x - plugin_drawer_rect_.x,
-                                                 mouse_dip_.y - plugin_drawer_rect_.y,
-                                                 plugin_drawer_rect_.w, plugin_drawer_rect_.h,
-                                                 pt->user_data, &clicked, &exc_code);
+                if (const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_)) {
+                    if (pt->on_key_event) {
+                        plugin_drawer_focused_ = true;
+                        SetForegroundWindow(hwnd_);
+                        SetFocus(hwnd_);
                     }
-                    if (!ok) {
-                        close_drawer();
-                        plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("клике во вкладке панели", exc_code));
+                    if (pt->on_pointer_event) {
+                        dispatch_plugin_tab_pointer(
+                            OVERGRID_POINTER_DOWN, OVERGRID_BTN_LEFT,
+                            mouse_dip_.x - plugin_drawer_rect_.x, mouse_dip_.y - plugin_drawer_rect_.y,
+                            dock_buttons_mask(wparam) | (1u << OVERGRID_BTN_LEFT));
                         return 0;
                     }
-                    if (clicked) {
-                        invalidate();
-                        return 0;
+                    if (pt->on_click_drawer) {
+                        std::string fault_pid = pt->plugin_id;
+                        int clicked = 0;
+                        DWORD exc_code = 0;
+                        bool ok = true;
+                        {
+                            crash_guard::PluginCallScope scope(fault_pid.c_str());
+                            ok = call_dock_click_seh(pt->on_click_drawer,
+                                                     mouse_dip_.x - plugin_drawer_rect_.x,
+                                                     mouse_dip_.y - plugin_drawer_rect_.y,
+                                                     plugin_drawer_rect_.w, plugin_drawer_rect_.h,
+                                                     pt->user_data, &clicked, &exc_code);
+                        }
+                        if (!ok) {
+                            close_drawer();
+                            plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("клике во вкладке панели", exc_code));
+                            return 0;
+                        }
+                        if (clicked) {
+                            invalidate();
+                            return 0;
+                        }
                     }
                 }
+            } else {
+                plugin_drawer_focused_ = false;
             }
             // Copy regions before invoking since click can trigger re-render
             auto regions = click_regions_;
@@ -1536,6 +1740,19 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
             }
             return 0;
         }
+        case WM_LBUTTONDBLCLK: {
+            mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
+                           static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+            if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                if (dispatch_plugin_tab_pointer(OVERGRID_POINTER_DOUBLE_CLICK, OVERGRID_BTN_LEFT,
+                                                mouse_dip_.x - plugin_drawer_rect_.x, mouse_dip_.y - plugin_drawer_rect_.y,
+                                                dock_buttons_mask(wparam) | (1u << OVERGRID_BTN_LEFT))) {
+                    handled = true;
+                    return 0;
+                }
+            }
+            break;
+        }
         case WM_LBUTTONUP:
         case WM_CAPTURECHANGED: {
             if (dragging_slider_) {
@@ -1545,9 +1762,38 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 if (GetCapture() == hwnd_) ReleaseCapture();
                 return 0;
             }
+            if (msg == WM_LBUTTONUP && active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
+                               static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+                if (dispatch_plugin_tab_pointer(OVERGRID_POINTER_UP, OVERGRID_BTN_LEFT,
+                                                mouse_dip_.x - plugin_drawer_rect_.x, mouse_dip_.y - plugin_drawer_rect_.y,
+                                                dock_buttons_mask(wparam))) {
+                    handled = true;
+                    return 0;
+                }
+            }
+            break;
+        }
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP: {
+            mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
+                           static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+            if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                OvergridPointerEventKind kind = (msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) ? OVERGRID_POINTER_DOWN : OVERGRID_POINTER_UP;
+                OvergridMouseButton btn = (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? OVERGRID_BTN_RIGHT : OVERGRID_BTN_MIDDLE;
+                if (dispatch_plugin_tab_pointer(kind, btn,
+                                                mouse_dip_.x - plugin_drawer_rect_.x, mouse_dip_.y - plugin_drawer_rect_.y,
+                                                dock_buttons_mask(wparam))) {
+                    handled = true;
+                    return 0;
+                }
+            }
             break;
         }
         case WM_KILLFOCUS: {
+            plugin_drawer_focused_ = false;
             if (search_focused_) {
                 search_focused_ = false;
                 invalidate();
@@ -1565,15 +1811,47 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 }
                 return 0;
             }
+            if (plugin_drawer_focused_ && active_tab_ == DockTab::PluginTab) {
+                if (dispatch_plugin_tab_key(OVERGRID_KEY_CHAR, 0, static_cast<uint32_t>(wparam), ((lparam & (1 << 30)) != 0))) {
+                    handled = true;
+                    return 0;
+                }
+            }
             break;
         }
-        case WM_MOUSEWHEEL: {
-            if (active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Main) {
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL: {
+            if (active_tab_ == DockTab::PluginTab && !plugin_drawer_rect_.empty()) {
+                POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                ScreenToClient(hwnd_, &pt);
+                float dx_dip = static_cast<float>(pt.x) / dpi_scale_;
+                float dy_dip = static_cast<float>(pt.y) / dpi_scale_;
+                if (plugin_drawer_rect_.contains(dx_dip, dy_dip)) {
+                    float steps = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / static_cast<float>(WHEEL_DELTA);
+                    if (dispatch_plugin_tab_wheel(dx_dip - plugin_drawer_rect_.x, dy_dip - plugin_drawer_rect_.y,
+                                                  msg == WM_MOUSEHWHEEL ? steps : 0.0f,
+                                                  msg == WM_MOUSEWHEEL ? steps : 0.0f)) {
+                        handled = true;
+                        return 0;
+                    }
+                }
+            }
+            if (msg == WM_MOUSEWHEEL && active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Main) {
                 handled = true;
                 int delta = GET_WHEEL_DELTA_WPARAM(wparam);
                 per_tile_scroll_ = std::max(0, per_tile_scroll_ + (delta > 0 ? -1 : 1));
                 invalidate();
                 return 0;
+            }
+            break;
+        }
+        case WM_KEYUP:
+        case WM_SYSKEYUP: {
+            if (plugin_drawer_focused_ && active_tab_ == DockTab::PluginTab) {
+                if (dispatch_plugin_tab_key(OVERGRID_KEY_UP, static_cast<uint32_t>(wparam), 0, false)) {
+                    handled = true;
+                    return 0;
+                }
             }
             break;
         }
@@ -1583,6 +1861,12 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
                 handled = true;
                 handle_hotkey_keydown(wparam);
                 return 0;
+            }
+            if (plugin_drawer_focused_ && active_tab_ == DockTab::PluginTab) {
+                if (dispatch_plugin_tab_key(OVERGRID_KEY_DOWN, static_cast<uint32_t>(wparam), 0, ((lparam & (1 << 30)) != 0))) {
+                    handled = true;
+                    return 0;
+                }
             }
             if (search_focused_ && active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Hotkeys) {
                 handled = true;

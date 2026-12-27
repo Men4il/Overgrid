@@ -8,6 +8,7 @@
 #include <dwrite_3.h>
 #include <dcomp.h>
 #include <wrl/client.h>
+#include <functional>
 #include <unordered_map>
 
 namespace overgrid {
@@ -30,6 +31,10 @@ public:
 
     bool initialize();
     bool handle_device_lost();
+    void set_device_lifecycle_callbacks(std::function<void()> on_lost, std::function<void()> on_restored) {
+        on_device_lost_ = std::move(on_lost);
+        on_device_restored_ = std::move(on_restored);
+    }
 
     ID3D11Device* d3d_device() const { return d3d_device_.Get(); }
     IDXGIDevice* dxgi_device() const { return dxgi_device_.Get(); }
@@ -83,6 +88,8 @@ private:
     } edge_shell_cache_;
 
     uint64_t device_gen_ = 1;
+    std::function<void()> on_device_lost_;
+    std::function<void()> on_device_restored_;
 };
 
 } // namespace overgrid

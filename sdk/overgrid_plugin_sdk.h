@@ -24,8 +24,127 @@ typedef enum OvergridHookKind {
     OVERGRID_HOOK_WINDOW_DOCKING = 3,
     OVERGRID_HOOK_WINDOW_POSITIONING = 4,
     OVERGRID_HOOK_BOARD_SWITCHING = 5,
-    OVERGRID_HOOK_DOCKBAR_VISIBILITY = 6
+    OVERGRID_HOOK_DOCKBAR_VISIBILITY = 6,
+    OVERGRID_HOOK_GPU_DEVICE_LOST = 7,
+    OVERGRID_HOOK_GPU_DEVICE_RESTORED = 8
 } OvergridHookKind;
+
+typedef enum OvergridPointerEventKind {
+    OVERGRID_POINTER_MOVE = 0,
+    OVERGRID_POINTER_DOWN = 1,
+    OVERGRID_POINTER_UP = 2,
+    OVERGRID_POINTER_DOUBLE_CLICK = 3,
+    OVERGRID_POINTER_LEAVE = 4,
+    OVERGRID_POINTER_CANCEL = 5
+} OvergridPointerEventKind;
+
+typedef enum OvergridMouseButton {
+    OVERGRID_BTN_NONE = 0,
+    OVERGRID_BTN_LEFT = 1,
+    OVERGRID_BTN_RIGHT = 2,
+    OVERGRID_BTN_MIDDLE = 3,
+    OVERGRID_BTN_X1 = 4,
+    OVERGRID_BTN_X2 = 5
+} OvergridMouseButton;
+
+typedef enum OvergridModifiers {
+    OVERGRID_MOD_NONE = 0,
+    OVERGRID_MOD_SHIFT = 1 << 0,
+    OVERGRID_MOD_CTRL = 1 << 1,
+    OVERGRID_MOD_ALT = 1 << 2,
+    OVERGRID_MOD_WIN = 1 << 3
+} OvergridModifiers;
+
+typedef struct OvergridPointerEvent {
+    OvergridPointerEventKind kind;
+    OvergridMouseButton button;
+    float local_x;
+    float local_y;
+    float width;
+    float height;
+    uint32_t modifiers;
+    uint32_t buttons_down;
+} OvergridPointerEvent;
+
+typedef enum OvergridKeyEventKind {
+    OVERGRID_KEY_DOWN = 0,
+    OVERGRID_KEY_UP = 1,
+    OVERGRID_KEY_CHAR = 2
+} OvergridKeyEventKind;
+
+typedef struct OvergridKeyEvent {
+    OvergridKeyEventKind kind;
+    uint32_t vk_code;
+    uint32_t codepoint;
+    uint32_t modifiers;
+    int is_repeat;
+} OvergridKeyEvent;
+
+typedef enum OvergridCursorKind {
+    OVERGRID_CURSOR_ARROW = 0,
+    OVERGRID_CURSOR_HAND = 1,
+    OVERGRID_CURSOR_IBEAM = 2,
+    OVERGRID_CURSOR_SIZE_WE = 3,
+    OVERGRID_CURSOR_SIZE_NS = 4,
+    OVERGRID_CURSOR_HIDDEN = 5
+} OvergridCursorKind;
+
+typedef enum OvergridTileVisibility {
+    OVERGRID_VIS_HIDDEN = 0,
+    OVERGRID_VIS_OPEN = 1,
+    OVERGRID_VIS_HUD = 2,
+    OVERGRID_VIS_PARKED_BOARD = 3
+} OvergridTileVisibility;
+
+typedef enum OvergridSurfaceKind {
+    OVERGRID_SURFACE_DCOMP_VISUAL = 0,
+    OVERGRID_SURFACE_DXGI_SWAPCHAIN = 1,
+    OVERGRID_SURFACE_CHILD_HWND = 2
+} OvergridSurfaceKind;
+
+typedef struct OvergridSurfaceDesc {
+    uint32_t struct_size;
+    OvergridSurfaceKind kind;
+    void* native_handle;
+    float local_x;
+    float local_y;
+    float local_w;
+    float local_h;
+    float corner_radius;
+    int z_below_widget_ui;
+    int pass_input_to_surface;
+} OvergridSurfaceDesc;
+
+typedef struct OvergridHostEnvV4 {
+    uint32_t struct_size;
+    int is_overlay_open;
+    OvergridDockEdge dock_edge;
+    float dpi_scale;
+    float safe_zone_right_dip;
+    float safe_zone_top_dip;
+    int monitor_left;
+    int monitor_top;
+    int monitor_width;
+    int monitor_height;
+} OvergridHostEnvV4;
+
+typedef struct OvergridGpuContextV4 {
+    uint32_t struct_size;
+    void* d3d11_device;
+    void* dcomp_device;
+    void* dwrite_factory;
+} OvergridGpuContextV4;
+
+typedef struct OvergridMenuItemV4 {
+    int id;
+    const char* label_utf8;
+    const char* icon_utf8;
+    int is_checked;
+    int is_disabled;
+    int is_separator;
+} OvergridMenuItemV4;
+
+typedef void (*OvergridMenuSelectFn)(int item_id, void* user_data);
 
 typedef struct OvergridTileSnapshot {
     const char* id;
@@ -120,6 +239,31 @@ typedef struct OvergridDrawApi {
                                        uint32_t argb_start, uint32_t argb_end, int horizontal);
     void (*draw_bgra_image)(void* ctx, uint64_t cache_key, const uint8_t* bgra, int img_w, int img_h,
                             float x, float y, float w, float h, float corner_radius, float opacity);
+
+    // v4 extensions (appended strictly at the end for 100% v3/v3.1 ABI compatibility)
+    uint32_t draw_api_version; // 4 for v4
+
+    void (*push_clip_rounded_rect)(void* ctx, float x, float y, float w, float h, float radius);
+    void (*pop_clip)(void* ctx);
+
+    void (*draw_bgra_image_rect)(void* ctx, uint64_t cache_key, const uint8_t* bgra,
+                                 int img_w, int img_h,
+                                 float src_x, float src_y, float src_w, float src_h,
+                                 float dst_x, float dst_y, float dst_w, float dst_h,
+                                 float corner_radius, float opacity);
+
+    void (*measure_text)(void* ctx, const char* utf8_text, float font_size,
+                         int bold, int monospace, float max_width,
+                         float* out_width, float* out_height);
+
+    // flags: bit0 = wrap, bit1 = ellipsis, bit2 = tabular_numerals
+    void (*draw_text_ex)(void* ctx, const char* utf8_text,
+                         float x, float y, float w, float h,
+                         float font_size, int bold, int monospace,
+                         int align_h, int align_v,
+                         int max_lines, uint32_t flags, uint32_t argb);
+
+    void (*set_cursor)(void* ctx, OvergridCursorKind cursor);
 } OvergridDrawApi;
 
 typedef void (*OvergridDockIconRenderFn)(
@@ -194,6 +338,52 @@ typedef struct OvergridTileActionDesc {
     void* user_data;
 } OvergridTileActionDesc;
 
+typedef int (*OvergridWidgetPointerFn)(const char* tile_id, const OvergridPointerEvent* ev, void* user_data);
+typedef int (*OvergridWidgetWheelFn)(const char* tile_id, float local_x, float local_y,
+                                     float delta_x, float delta_y, uint32_t modifiers, void* user_data);
+typedef int (*OvergridWidgetKeyFn)(const char* tile_id, const OvergridKeyEvent* ev, void* user_data);
+typedef void (*OvergridWidgetFocusFn)(const char* tile_id, int has_focus, void* user_data);
+typedef void (*OvergridWidgetTileCreatedFn)(const char* tile_id, const OvergridTileSnapshot* snap, void* user_data);
+typedef void (*OvergridWidgetTileDestroyedFn)(const char* tile_id, void* user_data);
+typedef void (*OvergridWidgetVisChangedFn)(const char* tile_id, OvergridTileVisibility vis,
+                                           int hud_opacity, int is_click_through, void* user_data);
+
+typedef struct OvergridWidgetDescV4 {
+    uint32_t struct_size; // sizeof(OvergridWidgetDescV4)
+    OvergridWidgetDesc base;
+
+    OvergridWidgetPointerFn       on_pointer_event;
+    OvergridWidgetWheelFn         on_wheel;
+    OvergridWidgetKeyFn           on_key_event;
+    OvergridWidgetFocusFn         on_focus_changed;
+    OvergridWidgetTileCreatedFn   on_tile_created;
+    OvergridWidgetTileDestroyedFn on_tile_destroyed;
+    OvergridWidgetVisChangedFn    on_tile_visibility_changed;
+} OvergridWidgetDescV4;
+
+typedef int (*OvergridDockPointerFn)(const OvergridPointerEvent* ev, void* user_data);
+typedef int (*OvergridDockWheelFn)(float local_x, float local_y, float delta_x, float delta_y,
+                                   uint32_t modifiers, void* user_data);
+typedef int (*OvergridDockKeyFn)(const OvergridKeyEvent* ev, void* user_data);
+
+typedef struct OvergridDockTabDescV4 {
+    uint32_t struct_size; // sizeof(OvergridDockTabDescV4)
+    OvergridDockTabDesc base;
+
+    OvergridDockPointerFn on_pointer_event;
+    OvergridDockWheelFn   on_wheel;
+    OvergridDockKeyFn     on_key_event;
+} OvergridDockTabDescV4;
+
+typedef struct OvergridHotkeyDescV4 {
+    const char* id;
+    const char* label_utf8;
+    uint32_t default_modifiers; // OvergridModifiers
+    uint32_t default_vk;        // Win32 Virtual-Key
+    OvergridSimpleActionFn on_trigger;
+    void* user_data;
+} OvergridHotkeyDescV4;
+
 typedef struct OvergridHostApi {
     int abi_version;
     void* host_handle;
@@ -218,6 +408,45 @@ typedef struct OvergridHostApi {
     // v3.1 host extensions (appended for ABI compatibility)
     void (*resize_tile)(void* host, const char* tile_id, double width_dip, double height_dip);
     void (*register_dock_tab)(void* host, const char* plugin_id, const OvergridDockTabDesc* desc);
+
+    // v4 host extensions (abi_version == OVERGRID_PLUGIN_ABI_VERSION_V4)
+    void (*register_widget_v4)(void* host, const char* plugin_id, const OvergridWidgetDescV4* desc);
+    void (*register_dock_tab_v4)(void* host, const char* plugin_id, const OvergridDockTabDescV4* desc);
+
+    // Embedded GPU / Child HWND surfaces
+    uint64_t (*attach_tile_surface)(void* host, const char* plugin_id, const char* tile_id,
+                                    const OvergridSurfaceDesc* desc);
+    void (*update_tile_surface_rect)(void* host, uint64_t surface_id,
+                                     float local_x, float local_y, float local_w, float local_h,
+                                     float corner_radius, int visible);
+    void (*detach_tile_surface)(void* host, uint64_t surface_id);
+
+    // Input capture & focus
+    void (*set_pointer_capture)(void* host, const char* tile_id, int capture);
+    void (*request_widget_focus)(void* host, const char* tile_id, int focus);
+
+    // Targeted redraw, fullscreen & queries
+    void (*invalidate_tile)(void* host, const char* tile_id);
+    void (*set_tile_fullscreen)(void* host, const char* tile_id, int fullscreen);
+    int  (*get_host_env)(void* host, OvergridHostEnvV4* out_env);
+    int  (*get_tile_snapshot)(void* host, const char* tile_id, OvergridTileSnapshot* out_snap);
+
+    // Per-tile persistent state (JSON in host config.json)
+    size_t (*get_tile_state_json)(void* host, const char* plugin_id, const char* tile_id,
+                                  char* out_buf, size_t buf_size);
+    void   (*set_tile_state_json)(void* host, const char* plugin_id, const char* tile_id,
+                                  const char* json_utf8);
+
+    // GPU cache & shared device
+    void (*evict_cached_image)(void* host, uint64_t cache_key);
+    int  (*get_shared_gpu_context)(void* host, OvergridGpuContextV4* out_gpu);
+
+    // Native themed context menu & global hotkeys
+    void (*show_context_menu)(void* host, const char* plugin_id,
+                              const char* tile_id, float local_x, float local_y,
+                              const OvergridMenuItemV4* items, int count,
+                              OvergridMenuSelectFn on_select, void* user_data);
+    int  (*register_hotkey)(void* host, const char* plugin_id, const OvergridHotkeyDescV4* desc);
 } OvergridHostApi;
 
 // Exported entry points implemented by native plugins:

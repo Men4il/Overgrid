@@ -102,12 +102,41 @@ void DCompWindow::set_click_through(bool click_through) {
     }
 }
 
+void DCompWindow::set_root_opacity(float opacity) {
+    opacity = std::clamp(opacity, 0.0f, 1.0f);
+    if (std::fabs(opacity - root_opacity_) < 0.002f) return;
+    root_opacity_ = opacity;
+    apply_root_opacity();
+}
+
+void DCompWindow::apply_root_opacity() {
+    if (!dcomp_root_visual_ || !gpu_.dcomp_device()) return;
+    if (root_opacity_ >= 0.999f) {
+        if (root_effect_group_) {
+            dcomp_root_visual_->SetEffect(nullptr);
+            root_effect_group_.Reset();
+            gpu_.commit_dcomp();
+        }
+        return;
+    }
+    if (!root_effect_group_) {
+        if (FAILED(gpu_.dcomp_device()->CreateEffectGroup(&root_effect_group_))) return;
+        dcomp_root_visual_->SetEffect(root_effect_group_.Get());
+    }
+    root_effect_group_->SetOpacity(root_opacity_);
+    gpu_.commit_dcomp();
+}
+
 void DCompWindow::release_gpu_resources() {
     if (d2d_dc_) d2d_dc_->SetTarget(nullptr);
     solid_brush_.Reset();
     target_bitmap_.Reset();
     d2d_dc_.Reset();
+    root_effect_group_.Reset();
+    surface_over_layer_.Reset();
     dcomp_visual_.Reset();
+    surface_under_layer_.Reset();
+    dcomp_root_visual_.Reset();
     dcomp_target_.Reset();
     swapchain_.Reset();
     bound_device_gen_ = 0;
@@ -166,15 +195,23 @@ bool DCompWindow::ensure_gpu_resources() {
         release_gpu_resources();
         return false;
     }
-    if (FAILED(gpu_.dcomp_device()->CreateVisual(&dcomp_visual_))) {
+    if (FAILED(gpu_.dcomp_device()->CreateVisual(&dcomp_root_visual_)) ||
+        FAILED(gpu_.dcomp_device()->CreateVisual(&surface_under_layer_)) ||
+        FAILED(gpu_.dcomp_device()->CreateVisual(&dcomp_visual_)) ||
+        FAILED(gpu_.dcomp_device()->CreateVisual(&surface_over_layer_))) {
         release_gpu_resources();
         return false;
     }
     dcomp_visual_->SetContent(swapchain_.Get());
-    dcomp_target_->SetRoot(dcomp_visual_.Get());
+    dcomp_root_visual_->AddVisual(surface_under_layer_.Get(), FALSE, nullptr);
+    dcomp_root_visual_->AddVisual(dcomp_visual_.Get(), TRUE, surface_under_layer_.Get());
+    dcomp_root_visual_->AddVisual(surface_over_layer_.Get(), TRUE, dcomp_visual_.Get());
+    dcomp_target_->SetRoot(dcomp_root_visual_.Get());
+    apply_root_opacity();
     gpu_.dcomp_device()->Commit();
 
     bound_device_gen_ = gpu_.device_generation();
+    on_dcomp_tree_recreated();
     dirty_ = true;
     return true;
 }

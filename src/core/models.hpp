@@ -61,6 +61,7 @@ struct TileItem {
 
     std::string plugin_widget_type_id;
     std::map<std::string, std::string> plugin_widget_state;
+    std::map<std::string, std::string> plugin_state; // plugin_id -> JSON string (SDK v4)
 
     std::string last_process_name;
     std::string last_window_title_hint;

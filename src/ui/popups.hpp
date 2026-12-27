@@ -247,4 +247,46 @@ private:
     std::function<void(std::optional<std::string>)> on_done_;
 };
 
+/// Native themed context menu popup for SDK v4 plugins (lazy swapchain, theme-styled, auto-closing).
+class ContextMenuPopup final : public DCompWindow {
+public:
+    ContextMenuPopup(GpuContext& gpu, const ThemePalette& theme);
+
+    bool create(HINSTANCE hinst);
+    void open(const MonitorInfo& mon, POINT screen_px, std::string plugin_id,
+              std::vector<PluginMenuItem> items,
+              std::function<void(int item_id)> on_select,
+              std::function<void()> on_closed);
+    void close_menu();
+    void close_for_plugin(const std::string& plugin_id);
+    bool contains_screen_point(int sx, int sy) const;
+    bool tick(double now_sec);
+    bool is_animating() const { return anim_active_; }
+    const std::string& owner_plugin_id() const { return owner_plugin_id_; }
+
+protected:
+    void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
+    LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) override;
+
+private:
+    struct ItemHit {
+        RectF rect;
+        int item_id = 0;
+        bool disabled = false;
+    };
+
+    const ThemePalette& theme_;
+    std::string owner_plugin_id_;
+    std::vector<PluginMenuItem> items_;
+    std::vector<ItemHit> hits_;
+    PointF mouse_dip_{ -10000.0f, -10000.0f };
+    int hovered_index_ = -1;
+    bool tracking_mouse_ = false;
+    bool anim_active_ = false;
+    double anim_start_ = 0.0;
+    float anim_t_ = 1.0f;
+    std::function<void(int item_id)> on_select_;
+    std::function<void()> on_closed_;
+};
+
 } // namespace overgrid

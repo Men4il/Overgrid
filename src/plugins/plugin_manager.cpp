@@ -6,6 +6,7 @@
 #include "core/version.hpp"
 #include "core/zip_util.hpp"
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -133,6 +134,70 @@ void call_plugin_shutdown_seh(OvergridPluginShutdownFn fn) {
     __try {
         fn();
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+bool call_tile_created_seh(OvergridWidgetTileCreatedFn fn, const char* tile_id, const OvergridTileSnapshot* snap,
+                           void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(tile_id, snap, ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+bool call_tile_destroyed_seh(OvergridWidgetTileDestroyedFn fn, const char* tile_id,
+                             void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(tile_id, ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+bool call_tile_vis_seh(OvergridWidgetVisChangedFn fn, const char* tile_id, OvergridTileVisibility vis,
+                       int hud_opacity, int is_click_through, void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(tile_id, vis, hud_opacity, is_click_through, ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+bool call_menu_select_seh(OvergridMenuSelectFn fn, int item_id, void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(item_id, ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+bool call_hotkey_trigger_seh(OvergridSimpleActionFn fn, void* ud, DWORD* exc_code_out) {
+    __try {
+        fn(ud);
+        return true;
+    } __except (
+        exc_code_out ? (*exc_code_out = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) : EXCEPTION_EXECUTE_HANDLER
+    ) {
+        return false;
+    }
+}
+
+std::string format_runtime_seh_msg(const char* what, DWORD code) {
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "Сбой в %s (0x%08lX)", what, static_cast<unsigned long>(code));
+    return buf;
 }
 
 bool parse_manifest(const fs::path& path, PluginManifest& m) {
@@ -527,6 +592,25 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
         api.resize_tile = &PluginManager::api_resize_tile;
         api.register_dock_tab = &PluginManager::api_register_dock_tab;
 
+        // SDK v4 extensions
+        api.register_widget_v4 = &PluginManager::api_register_widget_v4;
+        api.register_dock_tab_v4 = &PluginManager::api_register_dock_tab_v4;
+        api.attach_tile_surface = &PluginManager::api_attach_tile_surface;
+        api.update_tile_surface_rect = &PluginManager::api_update_tile_surface_rect;
+        api.detach_tile_surface = &PluginManager::api_detach_tile_surface;
+        api.set_pointer_capture = &PluginManager::api_set_pointer_capture;
+        api.request_widget_focus = &PluginManager::api_request_widget_focus;
+        api.invalidate_tile = &PluginManager::api_invalidate_tile;
+        api.set_tile_fullscreen = &PluginManager::api_set_tile_fullscreen;
+        api.get_host_env = &PluginManager::api_get_host_env;
+        api.get_tile_snapshot = &PluginManager::api_get_tile_snapshot;
+        api.get_tile_state_json = &PluginManager::api_get_tile_state_json;
+        api.set_tile_state_json = &PluginManager::api_set_tile_state_json;
+        api.evict_cached_image = &PluginManager::api_evict_cached_image;
+        api.get_shared_gpu_context = &PluginManager::api_get_shared_gpu_context;
+        api.show_context_menu = &PluginManager::api_show_context_menu;
+        api.register_hotkey = &PluginManager::api_register_hotkey;
+
         PluginInitSehInfo seh_info{};
         int rc = 0;
         {
@@ -566,12 +650,14 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
 
     target->status = PluginStatus::Active;
     target->error_message.clear();
+    if (cb_.on_plugin_enabled) cb_.on_plugin_enabled(plugin_id);
     if (cb_.on_state_changed) cb_.on_state_changed();
     if (cb_.on_ui_refresh) cb_.on_ui_refresh();
     return true;
 }
 
 void PluginManager::cleanup_plugin_registrations(const std::string& plugin_id) {
+    if (cb_.on_plugin_unloading) cb_.on_plugin_unloading(plugin_id);
     hooks_.remove_plugin(plugin_id);
     theme_.remove_plugin(plugin_id);
     std::erase_if(widgets_, [&](const auto& w) { return w.plugin_id == plugin_id; });
@@ -1073,6 +1159,260 @@ void PluginManager::api_register_dock_tab(void* host, const char* pid, const Ove
     tab.on_click_drawer = desc->on_click_drawer;
     tab.user_data = desc->user_data;
     self->dock_tabs_.push_back(std::move(tab));
+}
+
+// --- SDK v4 Lifecycle Dispatchers ---
+void PluginManager::notify_tile_created(const std::string& widget_type_id, const std::string& tile_id,
+                                        const OvergridTileSnapshot& snap) {
+    const auto* w = find_widget(widget_type_id);
+    if (!w || !w->on_tile_created) return;
+    std::string pid = w->plugin_id;
+    auto fn = w->on_tile_created;
+    void* ud = w->user_data;
+    DWORD exc_code = 0;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(pid.c_str());
+        ok = call_tile_created_seh(fn, tile_id.c_str(), &snap, ud, &exc_code);
+    }
+    if (!ok) {
+        report_runtime_fault(pid, format_runtime_seh_msg("on_tile_created", exc_code));
+    }
+}
+
+void PluginManager::notify_tile_destroyed(const std::string& widget_type_id, const std::string& tile_id) {
+    const auto* w = find_widget(widget_type_id);
+    if (!w || !w->on_tile_destroyed) return;
+    std::string pid = w->plugin_id;
+    auto fn = w->on_tile_destroyed;
+    void* ud = w->user_data;
+    DWORD exc_code = 0;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(pid.c_str());
+        ok = call_tile_destroyed_seh(fn, tile_id.c_str(), ud, &exc_code);
+    }
+    if (!ok) {
+        report_runtime_fault(pid, format_runtime_seh_msg("on_tile_destroyed", exc_code));
+    }
+}
+
+void PluginManager::notify_tile_visibility_changed(const std::string& widget_type_id, const std::string& tile_id,
+                                                   OvergridTileVisibility vis, int hud_opacity, int is_click_through) {
+    const auto* w = find_widget(widget_type_id);
+    if (!w || !w->on_tile_visibility_changed) return;
+    std::string pid = w->plugin_id;
+    auto fn = w->on_tile_visibility_changed;
+    void* ud = w->user_data;
+    DWORD exc_code = 0;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(pid.c_str());
+        ok = call_tile_vis_seh(fn, tile_id.c_str(), vis, hud_opacity, is_click_through, ud, &exc_code);
+    }
+    if (!ok) {
+        report_runtime_fault(pid, format_runtime_seh_msg("on_tile_visibility_changed", exc_code));
+    }
+}
+
+void PluginManager::invoke_menu_select_safe(const std::string& plugin_id, OvergridMenuSelectFn fn,
+                                            int item_id, void* user_data) {
+    if (!fn) return;
+    DWORD exc_code = 0;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(plugin_id.c_str());
+        ok = call_menu_select_seh(fn, item_id, user_data, &exc_code);
+    }
+    if (!ok) {
+        report_runtime_fault(plugin_id, format_runtime_seh_msg("контекстном меню плагина", exc_code));
+    }
+}
+
+void PluginManager::invoke_hotkey_safe(const std::string& plugin_id, OvergridSimpleActionFn fn, void* user_data) {
+    if (!fn) return;
+    DWORD exc_code = 0;
+    bool ok = true;
+    {
+        crash_guard::PluginCallScope scope(plugin_id.c_str());
+        ok = call_hotkey_trigger_seh(fn, user_data, &exc_code);
+    }
+    if (!ok) {
+        report_runtime_fault(plugin_id, format_runtime_seh_msg("горячей клавише плагина", exc_code));
+    }
+}
+
+// --- SDK v4 C ABI Trampolines ---
+void PluginManager::api_register_widget_v4(void* host, const char* pid, const OvergridWidgetDescV4* desc) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !desc) return;
+    if (desc->struct_size < offsetof(OvergridWidgetDescV4, base) + sizeof(OvergridWidgetDesc)) return;
+    if (!desc->base.type_id) return;
+
+    RegisteredPluginWidget w;
+    w.plugin_id = pid;
+    w.full_type_id = std::string(pid) + ":" + desc->base.type_id;
+    w.display_name = desc->base.display_name ? desc->base.display_name : desc->base.type_id;
+    w.icon_utf8 = desc->base.icon_utf8 ? desc->base.icon_utf8 : "🧩";
+    w.default_width = desc->base.default_width > 60 ? desc->base.default_width : 280.0;
+    w.default_height = desc->base.default_height > 60 ? desc->base.default_height : 180.0;
+    w.refresh_interval_ms = desc->base.refresh_interval_ms;
+    w.on_render = desc->base.on_render;
+    w.on_click = desc->base.on_click;
+    w.user_data = desc->base.user_data;
+
+    if (desc->struct_size >= offsetof(OvergridWidgetDescV4, on_pointer_event) + sizeof(desc->on_pointer_event))
+        w.on_pointer_event = desc->on_pointer_event;
+    if (desc->struct_size >= offsetof(OvergridWidgetDescV4, on_wheel) + sizeof(desc->on_wheel))
+        w.on_wheel = desc->on_wheel;
+    if (desc->struct_size >= offsetof(OvergridWidgetDescV4, on_key_event) + sizeof(desc->on_key_event))
+        w.on_key_event = desc->on_key_event;
+    if (desc->struct_size >= offsetof(OvergridWidgetDescV4, on_focus_changed) + sizeof(desc->on_focus_changed))
+        w.on_focus_changed = desc->on_focus_changed;
+    if (desc->struct_size >= offsetof(OvergridWidgetDescV4, on_tile_created) + sizeof(desc->on_tile_created))
+        w.on_tile_created = desc->on_tile_created;
+    if (desc->struct_size >= offsetof(OvergridWidgetDescV4, on_tile_destroyed) + sizeof(desc->on_tile_destroyed))
+        w.on_tile_destroyed = desc->on_tile_destroyed;
+    if (desc->struct_size >= offsetof(OvergridWidgetDescV4, on_tile_visibility_changed) + sizeof(desc->on_tile_visibility_changed))
+        w.on_tile_visibility_changed = desc->on_tile_visibility_changed;
+
+    self->widgets_.push_back(std::move(w));
+}
+
+void PluginManager::api_register_dock_tab_v4(void* host, const char* pid, const OvergridDockTabDescV4* desc) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !desc) return;
+    if (desc->struct_size < offsetof(OvergridDockTabDescV4, base) + sizeof(OvergridDockTabDesc)) return;
+    if (!desc->base.id || !desc->base.on_render_drawer) return;
+
+    RegisteredDockTab tab;
+    tab.plugin_id = pid;
+    tab.full_id = std::string(pid) + ":" + desc->base.id;
+    tab.tooltip = desc->base.tooltip_utf8 ? desc->base.tooltip_utf8 : desc->base.id;
+    tab.drawer_width = std::clamp(desc->base.drawer_width > 100.0f ? desc->base.drawer_width : 580.0f, 320.0f, 820.0f);
+    tab.drawer_height = std::clamp(desc->base.drawer_height > 80.0f ? desc->base.drawer_height : 220.0f, 120.0f, 540.0f);
+    tab.on_render_icon = desc->base.on_render_icon;
+    tab.on_render_drawer = desc->base.on_render_drawer;
+    tab.on_click_drawer = desc->base.on_click_drawer;
+    tab.user_data = desc->base.user_data;
+
+    if (desc->struct_size >= offsetof(OvergridDockTabDescV4, on_pointer_event) + sizeof(desc->on_pointer_event))
+        tab.on_pointer_event = desc->on_pointer_event;
+    if (desc->struct_size >= offsetof(OvergridDockTabDescV4, on_wheel) + sizeof(desc->on_wheel))
+        tab.on_wheel = desc->on_wheel;
+    if (desc->struct_size >= offsetof(OvergridDockTabDescV4, on_key_event) + sizeof(desc->on_key_event))
+        tab.on_key_event = desc->on_key_event;
+
+    self->dock_tabs_.push_back(std::move(tab));
+}
+
+uint64_t PluginManager::api_attach_tile_surface(void* host, const char* pid, const char* tile_id, const OvergridSurfaceDesc* desc) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !tile_id || !desc || !self->cb_.on_attach_tile_surface) return 0;
+    if (desc->struct_size < sizeof(OvergridSurfaceDesc)) return 0;
+    return self->cb_.on_attach_tile_surface(pid, tile_id, *desc);
+}
+
+void PluginManager::api_update_tile_surface_rect(void* host, uint64_t surface_id, float lx, float ly, float lw, float lh, float r, int visible) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || surface_id == 0 || !self->cb_.on_update_tile_surface_rect) return;
+    self->cb_.on_update_tile_surface_rect(surface_id, lx, ly, lw, lh, r, visible != 0);
+}
+
+void PluginManager::api_detach_tile_surface(void* host, uint64_t surface_id) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || surface_id == 0 || !self->cb_.on_detach_tile_surface) return;
+    self->cb_.on_detach_tile_surface(surface_id);
+}
+
+void PluginManager::api_set_pointer_capture(void* host, const char* tile_id, int capture) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !tile_id || !self->cb_.on_set_pointer_capture) return;
+    self->cb_.on_set_pointer_capture(tile_id, capture != 0);
+}
+
+void PluginManager::api_request_widget_focus(void* host, const char* tile_id, int focus) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !tile_id || !self->cb_.on_request_widget_focus) return;
+    self->cb_.on_request_widget_focus(tile_id, focus != 0);
+}
+
+void PluginManager::api_invalidate_tile(void* host, const char* tile_id) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !tile_id || !self->cb_.on_invalidate_tile) return;
+    self->cb_.on_invalidate_tile(tile_id);
+}
+
+void PluginManager::api_set_tile_fullscreen(void* host, const char* tile_id, int fullscreen) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !tile_id || !self->cb_.on_set_tile_fullscreen) return;
+    self->cb_.on_set_tile_fullscreen(tile_id, fullscreen != 0);
+}
+
+int PluginManager::api_get_host_env(void* host, OvergridHostEnvV4* out_env) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !out_env || !self->cb_.on_get_host_env) return 0;
+    if (out_env->struct_size != 0 && out_env->struct_size < sizeof(OvergridHostEnvV4)) return 0;
+    out_env->struct_size = sizeof(OvergridHostEnvV4);
+    return self->cb_.on_get_host_env(*out_env) ? 1 : 0;
+}
+
+int PluginManager::api_get_tile_snapshot(void* host, const char* tile_id, OvergridTileSnapshot* out_snap) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !tile_id || !out_snap || !self->cb_.on_get_tile_snapshot) return 0;
+    return self->cb_.on_get_tile_snapshot(tile_id, *out_snap) ? 1 : 0;
+}
+
+size_t PluginManager::api_get_tile_state_json(void* host, const char* pid, const char* tile_id, char* out_buf, size_t buf_size) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !tile_id || !self->cb_.on_get_tile_state_json) return 0;
+    return self->cb_.on_get_tile_state_json(pid, tile_id, out_buf, buf_size);
+}
+
+void PluginManager::api_set_tile_state_json(void* host, const char* pid, const char* tile_id, const char* json_utf8) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !tile_id || !self->cb_.on_set_tile_state_json) return;
+    self->cb_.on_set_tile_state_json(pid, tile_id, json_utf8 ? json_utf8 : "");
+}
+
+void PluginManager::api_evict_cached_image(void* host, uint64_t cache_key) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || cache_key == 0 || !self->cb_.on_evict_cached_image) return;
+    self->cb_.on_evict_cached_image(cache_key);
+}
+
+int PluginManager::api_get_shared_gpu_context(void* host, OvergridGpuContextV4* out_gpu) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !out_gpu || !self->cb_.on_get_shared_gpu_context) return 0;
+    if (out_gpu->struct_size != 0 && out_gpu->struct_size < sizeof(OvergridGpuContextV4)) return 0;
+    out_gpu->struct_size = sizeof(OvergridGpuContextV4);
+    return self->cb_.on_get_shared_gpu_context(*out_gpu) ? 1 : 0;
+}
+
+void PluginManager::api_show_context_menu(void* host, const char* pid, const char* tile_id, float lx, float ly,
+                                          const OvergridMenuItemV4* items, int count,
+                                          OvergridMenuSelectFn on_select, void* user_data) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !items || count <= 0 || !self->cb_.on_show_context_menu) return;
+    std::vector<PluginMenuItem> copy;
+    copy.reserve(static_cast<size_t>(std::min(count, 64)));
+    for (int i = 0; i < count && i < 64; ++i) {
+        PluginMenuItem m;
+        m.id = items[i].id;
+        m.label = items[i].label_utf8 ? items[i].label_utf8 : "";
+        m.icon = items[i].icon_utf8 ? items[i].icon_utf8 : "";
+        m.is_checked = items[i].is_checked != 0;
+        m.is_disabled = items[i].is_disabled != 0;
+        m.is_separator = items[i].is_separator != 0;
+        copy.push_back(std::move(m));
+    }
+    self->cb_.on_show_context_menu(pid, tile_id ? tile_id : "", lx, ly, std::move(copy), on_select, user_data);
+}
+
+int PluginManager::api_register_hotkey(void* host, const char* pid, const OvergridHotkeyDescV4* desc) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !desc || !desc->id || !desc->on_trigger || !self->cb_.on_register_hotkey) return 0;
+    return self->cb_.on_register_hotkey(pid, *desc) ? 1 : 0;
 }
 
 } // namespace overgrid

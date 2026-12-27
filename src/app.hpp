@@ -46,6 +46,7 @@ public:
 private:
     static constexpr int kHotkeyToggle = 0x9001;
     static constexpr int kHotkeyCapture = 0x9002;
+    static constexpr int kPluginHotkeyBase = 0x9100;
     static constexpr UINT_PTR kAnimTimerId = 9001;
     static constexpr UINT_PTR kSafetyAliveTimerId = 9002;
     static constexpr UINT_PTR kWidgetTickTimerId = 9003;
@@ -61,6 +62,18 @@ private:
     void show_tray_menu();
     void register_hotkeys();
     void unregister_hotkeys();
+    bool register_plugin_hotkey(const std::string& plugin_id, const OvergridHotkeyDescV4& desc);
+    void unregister_plugin_hotkeys(const std::string& plugin_id);
+    void unregister_all_plugin_hotkeys();
+
+    // SDK v4 lifecycle, visibility, focus & cleanup helpers
+    void notify_plugin_tiles_on_enable(const std::string& plugin_id);
+    void cleanup_plugin_runtime_resources(const std::string& plugin_id);
+    void sync_plugin_tile_visibility();
+    void clear_widget_focus();
+    TileItem* find_tile_any_board(const std::string& tile_id, BoardConfig** out_board = nullptr);
+    const TileItem* find_tile_any_board(const std::string& tile_id, const BoardConfig** out_board = nullptr) const;
+    void set_tile_fullscreen(const std::string& tile_id, bool fullscreen);
 
     void set_overlay_open(bool open, bool immediate = false);
     void toggle_overlay();
@@ -173,6 +186,31 @@ private:
     std::unique_ptr<TilePickerPopup> picker_;
     std::unique_ptr<PluginManagerPopup> plugin_mgr_ui_;
     std::unique_ptr<BoardNamePopup> board_name_ui_;
+    std::unique_ptr<ContextMenuPopup> context_menu_;
+
+    // SDK v4 runtime state (surfaces, fullscreen, visibility diff cache, plugin hotkeys)
+    struct TileVisCache {
+        OvergridTileVisibility vis = OVERGRID_VIS_HIDDEN;
+        int hud_opacity = 0;
+        int is_click_through = 1;
+        bool operator==(const TileVisCache&) const = default;
+    };
+    struct PluginHotkeyEntry {
+        int win_id = 0;
+        std::string plugin_id;
+        std::string id;
+        std::string label;
+        uint32_t win_mods = 0;
+        uint32_t vk = 0;
+        OvergridSimpleActionFn on_trigger = nullptr;
+        void* user_data = nullptr;
+    };
+    uint64_t next_surface_id_ = 1;
+    std::unordered_map<uint64_t, std::string> surface_to_tile_;
+    std::optional<std::string> fullscreen_tile_id_;
+    std::unordered_map<std::string, TileVisCache> last_tile_vis_;
+    std::vector<PluginHotkeyEntry> plugin_hotkeys_;
+    int next_plugin_hotkey_id_ = kPluginHotkeyBase;
 
     // Space+Drag state
     std::string drag_tile_id_;

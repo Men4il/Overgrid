@@ -52,6 +52,12 @@ bool GpuContext::initialize() {
         if (FAILED(hr)) return false;
     }
 
+    // Enable thread-safe D3D11 device access so SDK v4 GPU plugins can safely share ID3D11Device
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(d3d_device_.As(&mt)) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+    }
+
     if (FAILED(d3d_device_.As(&dxgi_device_))) return false;
 
     ComPtr<IDXGIAdapter> adapter;
@@ -82,7 +88,14 @@ bool GpuContext::initialize() {
 }
 
 bool GpuContext::handle_device_lost() {
-    return initialize();
+    if (on_device_lost_) {
+        on_device_lost_();
+    }
+    bool ok = initialize();
+    if (ok && on_device_restored_) {
+        on_device_restored_();
+    }
+    return ok;
 }
 
 IDWriteTextFormat* GpuContext::text_format(float size_dip, FontStyleKey style,

@@ -44,7 +44,7 @@ private:
     static bool invoke_seh_safe(OvergridHookFn fn, void* ctx, void* user_data);
     void sort_bucket(size_t idx);
 
-    std::vector<std::vector<Entry>> hooks_{ 7 };
+    std::vector<std::vector<Entry>> hooks_{ 9 };
     std::function<void(const std::string&, const std::string&)> on_fault_;
 };
 
