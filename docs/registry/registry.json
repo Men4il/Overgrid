@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Overgrid Official Open Registry",
-  "updatedAt": "2026-12-27T01:34:28Z",
+  "updatedAt": "2026-12-28T19:20:53Z",
   "submitEndpoint": "https://overgrid-plugin-submit.men4ilchannel.workers.dev/api/submit",
   "revokedIds": [],
   "plugins": [
@@ -52,6 +52,28 @@
       "sha256": "e8568d247ebc596b1902c0ed3af9523f47f4b27a6300959ad8430ac4560e3be7",
       "sizeBytes": 793,
       "updatedAt": "2026-12-27"
+    },
+    {
+      "id": "overgrid.discord",
+      "name": "Discord Voice & Stream",
+      "version": "1.0.0",
+      "apiVersion": "4.0",
+      "minHostVersion": "3.0.0",
+      "author": "DiscordOverlay",
+      "description": "Сверхлёгкий нативный C++23/DirectComposition виджет Discord для Overgrid: микрофон, звук, стрим экрана/приложений, громкость WASAPI и каждого участника, пинг, каналы и GPU бабл-окна.",
+      "kind": "logic",
+      "category": "utilities",
+      "tags": [],
+      "permissions": [
+        "native-dll"
+      ],
+      "trustLevel": "community",
+      "repository": "https://github.com/Men4il/overgrid-discord-plugin",
+      "downloadUrl": "https://github.com/Men4il/overgrid-discord-plugin/releases/download/v1.0.0/overgrid-discord-1.0.0.goplugin",
+      "sha256": "7682780368eca80e835e01b9ce09241a0f19f5da5b7bdd26f7dce2b4e6f87371",
+      "sizeBytes": 381932,
+      "updatedAt": "2026-12-28",
+      "releaseTag": "v1.0.0"
     },
     {
       "id": "ytmusic.player",
