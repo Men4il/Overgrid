@@ -3164,7 +3164,7 @@ int AppController::run_message_loop() {
                 } else if (msg.wParam == kPostSubmitRefreshTimerId) {
                     KillTimer(overlay_->hwnd(), kPostSubmitRefreshTimerId);
                     if (plugin_store_) {
-                        plugin_store_->refresh_catalog_async(cfg_.plugins.registry_urls, false);
+                        plugin_store_->refresh_catalog_async(cfg_.plugins.registry_urls, true);
                     }
                 }
             }

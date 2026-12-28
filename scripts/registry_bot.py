@@ -204,8 +204,8 @@ def inspect_goplugin_archive(archive_bytes: bytes) -> dict[str, Any]:
 
         api_ver = str(manifest.get("apiVersion", "4.0")).strip()
         av = parse_semver(api_ver)
-        if av is None or av[0] < 3 or av[0] > 4:
-            raise BotError(f"Unsupported apiVersion '{api_ver}' (expected 3.x or 4.x)")
+        if av is None or av[0] < 3 or av[0] > 5:
+            raise BotError(f"Unsupported apiVersion '{api_ver}' (expected 3.x, 4.x, or 5.x)")
 
         theme_file = str(manifest.get("themeFile", "")).strip()
         native_dll = str(manifest.get("nativeDll", "")).strip()

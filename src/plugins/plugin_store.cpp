@@ -347,6 +347,17 @@ void PluginStore::rebuild_merged_catalog_locked() {
     merged_catalog_.clear();
     merged_catalog_.reserve(dedup.size());
     for (auto& [_, e] : dedup) {
+        if (auto uit = available_updates_.find(e.id); uit != available_updates_.end()) {
+            const auto& upd = uit->second;
+            if (!upd.version.empty() && !upd.download_url.empty() &&
+                is_newer_version(upd.version, e.version)) {
+                e.version = upd.version;
+                e.download_url = upd.download_url;
+                e.sha256 = upd.sha256;
+                e.size_bytes = upd.size_bytes;
+                if (!upd.repository.empty()) e.repository = upd.repository;
+            }
+        }
         merged_catalog_.push_back(std::move(e));
     }
 
@@ -540,7 +551,13 @@ bool PluginStore::refresh_registries_sync(const std::vector<std::string>& regist
         }
         opts.max_bytes = 4 * 1024 * 1024;
 
-        auto http = http_client::get_string(utf8_to_wide(url), opts, cancel_);
+        auto make_fetch_url = [&](const std::string& base_url) -> std::string {
+            if (!need_full_fetch) return base_url;
+            char sep = (base_url.find('?') == std::string::npos) ? '?' : '&';
+            return base_url + sep + "_cb=" + std::to_string(GetTickCount64());
+        };
+
+        auto http = http_client::get_string(utf8_to_wide(make_fetch_url(url)), opts, cancel_);
         if (cancel_.is_cancelled()) return false;
 
         // Automatic mirror fallback between GitHub Pages and raw.githubusercontent.com
@@ -551,7 +568,7 @@ bool PluginStore::refresh_registries_sync(const std::vector<std::string>& regist
             if (!mirror_url.empty()) {
                 HttpGetOptions mirror_opts = opts;
                 mirror_opts.if_none_match_etag.clear();
-                auto mhttp = http_client::get_string(utf8_to_wide(mirror_url), mirror_opts, cancel_);
+                auto mhttp = http_client::get_string(utf8_to_wide(make_fetch_url(mirror_url)), mirror_opts, cancel_);
                 if (cancel_.is_cancelled()) return false;
                 if (mhttp.ok || mhttp.not_modified) {
                     http = std::move(mhttp);
@@ -713,7 +730,12 @@ bool PluginStore::resolve_github_release(const std::string& owner,
 
     if (out_entry.name.empty()) out_entry.name = repo;
     if (out_entry.author.empty() || out_entry.author == "Community") out_entry.author = owner;
-    out_entry.version = tag;
+    std::string clean_ver = trim_copy(tag);
+    if (clean_ver.size() >= 2 && (clean_ver[0] == 'v' || clean_ver[0] == 'V') &&
+        clean_ver[1] >= '0' && clean_ver[1] <= '9') {
+        clean_ver.erase(clean_ver.begin());
+    }
+    out_entry.version = clean_ver;
     out_entry.repository = "https://github.com/" + owner + "/" + repo;
     out_entry.download_url = best_url;
     out_entry.sha256 = best_sha;
@@ -933,16 +955,33 @@ void PluginStore::worker_loop() {
                 if (cancel_.is_cancelled()) break;
                 std::optional<PluginCatalogEntry> remote = find_catalog_entry(inst.id);
 
-                // If plugin isn't in any registry (or has a standalone GitHub updateRepo), check GitHub Releases
-                if ((!remote || remote->download_url.empty()) && !inst.update_repo.empty()) {
-                    std::string owner, repo;
-                    if (parse_github_repo_slug(inst.update_repo, owner, repo)) {
-                        PluginCatalogEntry gh_ent;
-                        gh_ent.id = inst.id;
-                        gh_ent.name = inst.name;
-                        gh_ent.trust = PluginTrustLevel::Community;
-                        std::string gh_err;
-                        if (resolve_github_release(owner, repo, inst.asset_pattern, gh_ent, gh_err)) {
+                // Check GitHub Releases directly when the plugin has a standalone GitHub repository
+                // (not only if missing from registry, but also when registry.json hasn't synced yet).
+                std::string repo_source = !inst.update_repo.empty()
+                    ? inst.update_repo
+                    : (remote ? remote->repository : std::string{});
+                std::string owner, repo;
+                bool has_plugin_repo = !repo_source.empty() &&
+                                       parse_github_repo_slug(repo_source, owner, repo) &&
+                                       !(to_lower_ascii(owner) == to_lower_ascii(kGitHubOwner) &&
+                                         to_lower_ascii(repo) == to_lower_ascii(kGitHubRepo));
+
+                bool need_gh_check = has_plugin_repo &&
+                    (!remote || remote->download_url.empty() || task.manual ||
+                     !is_newer_version(remote->version, inst.version));
+                if (need_gh_check) {
+                    PluginCatalogEntry gh_ent = remote ? *remote : PluginCatalogEntry{};
+                    gh_ent.id = inst.id;
+                    if (gh_ent.name.empty()) gh_ent.name = inst.name;
+                    if (!remote) gh_ent.trust = PluginTrustLevel::Community;
+                    gh_ent.download_url.clear();
+                    gh_ent.sha256.clear();
+                    gh_ent.size_bytes = 0;
+
+                    std::string gh_err;
+                    if (resolve_github_release(owner, repo, inst.asset_pattern, gh_ent, gh_err)) {
+                        if (!remote || remote->download_url.empty() ||
+                            is_newer_version(gh_ent.version, remote->version)) {
                             remote = std::move(gh_ent);
                         }
                     }
@@ -961,6 +1000,7 @@ void PluginStore::worker_loop() {
             {
                 std::lock_guard lock(data_mu_);
                 available_updates_ = found_updates;
+                rebuild_merged_catalog_locked();
             }
 
             PluginStoreEvent uev;
