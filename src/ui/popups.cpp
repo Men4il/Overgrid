@@ -581,9 +581,54 @@ void TilePickerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
         });
 
         for (const auto& pw_item : plugins_.widgets()) {
-            if (wx + 108.0f > px + pw) break;
+            const bool is_discord_widget =
+                (pw_item.plugin_id == "overgrid.discord" || pw_item.icon_utf8 == "discord");
+            float btn_w = is_discord_widget ? 142.0f : 114.0f;
+            if (wx + btn_w > px + pw) {
+                btn_w = (px + pw) - wx;
+                if (btn_w < 104.0f) break;
+            }
             auto captured = pw_item;
-            widget_btn(pw_item.display_name, nullptr, [this, captured] {
+            RectF r{ wx, py, btn_w, 44.0f };
+            bool hov = r.contains(mouse_dip_.x, mouse_dip_.y);
+
+            if (is_discord_widget) {
+                // Element #6 Variant B: Branded Badge — "Discord Голос" (Milanote Charcoal + harmonized #5865F2)
+                ColorF bg = hov ? theme_.control_hover : theme_.control_idle;
+                ColorF brd{};
+                ColorF::parse_hex(hov ? "#B35865F2" : "#735865F2", brd);
+                ColorF badge_bg{};
+                ColorF::parse_hex("#385865F2", badge_bg);
+                ColorF badge_fg{};
+                ColorF::parse_hex("#FF818CF8", badge_fg);
+
+                ui_draw::fill_rounded_rect(dc, r, 10.0f, bg);
+                ui_draw::stroke_rounded_rect(dc, r, 10.0f, 1.0f, brd);
+
+                // Left 26x26 branded icon tile
+                RectF ib{ r.x + 9.0f, r.y + (r.h - 26.0f) * 0.5f, 26.0f, 26.0f };
+                ui_draw::fill_rounded_rect(dc, ib, 7.0f, badge_bg);
+
+                // Crisp vector Discord Clyde mark inside badge
+                float cx = ib.x + ib.w * 0.5f;
+                float cy = ib.y + ib.h * 0.5f;
+                float s = 15.0f;
+                ui_draw::fill_rounded_rect(dc, { cx - s * 0.44f, cy - s * 0.30f, s * 0.88f, s * 0.60f }, s * 0.22f, badge_fg);
+                ui_draw::fill_circle(dc, { cx - s * 0.16f, cy + s * 0.01f }, s * 0.105f, theme_.control_idle);
+                ui_draw::fill_circle(dc, { cx + s * 0.16f, cy + s * 0.01f }, s * 0.105f, theme_.control_idle);
+
+                // Right two-line typography: "Discord" + "Голос"
+                float tx = ib.right() + 8.0f;
+                float tw = std::max(10.0f, r.right() - tx - 8.0f);
+                ui_draw::draw_text(dc, gpu_, "Discord", { tx, r.y + 6.0f, tw, 17.0f }, 11.5f,
+                                   theme_.text_primary, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_LEADING);
+                ui_draw::draw_text(dc, gpu_, "Голос", { tx, r.y + 22.0f, tw, 15.0f }, 9.8f,
+                                   theme_.text_secondary, FontStyleKey::Regular, DWRITE_TEXT_ALIGNMENT_LEADING);
+            } else {
+                ui_draw::draw_button(dc, gpu_, theme_, r, pw_item.display_name, nullptr, hov, false, false, 10.0f, 12.0f);
+            }
+
+            clicks_.push_back({ r, [this, captured] {
                 auto cb = std::move(on_done_); on_done_ = nullptr; close_picker(false, false);
                 if (cb) {
                     Result res;
@@ -594,7 +639,8 @@ void TilePickerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
                     res.plugin_default_h = captured.default_height;
                     cb(std::move(res));
                 }
-            });
+            }});
+            wx += btn_w + 8.0f;
         }
         py += 58.0f;
     }

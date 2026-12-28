@@ -51,6 +51,7 @@ public:
         std::function<void()> on_reset_all_plugins;
         std::function<void(HotkeyRecordTarget target, uint32_t mods, uint32_t vk, const std::string& display)> on_hotkey_recorded;
         std::function<void(bool visible)> on_visibility_changed;
+        std::function<void()> on_anim_needed;
     };
 
     DockBarWindow(GpuContext& gpu, OverlayConfig& cfg, MonitorCache& monitors,

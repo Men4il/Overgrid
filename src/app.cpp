@@ -792,6 +792,9 @@ bool AppController::initialize() {
             }
             if (overlay_) overlay_->invalidate();
             raise_top_chrome();
+        },
+        .on_anim_needed = [this] {
+            update_animation_timer_state();
         }
     });
 

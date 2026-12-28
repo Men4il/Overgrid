@@ -922,6 +922,9 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
     // --- 2. Seamlessly Fused Expandable Drawer inside the same organic shell ---
     if (dt == DockTab::None || drawer_t <= 0.08f || drawer_r.empty()) {
+        if (plugin_drawer_anim_requested_ && cb_.on_anim_needed) {
+            cb_.on_anim_needed();
+        }
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         return;
     }
@@ -1419,6 +1422,10 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 }
             }
         }
+    }
+
+    if (plugin_drawer_anim_requested_ && cb_.on_anim_needed) {
+        cb_.on_anim_needed();
     }
 
     dc->PopAxisAlignedClip();
