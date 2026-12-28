@@ -16,13 +16,19 @@ OverlayWindow::~OverlayWindow() = default;
 
 bool OverlayWindow::create(HINSTANCE hinst) {
     hinst_ = hinst;
-    return create_window(
+    bool ok = create_window(
         hinst,
         L"OvergridNativeOverlay",
         L"GridOverlay",
         WS_POPUP | WS_CLIPCHILDREN,
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
         0, 0, 1920, 1080);
+    if (ok) {
+        // Prevent the board backdrop from ever rising above DockBar, tiles, or popups
+        // via click, activation, or stray SetWindowPos calls; only host Z-order sync moves it.
+        set_lock_external_zorder(true);
+    }
+    return ok;
 }
 
 void OverlayWindow::on_global_mouse_move(int sx, int sy) {
@@ -80,7 +86,7 @@ void OverlayWindow::position_on_monitor(const MonitorInfo& mon) {
     set_bounds(mon.bounds.left, mon.bounds.top,
                mon.bounds.right - mon.bounds.left,
                mon.bounds.bottom - mon.bounds.top,
-               mon.dpi_scale, HWND_TOPMOST);
+               mon.dpi_scale, nullptr);
     sync_notes_editors();
 }
 
@@ -100,10 +106,6 @@ void OverlayWindow::set_overlay_open(bool open, bool immediate) {
 
     if (open) {
         show(false);
-        if (hwnd_) {
-            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
     } else if (immediate || !open_anim_.active) {
         // Widgets are hosted in dedicated WidgetTileWindow instances; OverlayWindow can always hide when closed
         hide();
@@ -356,6 +358,11 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
         case kMsgPluginStoreEvent: {
             handled = true;
             if (cb_.on_plugin_store_event) cb_.on_plugin_store_event();
+            return 0;
+        }
+        case kMsgSyncZOrder: {
+            handled = true;
+            if (cb_.on_sync_zorder) cb_.on_sync_zorder();
             return 0;
         }
         case WM_COPYDATA: {

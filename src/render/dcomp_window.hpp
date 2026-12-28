@@ -18,8 +18,17 @@ public:
     void destroy_window();
     void show(bool activate = false);
     void hide();
-    void set_bounds(int x, int y, int w, int h, float dpi_scale, HWND insert_after = HWND_TOPMOST);
+    void set_bounds(int x, int y, int w, int h, float dpi_scale, HWND insert_after = nullptr);
     void set_click_through(bool click_through);
+
+    // When enabled, WM_WINDOWPOSCHANGING adds SWP_NOZORDER unless the host Z-order
+    // manager explicitly unlocks it via ScopedZOrderUnlock / allow_host_zorder_change().
+    void set_lock_external_zorder(bool lock) { lock_external_zorder_ = lock; }
+    void allow_host_zorder_change() { ++host_zorder_unlock_depth_; }
+    void disallow_host_zorder_change() {
+        if (host_zorder_unlock_depth_ > 0) --host_zorder_unlock_depth_;
+    }
+    bool is_host_zorder_unlocked() const { return host_zorder_unlock_depth_ > 0; }
 
     HWND hwnd() const { return hwnd_; }
     bool is_visible() const { return hwnd_ && IsWindowVisible(hwnd_); }
@@ -73,6 +82,8 @@ private:
     ComPtr<IDCompositionEffectGroup> root_effect_group_;
     float root_opacity_ = 1.0f;
     uint64_t bound_device_gen_ = 0;
+    bool lock_external_zorder_ = false;
+    int host_zorder_unlock_depth_ = 0;
 };
 
 } // namespace overgrid

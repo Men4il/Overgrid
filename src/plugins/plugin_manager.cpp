@@ -292,7 +292,7 @@ bool check_manifest_compatibility(const PluginManifest& m, std::string& err_out)
     }
     if (!m.api_version.empty()) {
         SemVer av = parse_semver(m.api_version);
-        if (av.valid && av.major > OVERGRID_PLUGIN_ABI_VERSION_V4) {
+        if (av.valid && av.major > OVERGRID_PLUGIN_ABI_VERSION_V5) {
             err_out = "Неподдерживаемая версия ABI плагина (" + m.api_version + ")";
             return false;
         }
@@ -575,7 +575,7 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
         std::string data_dir_u8 = wide_to_utf8(data_dir.wstring());
 
         OvergridHostApi api{};
-        api.abi_version = OVERGRID_PLUGIN_ABI_VERSION_V4;
+        api.abi_version = OVERGRID_PLUGIN_ABI_VERSION_V5;
         api.host_handle = this;
         api.plugin_id = target->manifest.id.c_str();
         api.plugin_data_dir_utf8 = data_dir_u8.c_str();
@@ -610,6 +610,11 @@ bool PluginManager::enable_plugin(const std::string& plugin_id, std::string* err
         api.get_shared_gpu_context = &PluginManager::api_get_shared_gpu_context;
         api.show_context_menu = &PluginManager::api_show_context_menu;
         api.register_hotkey = &PluginManager::api_register_hotkey;
+
+        // SDK v5 extensions
+        api.register_popup_window = &PluginManager::api_register_popup_window;
+        api.unregister_popup_window = &PluginManager::api_unregister_popup_window;
+        api.get_popup_owner_hwnd = &PluginManager::api_get_popup_owner_hwnd;
 
         PluginInitSehInfo seh_info{};
         int rc = 0;
@@ -1413,6 +1418,25 @@ int PluginManager::api_register_hotkey(void* host, const char* pid, const Overgr
     auto* self = static_cast<PluginManager*>(host);
     if (!self || !pid || !desc || !desc->id || !desc->on_trigger || !self->cb_.on_register_hotkey) return 0;
     return self->cb_.on_register_hotkey(pid, *desc) ? 1 : 0;
+}
+
+// --- SDK v5 C ABI Trampolines ---
+int PluginManager::api_register_popup_window(void* host, const char* pid, void* popup_hwnd) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !popup_hwnd || !self->cb_.on_register_popup_window) return 0;
+    return self->cb_.on_register_popup_window(pid, static_cast<HWND>(popup_hwnd)) ? 1 : 0;
+}
+
+void PluginManager::api_unregister_popup_window(void* host, const char* pid, void* popup_hwnd) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !pid || !self->cb_.on_unregister_popup_window) return;
+    self->cb_.on_unregister_popup_window(pid, static_cast<HWND>(popup_hwnd));
+}
+
+void* PluginManager::api_get_popup_owner_hwnd(void* host) {
+    auto* self = static_cast<PluginManager*>(host);
+    if (!self || !self->cb_.on_get_popup_owner_hwnd) return nullptr;
+    return static_cast<void*>(self->cb_.on_get_popup_owner_hwnd());
 }
 
 } // namespace overgrid

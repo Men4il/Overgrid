@@ -56,7 +56,7 @@ void TileBubblePopup::open_for_tile(BoardConfig& board, TileItem& tile, float cu
     if (tx + pw > mon.bounds.right - pad) tx = mon.bounds.right - pw - pad;
     if (ty + ph > mon.bounds.bottom - pad) ty = std::max<int>(mon.bounds.top + pad, anchor_px.y - ph - 28);
 
-    set_bounds(tx, ty, pw, ph, mon.dpi_scale, HWND_TOPMOST);
+    set_bounds(tx, ty, pw, ph, mon.dpi_scale, nullptr);
     closing_ = false;
     set_click_through(false);
     if (!same_visible) {
@@ -429,7 +429,7 @@ void TilePickerPopup::open(const MonitorInfo& mon, const std::unordered_set<HWND
     int px = mon.bounds.left + ((mon.bounds.right - mon.bounds.left) - pw) / 2;
     int py = mon.bounds.top + ((mon.bounds.bottom - mon.bounds.top) - ph) / 2;
 
-    set_bounds(px, py, pw, ph, mon.dpi_scale, HWND_TOPMOST);
+    set_bounds(px, py, pw, ph, mon.dpi_scale, nullptr);
 
     if (search_edit_) {
         int ex = static_cast<int>(std::lround(20.0f * dpi_scale_));
@@ -781,7 +781,7 @@ void PluginManagerPopup::open(const MonitorInfo& mon, Callbacks cb, Tab initial_
     int px = mon.bounds.left + ((mon.bounds.right - mon.bounds.left) - pw) / 2;
     int py = mon.bounds.top + ((mon.bounds.bottom - mon.bounds.top) - ph) / 2;
 
-    set_bounds(px, py, pw, ph, mon.dpi_scale, HWND_TOPMOST);
+    set_bounds(px, py, pw, ph, mon.dpi_scale, nullptr);
     closing_ = false;
     set_click_through(false);
     if (!was_visible) {
@@ -1440,7 +1440,7 @@ void BoardNamePopup::open(const MonitorInfo& mon, const std::string& title, cons
     int px = mon.bounds.left + ((mon.bounds.right - mon.bounds.left) - pw) / 2;
     int py = mon.bounds.top + ((mon.bounds.bottom - mon.bounds.top) - ph) / 2;
 
-    set_bounds(px, py, pw, ph, mon.dpi_scale, HWND_TOPMOST);
+    set_bounds(px, py, pw, ph, mon.dpi_scale, nullptr);
     input_rect_ = { 18.0f, 52.0f, w_dip - 36.0f, 34.0f };
     closing_ = false;
     set_click_through(false);
@@ -1984,7 +1984,7 @@ void ContextMenuPopup::open(const MonitorInfo& mon, POINT screen_px, std::string
     if (tx < mon.bounds.left + pad) tx = mon.bounds.left + pad;
     if (ty < mon.bounds.top + pad) ty = mon.bounds.top + pad;
 
-    set_bounds(tx, ty, pw, ph, mon.dpi_scale, HWND_TOPMOST);
+    set_bounds(tx, ty, pw, ph, mon.dpi_scale, nullptr);
     bool was_visible = is_visible();
     closing_ = false;
     set_click_through(false);

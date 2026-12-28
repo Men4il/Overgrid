@@ -17,7 +17,10 @@ bool TileChromeWindow::create(HINSTANCE hinst) {
         WS_POPUP,
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
         0, 0, 1920, 1080);
-    if (ok) update_hit_region();
+    if (ok) {
+        set_lock_external_zorder(true);
+        update_hit_region();
+    }
     return ok;
 }
 
@@ -26,7 +29,7 @@ void TileChromeWindow::position_on_monitor(const MonitorInfo& mon) {
     set_bounds(mon.bounds.left, mon.bounds.top,
                mon.bounds.right - mon.bounds.left,
                mon.bounds.bottom - mon.bounds.top,
-               mon.dpi_scale, HWND_TOPMOST);
+               mon.dpi_scale, nullptr);
     update_hit_region();
 }
 

@@ -114,7 +114,7 @@ bool is_compatible_with_host(const PluginCatalogEntry& e) {
     }
     if (!e.api_version.empty()) {
         SemVer av = parse_semver(e.api_version);
-        if (av.valid && av.major > OVERGRID_PLUGIN_ABI_VERSION_V4) return false;
+        if (av.valid && av.major > OVERGRID_PLUGIN_ABI_VERSION_V5) return false;
     }
     return true;
 }

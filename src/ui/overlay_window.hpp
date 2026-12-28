@@ -38,6 +38,7 @@ public:
         std::function<void()> on_deferred_startup;
         std::function<void(const std::string& uri)> on_uri_received;
         std::function<void(WPARAM vk)> on_key_down;
+        std::function<void()> on_sync_zorder;
         std::function<void()> on_session_ending;
     };
 
@@ -49,6 +50,7 @@ public:
     static constexpr UINT kMsgUpdateEvent = WM_APP + 106;
     static constexpr UINT kMsgDeferredStartup = WM_APP + 107;
     static constexpr UINT kMsgPluginStoreEvent = WM_APP + 108;
+    static constexpr UINT kMsgSyncZOrder = WM_APP + 109;
 
     OverlayWindow(GpuContext& gpu, OverlayConfig& cfg, ThemePalette& theme,
                   PluginManager& plugins, BuiltinWidgets& widgets, Callbacks cb);

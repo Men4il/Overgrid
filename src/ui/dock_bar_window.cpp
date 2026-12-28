@@ -178,13 +178,19 @@ DockBarWindow::~DockBarWindow() {
 
 bool DockBarWindow::create(HINSTANCE hinst) {
     create_edge_trigger(hinst);
-    return create_window(
+    bool ok = create_window(
         hinst,
         L"OvergridNativeDockBar",
         L"Overgrid DockBar",
         WS_POPUP,
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         0, 0, 560, 62);
+    if (ok) {
+        // Keep DockBar strictly in Layer 2 (below Popups / Context Menus / Plugin Popups)
+        // even when clicked/activated for hotkey recording or search typing.
+        set_lock_external_zorder(true);
+    }
+    return ok;
 }
 
 void DockBarWindow::create_edge_trigger(HINSTANCE hinst) {
@@ -216,6 +222,10 @@ LRESULT CALLBACK DockBarWindow::trigger_wnd_proc(HWND hwnd, UINT msg, WPARAM wpa
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     } else {
         self = reinterpret_cast<DockBarWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (msg == WM_WINDOWPOSCHANGING && self && !self->is_host_zorder_unlocked() && lparam) {
+        auto* wp = reinterpret_cast<WINDOWPOS*>(lparam);
+        wp->flags |= SWP_NOZORDER;
     }
     if (msg == WM_NCHITTEST) return HTCLIENT;
     if (msg == WM_PAINT) {
@@ -252,7 +262,7 @@ void DockBarWindow::update_edge_trigger_bounds() {
         case DockEdge::Left:   x = mb.left; y = mb.top; w = t; h = mh; break;
         case DockEdge::Right:  x = mb.right - t; y = mb.top; w = t; h = mh; break;
     }
-    SetWindowPos(edge_trigger_hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(edge_trigger_hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 bool DockBarWindow::is_at_screen_edge(int sx, int sy) const {
@@ -346,7 +356,7 @@ void DockBarWindow::start_drawer_anim(DockTab target_tab, bool immediate, const 
     compute_window_rect(x, y, w, h);
     if (is_visible()) {
         bool size_changed = (w != phys_w_ || h != phys_h_);
-        set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+        set_bounds(x, y, w, h, cur_mon_.dpi_scale, nullptr);
         if (size_changed && overlay_open_) {
             sync_cursor_dip();
             if (!rendering_) render_if_needed(true);
@@ -383,7 +393,7 @@ bool DockBarWindow::tick(double now_sec) {
             compute_window_rect(x, y, w, h);
             if (is_visible()) {
                 bool size_changed = (w != phys_w_ || h != phys_h_);
-                set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+                set_bounds(x, y, w, h, cur_mon_.dpi_scale, nullptr);
                 if (size_changed && overlay_open_) {
                     sync_cursor_dip();
                     if (!rendering_) render_if_needed(true);
@@ -421,7 +431,7 @@ void DockBarWindow::reveal_auto_hidden() {
     auto_revealed_ = true;
     int x, y, w, h;
     compute_window_rect(x, y, w, h);
-    set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+    set_bounds(x, y, w, h, cur_mon_.dpi_scale, nullptr);
     show(false);
     update_edge_trigger_bounds();
     start_reveal_anim(true, false);
@@ -472,7 +482,7 @@ void DockBarWindow::set_settings_page(SettingsPage page) {
     compute_window_rect(x, y, w, h);
     if (is_visible()) {
         bool size_changed = (w != phys_w_ || h != phys_h_);
-        set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+        set_bounds(x, y, w, h, cur_mon_.dpi_scale, nullptr);
         if (size_changed && overlay_open_) {
             sync_cursor_dip();
             if (!rendering_) render_if_needed(true);
@@ -606,7 +616,7 @@ void DockBarWindow::update_placement(bool overlay_open) {
         return;
     }
 
-    set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+    set_bounds(x, y, w, h, cur_mon_.dpi_scale, nullptr);
     show(false);
     if (!was_open && !cfg_.dock_bar_auto_hide) {
         reveal_anim_.snap(0.0f);
@@ -651,15 +661,6 @@ bool DockBarWindow::contains_screen_point_halo(int sx, int sy, int halo_px) cons
     if (!GetWindowRect(hwnd_, &rc)) return false;
     return sx >= rc.left - halo_px && sx <= rc.right + halo_px &&
            sy >= rc.top - halo_px && sy <= rc.bottom + halo_px;
-}
-
-void DockBarWindow::raise_above_all() {
-    if (hwnd_ && IsWindowVisible(hwnd_)) {
-        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-    if (edge_trigger_hwnd_ && IsWindowVisible(edge_trigger_hwnd_)) {
-        SetWindowPos(edge_trigger_hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
 }
 
 void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {

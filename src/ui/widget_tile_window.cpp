@@ -131,13 +131,18 @@ bool WidgetTileWindow::create(HINSTANCE hinst) {
     notes_font_ = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     notes_bg_brush_ = CreateSolidBrush(RGB(35, 35, 35));
-    return create_window(
+    bool ok = create_window(
         hinst,
         L"OvergridNativeWidgetTile",
         L"Overgrid Widget",
         WS_POPUP | WS_CLIPCHILDREN,
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         -32000, -32000, 120, 90);
+    if (ok) {
+        // Keep widget tiles strictly inside Layer 3 even when activated for keyboard focus.
+        set_lock_external_zorder(true);
+    }
+    return ok;
 }
 
 void WidgetTileWindow::destroy_notes_editor() {

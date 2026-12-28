@@ -297,6 +297,10 @@ bool DCompWindow::render_if_needed(bool force, bool* presented_out, bool auto_co
 }
 
 LRESULT DCompWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) {
+    if (msg == WM_WINDOWPOSCHANGING && lock_external_zorder_ && host_zorder_unlock_depth_ == 0 && hwnd_ && lparam) {
+        auto* wp = reinterpret_cast<WINDOWPOS*>(lparam);
+        wp->flags |= SWP_NOZORDER;
+    }
     if (msg == WM_ERASEBKGND) {
         handled = true;
         return 1;

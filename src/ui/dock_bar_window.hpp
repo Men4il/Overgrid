@@ -76,7 +76,6 @@ public:
     bool is_animating() const { return reveal_anim_.active || drawer_anim_.active || tab_anim_active_ || plugin_drawer_anim_requested_; }
     bool is_auto_revealed() const { return auto_revealed_; }
 
-    void raise_above_all();
     void evict_cached_image(uint64_t key) { plugin_draw_cache_.evict_bitmap(key); }
     void clear_plugin_cache() { plugin_draw_cache_.clear_bitmaps(); }
     void close_plugin_tab_if_owned_by(const std::string& plugin_id);

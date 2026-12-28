@@ -23,7 +23,7 @@ void ToastWindow::position_on_monitor(const MonitorInfo& mon) {
     int ph = static_cast<int>(std::lround(kHeightDip * mon.dpi_scale));
     int px = mon.bounds.right - pw - static_cast<int>(std::lround(12.0f * mon.dpi_scale));
     int py = mon.bounds.top + static_cast<int>(std::lround(12.0f * mon.dpi_scale));
-    set_bounds(px, py, pw, ph, mon.dpi_scale, HWND_TOPMOST);
+    set_bounds(px, py, pw, ph, mon.dpi_scale, nullptr);
 }
 
 void ToastWindow::show_toast(const std::string& title, const std::string& message,
@@ -35,7 +35,6 @@ void ToastWindow::show_toast(const std::string& title, const std::string& messag
     if (hwnd_) KillTimer(hwnd_, kWakeTimerId);
     animating_ = true;
     show(false);
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     invalidate();
 }
 

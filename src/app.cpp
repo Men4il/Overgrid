@@ -49,6 +49,7 @@ AppController::~AppController() {
 }
 
 bool AppController::initialize() {
+    ui_thread_id_ = GetCurrentThreadId();
     if (!gpu_.initialize()) {
         MessageBoxW(nullptr, L"Не удалось инициализировать Direct3D 11 / DirectComposition.", L"Overgrid", MB_ICONERROR);
         return false;
@@ -97,6 +98,7 @@ bool AppController::initialize() {
             cfg_.plugins.priority_order = plugins_->priority_order();
             config_store_.save_async(cfg_);
             if (dock_bar_) dock_bar_->update_placement(is_open_);
+            raise_top_chrome();
         },
         .on_resize_tile = [this](const std::string& tile_id, double width_dip, double height_dip) {
             if (shutting_down_ || !overlay_) return;
@@ -276,6 +278,15 @@ bool AppController::initialize() {
         },
         .on_register_hotkey = [this](const std::string& plugin_id, const OvergridHotkeyDescV4& desc) -> bool {
             return register_plugin_hotkey(plugin_id, desc);
+        },
+        .on_register_popup_window = [this](const std::string& plugin_id, HWND popup_hwnd) -> bool {
+            return register_plugin_popup(plugin_id, popup_hwnd);
+        },
+        .on_unregister_popup_window = [this](const std::string& plugin_id, HWND popup_hwnd) {
+            unregister_plugin_popup(plugin_id, popup_hwnd);
+        },
+        .on_get_popup_owner_hwnd = [this]() -> HWND {
+            return popup_owner_hwnd_;
         }
     });
 
@@ -339,6 +350,7 @@ bool AppController::initialize() {
             if (picker_ && picker_->is_open()) return false;
             if (plugin_mgr_ui_ && plugin_mgr_ui_->is_open()) return false;
             if (board_name_ui_ && board_name_ui_->is_open()) return false;
+            if (is_plugin_popup_foreground()) return false;
             return true;
         },
         .try_start_drag = [this](int sx, int sy) { return on_space_drag_start(sx, sy); },
@@ -453,6 +465,9 @@ bool AppController::initialize() {
                 else if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
                 update_animation_timer_state();
             }
+        },
+        .on_sync_zorder = [this] {
+            raise_top_chrome();
         },
         .on_session_ending = [this] { shutdown_cleanly(); }
     });
@@ -793,6 +808,8 @@ bool AppController::initialize() {
         return false;
     }
 
+    create_popup_owner_window();
+
     chrome_->set_controls_mode(cfg_.tile_controls_mode);
     input_hook_->set_hotkeys(cfg_.drag_hotkey_vk, cfg_.controls_hotkey_vk);
 
@@ -931,7 +948,9 @@ void AppController::show_tray_menu() {
     GetCursorPos(&pt);
     SetForegroundWindow(overlay_->hwnd());
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, overlay_->hwnd(), nullptr);
+    PostMessageW(overlay_->hwnd(), WM_NULL, 0, 0);
     DestroyMenu(menu);
+    raise_top_chrome();
 
     if (cmd == CMD_TOGGLE) toggle_overlay();
     else if (cmd == CMD_PLUGINS) {
@@ -1154,8 +1173,14 @@ void AppController::cleanup_plugin_runtime_resources(const std::string& plugin_i
         dock_bar_->clear_plugin_cache();
     }
 
-    // 4. Unregister all global hotkeys registered by this plugin
+    // 4. Unregister all global hotkeys and popup windows registered by this plugin
     unregister_plugin_hotkeys(plugin_id);
+    {
+        std::lock_guard lock(plugin_popups_mu_);
+        std::erase_if(plugin_popups_, [&](const PluginPopupEntry& e) {
+            return e.plugin_id == plugin_id;
+        });
+    }
 
     // 5. Clear visibility cache for this plugin's tiles so re-enabling delivers fresh initial states
     for (const auto& b : cfg_.boards) {
@@ -1220,6 +1245,7 @@ bool AppController::is_valid_external_window(HWND hwnd, bool require_app_window)
     if (pid == 0 || pid == GetCurrentProcessId()) return false;
 
     if (dock_ && dock_->is_hwnd_docked(hwnd)) return false;
+    if (is_registered_plugin_popup(hwnd)) return false;
 
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if ((ex & WS_EX_NOACTIVATE) != 0) return false;
@@ -1465,6 +1491,7 @@ void AppController::show_notification(const std::string& title, const std::strin
     if (cfg_.notification_mode == NotificationDisplayMode::OverlayOnly && !is_open_) return;
     toast_->position_on_monitor(monitors_.get(cfg_.monitor_index));
     toast_->show_toast(title, msg, icon);
+    raise_top_chrome();
     update_animation_timer_state();
 }
 
@@ -1822,7 +1849,12 @@ void AppController::apply_monitor_bounds() {
     chrome_->position_on_monitor(mon);
     dock_bar_->update_placement(is_open_);
     toast_->position_on_monitor(mon);
+    if (popup_owner_hwnd_ && IsWindow(popup_owner_hwnd_)) {
+        SetWindowPos(popup_owner_hwnd_, nullptr, mon.bounds.left, mon.bounds.top, 1, 1,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     sync_tile_chrome();
+    raise_top_chrome();
 }
 
 void AppController::sync_tile_chrome() {
@@ -2007,11 +2039,17 @@ void AppController::sync_all_windows(bool force, bool interactive) {
         }
     }
 
-    dock_->set_top_barrier_hwnd(is_open_ && chrome_->is_visible() ? chrome_->hwnd() : nullptr);
+    HWND top_barrier = nullptr;
+    if (is_open_) {
+        if (chrome_ && chrome_->is_visible()) top_barrier = chrome_->hwnd();
+        else if (dock_bar_ && dock_bar_->is_visible()) top_barrier = dock_bar_->hwnd();
+        else if (popup_owner_hwnd_ && IsWindowVisible(popup_owner_hwnd_)) top_barrier = popup_owner_hwnd_;
+    }
+    dock_->set_top_barrier_hwnd(top_barrier);
     dock_->sync_all(is_open_, cfg_.hidden_opacity, sync_rects_, sync_opacities_, sync_vis_hidden_, force, interactive);
     if (!interactive) {
         sync_tile_chrome();
-        if (is_open_) raise_top_chrome();
+        raise_top_chrome();
         overlay_->invalidate();
         if (force && is_open_ && !sync_rects_.empty()) {
             schedule_dock_settle(110);
@@ -2019,54 +2057,239 @@ void AppController::sync_all_windows(bool force, bool interactive) {
     }
 }
 
-void AppController::raise_top_chrome() {
-    if (!is_open_ || shutting_down_) return;
+LRESULT CALLBACK AppController::popup_owner_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    AppController* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
+        self = reinterpret_cast<AppController*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<AppController*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (msg == WM_WINDOWPOSCHANGING && self && self->popup_owner_zorder_unlock_depth_ == 0 && lparam) {
+        auto* wp = reinterpret_cast<WINDOWPOS*>(lparam);
+        wp->flags |= SWP_NOZORDER;
+    }
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
 
-    // Clean top-down Z-order barrier: Toast -> Modal -> DockBar -> EdgeTrigger -> Bubble -> Unified TileChrome -> Docked Windows -> Overlay
-    HWND prev = HWND_TOPMOST;
-    auto place = [&](HWND h) {
-        if (!h || !IsWindowVisible(h)) return;
-        if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+void AppController::create_popup_owner_window() {
+    if (popup_owner_hwnd_ && IsWindow(popup_owner_hwnd_)) return;
+    constexpr const wchar_t* kPopupOwnerClass = L"OvergridNativePopupOwner";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    if (!GetClassInfoExW(hinst_, kPopupOwnerClass, &wc)) {
+        wc.lpfnWndProc = &AppController::popup_owner_wnd_proc;
+        wc.hInstance = hinst_;
+        wc.lpszClassName = kPopupOwnerClass;
+        RegisterClassExW(&wc);
+    }
+    ++popup_owner_zorder_unlock_depth_;
+    popup_owner_hwnd_ = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        kPopupOwnerClass, L"", WS_POPUP,
+        0, 0, 1, 1, nullptr, nullptr, hinst_, this);
+    if (popup_owner_hwnd_) {
+        SetLayeredWindowAttributes(popup_owner_hwnd_, 0, 0, LWA_ALPHA);
+        ShowWindow(popup_owner_hwnd_, SW_SHOWNOACTIVATE);
+    }
+    --popup_owner_zorder_unlock_depth_;
+}
+
+void AppController::destroy_popup_owner_window() {
+    if (popup_owner_hwnd_) {
+        HWND h = popup_owner_hwnd_;
+        popup_owner_hwnd_ = nullptr;
+        if (IsWindow(h)) DestroyWindow(h);
+    }
+}
+
+bool AppController::is_internal_host_hwnd(HWND hwnd) const {
+    if (!hwnd) return false;
+    if (hwnd == popup_owner_hwnd_) return true;
+    if (overlay_ && hwnd == overlay_->hwnd()) return true;
+    if (chrome_ && hwnd == chrome_->hwnd()) return true;
+    if (dock_bar_ && (hwnd == dock_bar_->hwnd() || hwnd == dock_bar_->edge_trigger_hwnd())) return true;
+    if (toast_ && hwnd == toast_->hwnd()) return true;
+    if (bubble_ && hwnd == bubble_->hwnd()) return true;
+    if (picker_ && hwnd == picker_->hwnd()) return true;
+    if (plugin_mgr_ui_ && hwnd == plugin_mgr_ui_->hwnd()) return true;
+    if (board_name_ui_ && hwnd == board_name_ui_->hwnd()) return true;
+    if (context_menu_ && hwnd == context_menu_->hwnd()) return true;
+    for (const auto& [_, w] : widget_windows_) {
+        if (w && hwnd == w->hwnd()) return true;
+    }
+    return false;
+}
+
+bool AppController::register_plugin_popup(const std::string& plugin_id, HWND popup_hwnd) {
+    if (shutting_down_ || plugin_id.empty() || !popup_hwnd || !IsWindow(popup_hwnd)) return false;
+    if ((GetWindowLongPtrW(popup_hwnd, GWL_STYLE) & WS_CHILD) != 0) return false;
+    if (is_internal_host_hwnd(popup_hwnd)) return false;
+
+    {
+        std::lock_guard lock(plugin_popups_mu_);
+        std::erase_if(plugin_popups_, [&](const PluginPopupEntry& e) {
+            return !e.hwnd || !IsWindow(e.hwnd) || e.hwnd == popup_hwnd;
+        });
+        // Most recently registered / bumped popup sits at the top of the plugin popup layer
+        plugin_popups_.insert(plugin_popups_.begin(), PluginPopupEntry{ plugin_id, popup_hwnd });
+    }
+
+    if (GetCurrentThreadId() == ui_thread_id_) {
+        if ((GetWindowLongPtrW(popup_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+            SetWindowPos(popup_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
-        if (prev != HWND_TOPMOST) {
-            if (GetWindow(h, GW_HWNDPREV) != prev) {
-                SetWindowPos(h, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+        raise_top_chrome();
+    } else if (overlay_ && overlay_->hwnd()) {
+        PostMessageW(overlay_->hwnd(), OverlayWindow::kMsgSyncZOrder, 0, 0);
+    }
+    return true;
+}
+
+void AppController::unregister_plugin_popup(const std::string& plugin_id, HWND popup_hwnd) {
+    bool removed = false;
+    {
+        std::lock_guard lock(plugin_popups_mu_);
+        size_t before = plugin_popups_.size();
+        if (!popup_hwnd) {
+            std::erase_if(plugin_popups_, [&](const PluginPopupEntry& e) {
+                return e.plugin_id == plugin_id;
+            });
         } else {
-            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            std::erase_if(plugin_popups_, [&](const PluginPopupEntry& e) {
+                return e.hwnd == popup_hwnd && (plugin_id.empty() || e.plugin_id == plugin_id);
+            });
         }
-        // Only advance `prev` if the window actually sits in the TopMost band; otherwise
-        // a non-topmost/elevated external window would demote OverlayWindow behind everything!
-        if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
-            prev = h;
-        }
-    };
+        removed = (plugin_popups_.size() != before);
+    }
+    if (!removed || shutting_down_) return;
 
-    if (toast_) place(toast_->hwnd());
-    if (context_menu_ && context_menu_->is_visible()) place(context_menu_->hwnd());
-    if (fullscreen_tile_id_) {
-        if (auto it = widget_windows_.find(*fullscreen_tile_id_); it != widget_windows_.end() && it->second && it->second->is_visible()) {
-            place(it->second->hwnd());
+    if (GetCurrentThreadId() == ui_thread_id_) {
+        raise_top_chrome();
+    } else if (overlay_ && overlay_->hwnd()) {
+        PostMessageW(overlay_->hwnd(), OverlayWindow::kMsgSyncZOrder, 0, 0);
+    }
+}
+
+bool AppController::is_registered_plugin_popup(HWND hwnd) const {
+    if (!hwnd) return false;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (!root) root = hwnd;
+    if (popup_owner_hwnd_ && GetWindow(root, GW_OWNER) == popup_owner_hwnd_) return true;
+
+    std::lock_guard lock(plugin_popups_mu_);
+    for (const auto& e : plugin_popups_) {
+        if (e.hwnd == hwnd || e.hwnd == root) return true;
+    }
+    return false;
+}
+
+bool AppController::is_point_in_plugin_popup(int sx, int sy) const {
+    {
+        std::lock_guard lock(plugin_popups_mu_);
+        for (const auto& e : plugin_popups_) {
+            if (!e.hwnd || !IsWindow(e.hwnd) || !IsWindowVisible(e.hwnd)) continue;
+            RECT rc{};
+            if (GetWindowRect(e.hwnd, &rc) &&
+                sx >= rc.left && sx <= rc.right && sy >= rc.top && sy <= rc.bottom) {
+                return true;
+            }
         }
     }
-    if (picker_ && picker_->is_visible()) place(picker_->hwnd());
-    if (plugin_mgr_ui_ && plugin_mgr_ui_->is_visible()) place(plugin_mgr_ui_->hwnd());
-    if (board_name_ui_ && board_name_ui_->is_visible()) place(board_name_ui_->hwnd());
-    if (dock_bar_ && dock_bar_->is_visible()) place(dock_bar_->hwnd());
-    if (dock_bar_ && dock_bar_->edge_trigger_hwnd()) place(dock_bar_->edge_trigger_hwnd());
-    if (overlay_ && dock_bar_) {
+    if (popup_owner_hwnd_) {
+        HWND under = WindowFromPoint(POINT{ sx, sy });
+        if (under) {
+            HWND root = GetAncestor(under, GA_ROOT);
+            if (!root) root = under;
+            if (root != popup_owner_hwnd_ && GetWindow(root, GW_OWNER) == popup_owner_hwnd_) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool AppController::is_plugin_popup_foreground() const {
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindow(fg)) return false;
+    return is_registered_plugin_popup(fg);
+}
+
+void AppController::raise_top_chrome() {
+    if (shutting_down_) return;
+
+    if (is_open_ && overlay_ && dock_bar_) {
         overlay_->set_edge_indicator_visible(cfg_.dock_bar_auto_hide && !dock_bar_->is_auto_revealed());
     }
-    if (bubble_ && bubble_->is_visible()) place(bubble_->hwnd());
-    if (chrome_ && chrome_->is_visible()) place(chrome_->hwnd());
 
-    // Place ALL tiles (docked windows AND widget windows) directly below TileChrome in unified descending Z-order
+    // Snapshot visible registered plugin popups and prune destroyed HWNDs
+    std::vector<HWND> active_plugin_popups;
+    {
+        std::lock_guard lock(plugin_popups_mu_);
+        std::erase_if(plugin_popups_, [](const PluginPopupEntry& e) {
+            return !e.hwnd || !IsWindow(e.hwnd);
+        });
+        active_plugin_popups.reserve(plugin_popups_.size());
+        for (const auto& e : plugin_popups_) {
+            if (IsWindowVisible(e.hwnd)) {
+                active_plugin_popups.push_back(e.hwnd);
+            }
+        }
+    }
+
+    // Strict top-to-bottom 4-layer Z-order hierarchy:
+    //   Layer 1: Popups / Context Menus / Plugin Popups (Toast -> ContextMenu -> Plugin Popups ->
+    //            PopupOwner -> TileBubble -> BoardName -> TilePicker -> PluginManager)
+    //   (Fullscreen widget tile, if active — below Layer 1 popups, above Layer 2 DockBar)
+    //   Layer 2: DockBar -> EdgeTrigger
+    //   Layer 3: Windows / Tiles (TileChrome -> Docked Windows & WidgetTileWindows by z_index desc)
+    //   Layer 4: Board Backdrop (OverlayWindow — strictly last, never above DockBar/tiles/popups)
+    std::vector<HWND> stack;
+    stack.reserve(32 + cfg_.active_board().tiles.size() + active_plugin_popups.size());
+    auto push_visible = [&](HWND h) {
+        if (!h || !IsWindow(h) || !IsWindowVisible(h)) return;
+        if (std::find(stack.begin(), stack.end(), h) != stack.end()) return;
+        stack.push_back(h);
+    };
+
+    // Layer 1: Popups / Context Menus / Plugin Popups
+    if (toast_) push_visible(toast_->hwnd());
+    if (is_open_ && context_menu_) push_visible(context_menu_->hwnd());
+    for (HWND ph : active_plugin_popups) push_visible(ph);
+    if (popup_owner_hwnd_) push_visible(popup_owner_hwnd_);
+    if (is_open_) {
+        if (bubble_) push_visible(bubble_->hwnd());
+        if (board_name_ui_) push_visible(board_name_ui_->hwnd());
+        if (picker_) push_visible(picker_->hwnd());
+        if (plugin_mgr_ui_) push_visible(plugin_mgr_ui_->hwnd());
+
+        // Fullscreen widget sits below Layer 1 popups/menus/toasts and above Layer 2 DockBar
+        if (fullscreen_tile_id_) {
+            if (auto it = widget_windows_.find(*fullscreen_tile_id_); it != widget_windows_.end() && it->second) {
+                push_visible(it->second->hwnd());
+            }
+        }
+
+        // Layer 2: DockBar & auto-hide edge trigger
+        if (dock_bar_) {
+            push_visible(dock_bar_->hwnd());
+            push_visible(dock_bar_->edge_trigger_hwnd());
+        }
+
+        // Layer 3: TileChrome directly above tiles
+        if (chrome_) push_visible(chrome_->hwnd());
+    }
+
+    // Layer 3: All active board tiles (docked windows AND widget tiles) in descending z_index order
     const auto& board = cfg_.active_board();
     std::vector<const TileItem*> ordered;
     ordered.reserve(board.tiles.size());
     for (const auto& t : board.tiles) {
-        if (fullscreen_tile_id_ && *fullscreen_tile_id_ == t.id) continue;
+        if (is_open_ && fullscreen_tile_id_ && *fullscreen_tile_id_ == t.id) continue;
         ordered.push_back(&t);
     }
     std::stable_sort(ordered.begin(), ordered.end(), [](const TileItem* a, const TileItem* b) {
@@ -2075,15 +2298,152 @@ void AppController::raise_top_chrome() {
     for (const auto* t : ordered) {
         if (t->kind == TileKind::Window) {
             if (t->window_handle) {
-                if (HWND dh = dock_->get_active_docked_handle(t->id)) place(dh);
+                if (HWND dh = dock_->get_active_docked_handle(t->id)) push_visible(dh);
             }
         } else {
-            if (auto it = widget_windows_.find(t->id); it != widget_windows_.end() && it->second && it->second->is_visible()) {
-                place(it->second->hwnd());
+            if (auto it = widget_windows_.find(t->id); it != widget_windows_.end() && it->second) {
+                push_visible(it->second->hwnd());
             }
         }
     }
-    if (overlay_ && overlay_->is_visible()) place(overlay_->hwnd());
+
+    // Layer 4: Board backdrop strictly at the very bottom (even during HUD close fade-out)
+    if (overlay_) push_visible(overlay_->hwnd());
+
+    if (stack.empty()) return;
+
+    // Unlock host Z-order guards on all managed windows strictly for the duration of this sync
+    struct HostZOrderScope {
+        AppController& app;
+        explicit HostZOrderScope(AppController& a) : app(a) {
+            if (app.overlay_) app.overlay_->allow_host_zorder_change();
+            if (app.dock_bar_) app.dock_bar_->allow_host_zorder_change();
+            if (app.chrome_) app.chrome_->allow_host_zorder_change();
+            for (auto& [_, w] : app.widget_windows_) {
+                if (w) w->allow_host_zorder_change();
+            }
+            ++app.popup_owner_zorder_unlock_depth_;
+        }
+        ~HostZOrderScope() {
+            --app.popup_owner_zorder_unlock_depth_;
+            for (auto& [_, w] : app.widget_windows_) {
+                if (w) w->disallow_host_zorder_change();
+            }
+            if (app.chrome_) app.chrome_->disallow_host_zorder_change();
+            if (app.dock_bar_) app.dock_bar_->disallow_host_zorder_change();
+            if (app.overlay_) app.overlay_->disallow_host_zorder_change();
+        }
+    } zorder_scope(*this);
+
+    constexpr UINT kZFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    const DWORD cur_tid = GetCurrentThreadId();
+    HWND prev = HWND_TOPMOST;
+
+    auto ensure_topmost = [&](HWND h) -> bool {
+        if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) return true;
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, kZFlags);
+        return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    };
+
+    // Place the topmost layer at HWND_TOPMOST and insert every subsequent layer strictly below
+    // its predecessor (hWndInsertAfter = prev). Contiguous same-thread runs are batched atomically
+    // via BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos to eliminate intermediate flicker.
+    size_t i = 0;
+    while (i < stack.size()) {
+        DWORD tid0 = GetWindowThreadProcessId(stack[i], nullptr);
+        if (tid0 == cur_tid) {
+            size_t run_end = i;
+            while (run_end < stack.size() && GetWindowThreadProcessId(stack[run_end], nullptr) == cur_tid) {
+                ++run_end;
+            }
+
+            // Ensure every window in the run sits in the TopMost band before relative chaining
+            bool promoted_any = false;
+            for (size_t k = i; k < run_end; ++k) {
+                if ((GetWindowLongPtrW(stack[k], GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                    ensure_topmost(stack[k]);
+                    promoted_any = true;
+                }
+            }
+
+            // Fast-path: check if the entire same-thread run is already strictly ordered below `prev`
+            bool run_needs_move = promoted_any;
+            if (!run_needs_move) {
+                HWND expected_prev = prev;
+                for (size_t k = i; k < run_end; ++k) {
+                    HWND hk = stack[k];
+                    if (expected_prev == HWND_TOPMOST) {
+                        if (GetTopWindow(nullptr) != hk) {
+                            run_needs_move = true;
+                            break;
+                        }
+                    } else if (GetWindow(hk, GW_HWNDPREV) != expected_prev) {
+                        run_needs_move = true;
+                        break;
+                    }
+                    if ((GetWindowLongPtrW(hk, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                        expected_prev = hk;
+                    }
+                }
+            }
+
+            if (!run_needs_move) {
+                for (size_t k = i; k < run_end; ++k) {
+                    if ((GetWindowLongPtrW(stack[k], GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                        prev = stack[k];
+                    }
+                }
+                i = run_end;
+                continue;
+            }
+
+            bool batch_ok = false;
+            if (run_end - i >= 2) {
+                HDWP hdwp = BeginDeferWindowPos(static_cast<int>(run_end - i));
+                if (hdwp) {
+                    HWND run_prev = prev;
+                    for (size_t k = i; k < run_end && hdwp; ++k) {
+                        HWND hk = stack[k];
+                        hdwp = DeferWindowPos(hdwp, hk, run_prev, 0, 0, 0, 0, kZFlags);
+                        if ((GetWindowLongPtrW(hk, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                            run_prev = hk;
+                        }
+                    }
+                    if (hdwp && EndDeferWindowPos(hdwp)) {
+                        prev = run_prev;
+                        batch_ok = true;
+                    }
+                }
+            }
+
+            if (!batch_ok) {
+                for (size_t k = i; k < run_end; ++k) {
+                    HWND hk = stack[k];
+                    if (prev == HWND_TOPMOST || GetWindow(hk, GW_HWNDPREV) != prev) {
+                        SetWindowPos(hk, prev, 0, 0, 0, 0, kZFlags);
+                    }
+                    if ((GetWindowLongPtrW(hk, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                        prev = hk;
+                    }
+                }
+            }
+            i = run_end;
+        } else {
+            // Cross-process / cross-thread window (e.g. docked external app or worker-thread plugin popup)
+            HWND h = stack[i];
+            bool is_topmost = ensure_topmost(h);
+            if (is_topmost) {
+                if (prev == HWND_TOPMOST || GetWindow(h, GW_HWNDPREV) != prev) {
+                    SetWindowPos(h, prev, 0, 0, 0, 0, kZFlags);
+                }
+                // Only advance `prev` if the window actually remains in the TopMost band (guards against UIPI)
+                if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                    prev = h;
+                }
+            }
+            ++i;
+        }
+    }
 }
 
 void AppController::open_picker_for_cell(int row, int col) {
@@ -2093,6 +2453,7 @@ void AppController::open_picker_for_cell(int row, int col) {
         if (res) add_tile_from_picker(*res, std::make_pair(row, col), std::nullopt);
         raise_top_chrome();
     });
+    raise_top_chrome();
     update_animation_timer_state();
 }
 
@@ -2108,6 +2469,7 @@ void AppController::open_picker_for_free(std::optional<PointF> pos_dip) {
         }
         raise_top_chrome();
     });
+    raise_top_chrome();
     update_animation_timer_state();
 }
 
@@ -2133,6 +2495,7 @@ void AppController::open_rebind_picker(const std::string& tile_id) {
         }
         raise_top_chrome();
     });
+    raise_top_chrome();
     update_animation_timer_state();
 }
 
@@ -2332,6 +2695,7 @@ bool AppController::on_space_drag_start(int sx, int sy) {
     if (!is_open_ || shutting_down_ || fullscreen_tile_id_) return false;
     if (dock_bar_->is_recording_hotkey() || dock_bar_->contains_screen_point(sx, sy)) return false;
     if (bubble_->contains_screen_point(sx, sy)) return false;
+    if (is_point_in_plugin_popup(sx, sy)) return false;
     if (context_menu_ && context_menu_->is_visible()) context_menu_->close_menu();
     if (picker_->is_visible() || plugin_mgr_ui_->is_visible() || board_name_ui_->is_visible()) return false;
 
@@ -2866,6 +3230,11 @@ void AppController::shutdown_cleanly(bool from_crash) {
     dock_bar_.reset();
     chrome_.reset();
     widget_windows_.clear();
+    {
+        std::lock_guard lock(plugin_popups_mu_);
+        plugin_popups_.clear();
+    }
+    destroy_popup_owner_window();
     overlay_.reset();
 }
 

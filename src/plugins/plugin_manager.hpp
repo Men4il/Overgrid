@@ -162,6 +162,11 @@ public:
         std::function<void(const std::string& plugin_id, const std::string& tile_id, float lx, float ly,
                            std::vector<PluginMenuItem> items, OvergridMenuSelectFn on_select, void* user_data)> on_show_context_menu;
         std::function<bool(const std::string& plugin_id, const OvergridHotkeyDescV4& desc)> on_register_hotkey;
+
+        // SDK v5 host callbacks (plugin popup layer)
+        std::function<bool(const std::string& plugin_id, HWND popup_hwnd)> on_register_popup_window;
+        std::function<void(const std::string& plugin_id, HWND popup_hwnd)> on_unregister_popup_window;
+        std::function<HWND()> on_get_popup_owner_hwnd;
     };
 
     PluginManager(bool safe_mode, ThemePalette& theme, HookPipeline& hooks, HostCallbacks cb);
@@ -256,6 +261,11 @@ private:
                                       const OvergridMenuItemV4* items, int count,
                                       OvergridMenuSelectFn on_select, void* user_data);
     static int api_register_hotkey(void* host, const char* pid, const OvergridHotkeyDescV4* desc);
+
+    // SDK v5 C ABI trampolines
+    static int api_register_popup_window(void* host, const char* pid, void* popup_hwnd);
+    static void api_unregister_popup_window(void* host, const char* pid, void* popup_hwnd);
+    static void* api_get_popup_owner_hwnd(void* host);
 
     bool safe_mode_ = false;
     ThemePalette& theme_;

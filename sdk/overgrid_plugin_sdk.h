@@ -9,6 +9,7 @@ extern "C" {
 
 #define OVERGRID_PLUGIN_ABI_VERSION 3
 #define OVERGRID_PLUGIN_ABI_VERSION_V4 4
+#define OVERGRID_PLUGIN_ABI_VERSION_V5 5
 
 typedef enum OvergridDockEdge {
     OVERGRID_DOCK_TOP = 0,
@@ -409,7 +410,7 @@ typedef struct OvergridHostApi {
     void (*resize_tile)(void* host, const char* tile_id, double width_dip, double height_dip);
     void (*register_dock_tab)(void* host, const char* plugin_id, const OvergridDockTabDesc* desc);
 
-    // v4 host extensions (abi_version == OVERGRID_PLUGIN_ABI_VERSION_V4)
+    // v4 host extensions (abi_version >= OVERGRID_PLUGIN_ABI_VERSION_V4)
     void (*register_widget_v4)(void* host, const char* plugin_id, const OvergridWidgetDescV4* desc);
     void (*register_dock_tab_v4)(void* host, const char* plugin_id, const OvergridDockTabDescV4* desc);
 
@@ -447,6 +448,17 @@ typedef struct OvergridHostApi {
                               const OvergridMenuItemV4* items, int count,
                               OvergridMenuSelectFn on_select, void* user_data);
     int  (*register_hotkey)(void* host, const char* plugin_id, const OvergridHotkeyDescV4* desc);
+
+    // v5 host extensions (abi_version >= OVERGRID_PLUGIN_ABI_VERSION_V5)
+    // Plugin popup window Z-order management:
+    // Registered top-level popup HWNDs (and windows owned by get_popup_owner_hwnd) are kept
+    // automatically in the topmost overlay popup layer (above DockBar, tiles, and board backdrop).
+    // Calling register_popup_window again on an already-registered HWND raises it to the top of
+    // the plugin popup layer. Passing popup_hwnd == NULL to unregister_popup_window unregisters
+    // all popups owned by plugin_id.
+    int   (*register_popup_window)(void* host, const char* plugin_id, void* popup_hwnd);
+    void  (*unregister_popup_window)(void* host, const char* plugin_id, void* popup_hwnd);
+    void* (*get_popup_owner_hwnd)(void* host);
 } OvergridHostApi;
 
 // Exported entry points implemented by native plugins:

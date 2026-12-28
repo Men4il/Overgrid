@@ -66,7 +66,7 @@ private:
     void unregister_plugin_hotkeys(const std::string& plugin_id);
     void unregister_all_plugin_hotkeys();
 
-    // SDK v4 lifecycle, visibility, focus & cleanup helpers
+    // SDK v4/v5 lifecycle, visibility, focus, popup layer & cleanup helpers
     void notify_plugin_tiles_on_enable(const std::string& plugin_id);
     void cleanup_plugin_runtime_resources(const std::string& plugin_id);
     void sync_plugin_tile_visibility();
@@ -74,6 +74,17 @@ private:
     TileItem* find_tile_any_board(const std::string& tile_id, BoardConfig** out_board = nullptr);
     const TileItem* find_tile_any_board(const std::string& tile_id, const BoardConfig** out_board = nullptr) const;
     void set_tile_fullscreen(const std::string& tile_id, bool fullscreen);
+
+    // SDK v5 plugin popup window layer & owner anchor
+    static LRESULT CALLBACK popup_owner_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+    void create_popup_owner_window();
+    void destroy_popup_owner_window();
+    bool is_internal_host_hwnd(HWND hwnd) const;
+    bool register_plugin_popup(const std::string& plugin_id, HWND popup_hwnd);
+    void unregister_plugin_popup(const std::string& plugin_id, HWND popup_hwnd);
+    bool is_registered_plugin_popup(HWND hwnd) const;
+    bool is_point_in_plugin_popup(int sx, int sy) const;
+    bool is_plugin_popup_foreground() const;
 
     void set_overlay_open(bool open, bool immediate = false);
     void toggle_overlay();
@@ -187,6 +198,17 @@ private:
     std::unique_ptr<PluginManagerPopup> plugin_mgr_ui_;
     std::unique_ptr<BoardNamePopup> board_name_ui_;
     std::unique_ptr<ContextMenuPopup> context_menu_;
+
+    // SDK v5 plugin popup layer state (thread-safe registry + invisible TopMost owner anchor)
+    struct PluginPopupEntry {
+        std::string plugin_id;
+        HWND hwnd = nullptr;
+    };
+    DWORD ui_thread_id_ = 0;
+    HWND popup_owner_hwnd_ = nullptr;
+    int popup_owner_zorder_unlock_depth_ = 0;
+    mutable std::mutex plugin_popups_mu_;
+    std::vector<PluginPopupEntry> plugin_popups_;
 
     // SDK v4 runtime state (surfaces, fullscreen, visibility diff cache, plugin hotkeys)
     struct TileVisCache {
