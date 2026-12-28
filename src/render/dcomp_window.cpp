@@ -252,9 +252,15 @@ bool DCompWindow::resize_swapchain(int w, int h) {
 
 bool DCompWindow::render_if_needed(bool force, bool* presented_out, bool auto_commit) {
     if (presented_out) *presented_out = false;
-    if (!hwnd_ || !IsWindowVisible(hwnd_)) return true;
+    if (rendering_ || !hwnd_ || !IsWindowVisible(hwnd_)) return true;
     if (!dirty_ && !force) return true;
     if (!ensure_gpu_resources()) return false;
+
+    struct RenderGuard {
+        bool& flag;
+        explicit RenderGuard(bool& f) : flag(f) { flag = true; }
+        ~RenderGuard() { flag = false; }
+    } render_guard(rendering_);
 
     dirty_ = false;
     d2d_dc_->SetDpi(96.0f * dpi_scale_, 96.0f * dpi_scale_);

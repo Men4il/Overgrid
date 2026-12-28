@@ -29,6 +29,7 @@ bool TileBubblePopup::create(HINSTANCE hinst) {
 
 void TileBubblePopup::open_for_tile(BoardConfig& board, TileItem& tile, float cur_w, float cur_h,
                                     int global_opacity, const MonitorInfo& mon, POINT anchor_px, Callbacks cb) {
+    bool same_visible = is_visible() && tile_ == &tile;
     board_ = &board;
     tile_ = &tile;
     cur_w_ = cur_w;
@@ -57,11 +58,11 @@ void TileBubblePopup::open_for_tile(BoardConfig& board, TileItem& tile, float cu
 
     set_bounds(tx, ty, pw, ph, mon.dpi_scale, HWND_TOPMOST);
     closing_ = false;
-    anim_active_ = true;
-    anim_start_ = now_seconds();
-    anim_from_ = 0.0f;
-    anim_to_ = 1.0f;
-    anim_t_ = 0.0f;
+    set_click_through(false);
+    if (!same_visible) {
+        anim_.snap(0.0f);
+    }
+    anim_.animate_to(1.0f, 24.0f, now_seconds());
     show(false);
     SetTimer(hwnd_, kHoverCheckTimer, 110, nullptr);
     invalidate();
@@ -72,9 +73,9 @@ void TileBubblePopup::close_bubble(bool immediate) {
     KillTimer(hwnd_, kHoverCheckTimer);
     dragging_slider_ = false;
     if (immediate) {
-        anim_active_ = false;
+        anim_.snap(0.0f);
         closing_ = false;
-        anim_t_ = 0.0f;
+        set_click_through(false);
         hide();
         board_ = nullptr;
         tile_ = nullptr;
@@ -83,33 +84,33 @@ void TileBubblePopup::close_bubble(bool immediate) {
     }
     if (closing_) return;
     closing_ = true;
-    anim_active_ = true;
-    anim_start_ = now_seconds();
-    anim_from_ = anim_t_;
-    anim_to_ = 0.0f;
+    set_click_through(true);
+    anim_.animate_to(0.0f, 26.0f, now_seconds());
+    if (!anim_.active) {
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        board_ = nullptr;
+        tile_ = nullptr;
+        if (cb_.on_closed) cb_.on_closed();
+        return;
+    }
     invalidate();
 }
 
 bool TileBubblePopup::tick(double now_sec) {
-    if (!anim_active_) return false;
-    double dur = closing_ ? 0.18 : 0.24;
-    float t = static_cast<float>((now_sec - anim_start_) / dur);
-    if (t >= 1.0f) {
-        anim_active_ = false;
-        anim_t_ = anim_to_;
-        if (closing_) {
-            closing_ = false;
-            hide();
-            board_ = nullptr;
-            tile_ = nullptr;
-            if (cb_.on_closed) cb_.on_closed();
-        }
-    } else {
-        float e = closing_ ? ease_in_out_cubic(t) : ease_out_quint(t);
-        anim_t_ = lerp(anim_from_, anim_to_, e);
+    if (!anim_.active) return false;
+    bool still = anim_.tick(now_sec);
+    if (!still && closing_) {
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        board_ = nullptr;
+        tile_ = nullptr;
+        if (cb_.on_closed) cb_.on_closed();
     }
     invalidate();
-    return anim_active_;
+    return still;
 }
 
 bool TileBubblePopup::contains_screen_point(int sx, int sy) const {
@@ -121,16 +122,17 @@ bool TileBubblePopup::contains_screen_point(int sx, int sy) const {
 
 void TileBubblePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     clicks_.clear();
-    if (!board_ || !tile_ || anim_t_ <= 0.01f) return;
+    float anim_t = anim_.value;
+    if (!board_ || !tile_ || anim_t <= 0.01f) return;
 
-    float sc = lerp(0.94f, 1.0f, anim_t_);
-    float dy = lerp(-10.0f, 0.0f, anim_t_);
+    float sc = lerp(0.94f, 1.0f, anim_t);
+    float dy = lerp(-10.0f, 0.0f, anim_t);
     dc->SetTransform(
         D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(W * 0.5f, 0.0f)) *
         D2D1::Matrix3x2F::Translation(0.0f, dy));
 
-    ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t_));
-    ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t_));
+    ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t));
+    ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t));
 
     float px = 16.0f, py = 12.0f, pw = W - 32.0f;
 
@@ -339,8 +341,10 @@ LRESULT TileBubblePopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, 
             invalidate();
             return 0;
         }
-        case WM_LBUTTONDOWN: {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
             handled = true;
+            if (closing_) return 0;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             if (tile_ && tile_->visible_when_hidden && opacity_slider_r_.contains(mouse_dip_.x, mouse_dip_.y)) {
@@ -411,6 +415,7 @@ void TilePickerPopup::create_search_edit() {
 void TilePickerPopup::open(const MonitorInfo& mon, const std::unordered_set<HWND>& exclude_handles,
                            bool windows_only, const std::string& initial_search,
                            std::function<void(std::optional<Result>)> on_done) {
+    bool was_visible = is_visible();
     exclude_ = exclude_handles;
     windows_only_ = windows_only;
     on_done_ = std::move(on_done);
@@ -433,13 +438,17 @@ void TilePickerPopup::open(const MonitorInfo& mon, const std::unordered_set<HWND
         int eh = static_cast<int>(std::lround(26.0f * dpi_scale_));
         MoveWindow(search_edit_, ex, ey, ew, eh, TRUE);
         SetWindowTextW(search_edit_, utf8_to_wide(initial_search).c_str());
+        ShowWindow(search_edit_, SW_SHOW);
     }
 
     refresh_windows();
     opening_ = true;
-    anim_active_ = true;
-    anim_start_ = now_seconds();
-    anim_t_ = 0.0f;
+    closing_ = false;
+    set_click_through(false);
+    if (!was_visible) {
+        anim_.snap(0.0f);
+    }
+    anim_.animate_to(1.0f, 24.0f, now_seconds());
     show(true);
     SetForegroundWindow(hwnd_);
     if (search_edit_) SetFocus(search_edit_);
@@ -455,19 +464,42 @@ bool TilePickerPopup::contains_screen_point(int sx, int sy) const {
 }
 
 bool TilePickerPopup::tick(double now_sec) {
-    if (!anim_active_) return false;
-    float t = static_cast<float>((now_sec - anim_start_) / 0.23);
-    if (t >= 1.0f) { anim_active_ = false; anim_t_ = 1.0f; }
-    else { anim_t_ = ease_out_quint(t); }
+    if (!anim_.active) return false;
+    bool still = anim_.tick(now_sec);
+    if (!still && closing_) {
+        closing_ = false;
+        set_click_through(false);
+        hide();
+    }
     invalidate();
-    return anim_active_;
+    return still;
 }
 
-void TilePickerPopup::close_picker(bool emit_cancel) {
+void TilePickerPopup::close_picker(bool emit_cancel, bool immediate) {
     if (!is_visible()) return;
-    hide();
     auto cb = std::move(on_done_);
     on_done_ = nullptr;
+    if (search_edit_) ShowWindow(search_edit_, SW_HIDE);
+    if (immediate) {
+        anim_.snap(0.0f);
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        if (emit_cancel && cb) cb(std::nullopt);
+        return;
+    }
+    if (!closing_) {
+        closing_ = true;
+        set_click_through(true);
+        anim_.animate_to(0.0f, 26.0f, now_seconds());
+        if (!anim_.active) {
+            closing_ = false;
+            set_click_through(false);
+            hide();
+        } else {
+            invalidate();
+        }
+    }
     if (emit_cancel && cb) cb(std::nullopt);
 }
 
@@ -498,14 +530,17 @@ void TilePickerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     clicks_.clear();
     row_rects_.clear();
 
-    float sc = lerp(0.95f, 1.0f, anim_t_);
-    float dy = lerp(10.0f, 0.0f, anim_t_);
+    float anim_t = anim_.value;
+    if (anim_t <= 0.005f) return;
+
+    float sc = lerp(0.95f, 1.0f, anim_t);
+    float dy = lerp(10.0f, 0.0f, anim_t);
     dc->SetTransform(
         D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(W * 0.5f, H * 0.5f)) *
         D2D1::Matrix3x2F::Translation(0.0f, dy));
 
-    ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t_));
-    ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t_));
+    ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t));
+    ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t));
 
     float px = 18.0f, py = 14.0f, pw = W - 36.0f;
     ui_draw::draw_text(dc, gpu_, windows_only_ ? "Привязать окно Windows" : "Добавить окно или виджет",
@@ -533,15 +568,15 @@ void TilePickerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
         ui_draw::IconId in = ui_draw::IconId::Notes;
         ui_draw::IconId it = ui_draw::IconId::Timer;
         widget_btn("Медиа", &im, [this] {
-            auto cb = std::move(on_done_); on_done_ = nullptr; hide();
+            auto cb = std::move(on_done_); on_done_ = nullptr; close_picker(false, false);
             if (cb) cb(Result{ TileKind::MediaWidget });
         });
         widget_btn("Заметки", &in, [this] {
-            auto cb = std::move(on_done_); on_done_ = nullptr; hide();
+            auto cb = std::move(on_done_); on_done_ = nullptr; close_picker(false, false);
             if (cb) cb(Result{ TileKind::NotesWidget });
         });
         widget_btn("Таймер", &it, [this] {
-            auto cb = std::move(on_done_); on_done_ = nullptr; hide();
+            auto cb = std::move(on_done_); on_done_ = nullptr; close_picker(false, false);
             if (cb) cb(Result{ TileKind::TimerWidget });
         });
 
@@ -549,7 +584,7 @@ void TilePickerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
             if (wx + 108.0f > px + pw) break;
             auto captured = pw_item;
             widget_btn(pw_item.display_name, nullptr, [this, captured] {
-                auto cb = std::move(on_done_); on_done_ = nullptr; hide();
+                auto cb = std::move(on_done_); on_done_ = nullptr; close_picker(false, false);
                 if (cb) {
                     Result res;
                     res.kind = TileKind::PluginWidget;
@@ -610,7 +645,7 @@ void TilePickerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     clicks_.push_back({ b_ok, [this] {
         if (selected_idx_ >= 0 && selected_idx_ < static_cast<int>(filtered_.size())) {
             auto win = filtered_[selected_idx_];
-            auto cb = std::move(on_done_); on_done_ = nullptr; hide();
+            auto cb = std::move(on_done_); on_done_ = nullptr; close_picker(false, false);
             if (cb) cb(Result{ TileKind::Window, win });
         }
     }});
@@ -644,6 +679,7 @@ LRESULT TilePickerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, 
         }
         case WM_LBUTTONDOWN: {
             handled = true;
+            if (closing_) return 0;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             for (const auto& [rr, idx] : row_rects_) {
@@ -664,13 +700,21 @@ LRESULT TilePickerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, 
         }
         case WM_LBUTTONDBLCLK: {
             handled = true;
+            if (closing_) return 0;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             for (const auto& [rr, idx] : row_rects_) {
                 if (rr.contains(mouse_dip_.x, mouse_dip_.y) && idx < static_cast<int>(filtered_.size())) {
                     auto win = filtered_[idx];
-                    auto cb = std::move(on_done_); on_done_ = nullptr; hide();
+                    auto cb = std::move(on_done_); on_done_ = nullptr; close_picker(false, false);
                     if (cb) cb(Result{ TileKind::Window, win });
+                    return 0;
+                }
+            }
+            auto copy = clicks_;
+            for (const auto& c : copy) {
+                if (c.r.contains(mouse_dip_.x, mouse_dip_.y)) {
+                    if (c.fn) c.fn();
                     return 0;
                 }
             }
@@ -684,7 +728,7 @@ LRESULT TilePickerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, 
             return 0;
         }
         case WM_ACTIVATE: {
-            if (LOWORD(wparam) == WA_INACTIVE && !opening_ && is_visible()) {
+            if (LOWORD(wparam) == WA_INACTIVE && !opening_ && is_open()) {
                 HWND other = reinterpret_cast<HWND>(lparam);
                 if (!other || (other != hwnd_ && !IsChild(hwnd_, other))) {
                     close_picker(true);
@@ -720,6 +764,7 @@ bool PluginManagerPopup::create(HINSTANCE hinst) {
 
 void PluginManagerPopup::open(const MonitorInfo& mon, Callbacks cb, Tab initial_tab,
                               const std::string& initial_search) {
+    bool was_visible = is_visible();
     cb_ = std::move(cb);
     active_tab_ = initial_tab;
     search_focused_ = false;
@@ -737,9 +782,12 @@ void PluginManagerPopup::open(const MonitorInfo& mon, Callbacks cb, Tab initial_
     int py = mon.bounds.top + ((mon.bounds.bottom - mon.bounds.top) - ph) / 2;
 
     set_bounds(px, py, pw, ph, mon.dpi_scale, HWND_TOPMOST);
-    anim_active_ = true;
-    anim_start_ = now_seconds();
-    anim_t_ = 0.0f;
+    closing_ = false;
+    set_click_through(false);
+    if (!was_visible) {
+        anim_.snap(0.0f);
+    }
+    anim_.animate_to(1.0f, 24.0f, now_seconds());
     show(true);
     SetForegroundWindow(hwnd_);
     invalidate();
@@ -761,20 +809,44 @@ void PluginManagerPopup::set_tab(Tab tab) {
 }
 
 bool PluginManagerPopup::tick(double now_sec) {
-    if (!anim_active_) return false;
-    float t = static_cast<float>((now_sec - anim_start_) / 0.23);
-    if (t >= 1.0f) { anim_active_ = false; anim_t_ = 1.0f; }
-    else { anim_t_ = ease_out_quint(t); }
+    if (!anim_.active) return false;
+    bool still = anim_.tick(now_sec);
+    if (!still && closing_) {
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        release_gpu_resources();
+        if (cb_.on_closed) cb_.on_closed();
+    }
     invalidate();
-    return anim_active_;
+    return still;
 }
 
-void PluginManagerPopup::close_dialog() {
+void PluginManagerPopup::close_dialog(bool immediate) {
     if (!is_visible()) return;
     search_focused_ = false;
-    hide();
-    release_gpu_resources();
-    if (cb_.on_closed) cb_.on_closed();
+    if (immediate) {
+        anim_.snap(0.0f);
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        release_gpu_resources();
+        if (cb_.on_closed) cb_.on_closed();
+        return;
+    }
+    if (closing_) return;
+    closing_ = true;
+    set_click_through(true);
+    anim_.animate_to(0.0f, 26.0f, now_seconds());
+    if (!anim_.active) {
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        release_gpu_resources();
+        if (cb_.on_closed) cb_.on_closed();
+        return;
+    }
+    invalidate();
 }
 
 void PluginManagerPopup::browse_and_install() {
@@ -798,13 +870,16 @@ void PluginManagerPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     clicks_.clear();
     search_rect_ = {};
 
-    float sc = lerp(0.95f, 1.0f, anim_t_);
-    float dy = lerp(10.0f, 0.0f, anim_t_);
+    float anim_t = anim_.value;
+    if (anim_t <= 0.005f) return;
+
+    float sc = lerp(0.95f, 1.0f, anim_t);
+    float dy = lerp(10.0f, 0.0f, anim_t);
     dc->SetTransform(
         D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(W * 0.5f, H * 0.5f)) *
         D2D1::Matrix3x2F::Translation(0.0f, dy));
-    ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t_));
-    ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t_));
+    ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t));
+    ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 18.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t));
 
     float px = 18.0f, py = 14.0f, pw = W - 36.0f;
 
@@ -1248,8 +1323,10 @@ LRESULT PluginManagerPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lpara
             invalidate();
             return 0;
         }
-        case WM_LBUTTONDOWN: {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
             handled = true;
+            if (closing_) return 0;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             auto copy = clicks_;
@@ -1343,6 +1420,7 @@ bool BoardNamePopup::create(HINSTANCE hinst) {
 void BoardNamePopup::open(const MonitorInfo& mon, const std::string& title, const std::string& initial_value,
                           std::function<void(std::optional<std::string>)> on_done,
                           size_t max_len, float width_dip) {
+    bool was_visible = is_visible();
     title_ = title;
     on_done_ = std::move(on_done);
     max_len_ = std::max<size_t>(16, max_len);
@@ -1364,9 +1442,12 @@ void BoardNamePopup::open(const MonitorInfo& mon, const std::string& title, cons
 
     set_bounds(px, py, pw, ph, mon.dpi_scale, HWND_TOPMOST);
     input_rect_ = { 18.0f, 52.0f, w_dip - 36.0f, 34.0f };
-    anim_active_ = true;
-    anim_start_ = now_seconds();
-    anim_t_ = 0.0f;
+    closing_ = false;
+    set_click_through(false);
+    if (!was_visible) {
+        anim_.snap(0.0f);
+    }
+    anim_.animate_to(1.0f, 25.0f, now_seconds());
     show(true);
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
@@ -1375,23 +1456,47 @@ void BoardNamePopup::open(const MonitorInfo& mon, const std::string& title, cons
 }
 
 bool BoardNamePopup::tick(double now_sec) {
-    if (!anim_active_) return false;
-    float t = static_cast<float>((now_sec - anim_start_) / 0.22);
-    if (t >= 1.0f) { anim_active_ = false; anim_t_ = 1.0f; }
-    else { anim_t_ = ease_out_quint(t); }
+    if (!anim_.active) return false;
+    bool still = anim_.tick(now_sec);
+    if (!still && closing_) {
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        release_gpu_resources();
+    }
     invalidate();
-    return anim_active_;
+    return still;
 }
 
-void BoardNamePopup::close_dialog(bool emit_cancel) {
+void BoardNamePopup::close_dialog(bool emit_cancel, bool immediate) {
     if (!is_visible()) return;
     KillTimer(hwnd_, kCaretTimerId);
     dragging_text_ = false;
     if (GetCapture() == hwnd_) ReleaseCapture();
-    hide();
-    release_gpu_resources();
     auto cb = std::move(on_done_);
     on_done_ = nullptr;
+    if (immediate) {
+        anim_.snap(0.0f);
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        release_gpu_resources();
+        if (emit_cancel && cb) cb(std::nullopt);
+        return;
+    }
+    if (!closing_) {
+        closing_ = true;
+        set_click_through(true);
+        anim_.animate_to(0.0f, 27.0f, now_seconds());
+        if (!anim_.active) {
+            closing_ = false;
+            set_click_through(false);
+            hide();
+            release_gpu_resources();
+        } else {
+            invalidate();
+        }
+    }
     if (emit_cancel && cb) cb(std::nullopt);
 }
 
@@ -1402,8 +1507,19 @@ void BoardNamePopup::confirm() {
     std::string val = wide_to_utf8(text_);
     auto cb = std::move(on_done_);
     on_done_ = nullptr;
-    hide();
-    release_gpu_resources();
+    if (!closing_) {
+        closing_ = true;
+        set_click_through(true);
+        anim_.animate_to(0.0f, 27.0f, now_seconds());
+        if (!anim_.active) {
+            closing_ = false;
+            set_click_through(false);
+            hide();
+            release_gpu_resources();
+        } else {
+            invalidate();
+        }
+    }
     if (cb) cb(val);
 }
 
@@ -1508,20 +1624,23 @@ void BoardNamePopup::reset_caret_blink() {
 }
 
 void BoardNamePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
-    float sc = lerp(0.95f, 1.0f, anim_t_);
-    float dy = lerp(8.0f, 0.0f, anim_t_);
+    float anim_t = anim_.value;
+    if (anim_t <= 0.005f) return;
+
+    float sc = lerp(0.95f, 1.0f, anim_t);
+    float dy = lerp(8.0f, 0.0f, anim_t);
     dc->SetTransform(
         D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(W * 0.5f, H * 0.5f)) *
         D2D1::Matrix3x2F::Translation(0.0f, dy));
-    ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t_));
-    ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t_));
+    ui_draw::fill_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t));
+    ui_draw::stroke_rounded_rect(dc, { 2, 2, W - 4, H - 4 }, 16.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t));
 
-    ui_draw::draw_text(dc, gpu_, title_, { 18.0f, 14.0f, W - 36.0f, 24.0f }, 14.0f, theme_.text_primary.with_alpha(anim_t_), FontStyleKey::SemiBold);
+    ui_draw::draw_text(dc, gpu_, title_, { 18.0f, 14.0f, W - 36.0f, 24.0f }, 14.0f, theme_.text_primary.with_alpha(anim_t), FontStyleKey::SemiBold);
 
     input_rect_ = { 18.0f, 52.0f, W - 36.0f, 34.0f };
-    ui_draw::fill_rounded_rect(dc, input_rect_, 9.0f, theme_.input_bg.with_alpha(theme_.input_bg.a * anim_t_));
+    ui_draw::fill_rounded_rect(dc, input_rect_, 9.0f, theme_.input_bg.with_alpha(theme_.input_bg.a * anim_t));
     ColorF border = focused_ ? theme_.border_accent : theme_.border_subtle;
-    ui_draw::stroke_rounded_rect(dc, input_rect_, 9.0f, focused_ ? 1.5f : 1.0f, border.with_alpha(border.a * anim_t_));
+    ui_draw::stroke_rounded_rect(dc, input_rect_, 9.0f, focused_ ? 1.5f : 1.0f, border.with_alpha(border.a * anim_t));
 
     // GPU-rendered Direct2D text field (works seamlessly inside WS_EX_NOREDIRECTIONBITMAP!)
     RectF text_clip = input_rect_.inset(10.0f, 2.0f);
@@ -1539,16 +1658,16 @@ void BoardNamePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
             SUCCEEDED(layout->HitTestTextPosition(static_cast<UINT32>(s1), FALSE, &x1, &y1, &m1))) {
             RectF sel_r{ text_clip.x + x0 - scroll_x_, input_rect_.y + 6.0f,
                          std::max(2.0f, x1 - x0), input_rect_.h - 12.0f };
-            ui_draw::fill_rounded_rect(dc, sel_r, 4.0f, theme_.accent_primary.with_alpha(0.45f * anim_t_));
+            ui_draw::fill_rounded_rect(dc, sel_r, 4.0f, theme_.accent_primary.with_alpha(0.45f * anim_t));
         }
     }
 
     if (text_.empty()) {
         ui_draw::draw_text(dc, gpu_, "Введите текст...", text_clip, 13.0f,
-                           theme_.text_muted.with_alpha(theme_.text_muted.a * anim_t_));
+                           theme_.text_muted.with_alpha(theme_.text_muted.a * anim_t));
     } else if (layout) {
         ComPtr<ID2D1SolidColorBrush> text_brush;
-        if (SUCCEEDED(dc->CreateSolidColorBrush(theme_.text_primary.with_alpha(anim_t_).d2d(), &text_brush))) {
+        if (SUCCEEDED(dc->CreateSolidColorBrush(theme_.text_primary.with_alpha(anim_t).d2d(), &text_brush))) {
             dc->DrawTextLayout(D2D1::Point2F(text_clip.x - scroll_x_, input_rect_.y),
                                layout.Get(), text_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
@@ -1561,7 +1680,7 @@ void BoardNamePopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
             DWRITE_HIT_TEST_METRICS m{};
             if (SUCCEEDED(layout->HitTestTextPosition(static_cast<UINT32>(caret_), FALSE, &cx, &cy, &m))) {
                 RectF caret_r{ text_clip.x + cx - scroll_x_, input_rect_.y + 7.0f, 1.5f, input_rect_.h - 14.0f };
-                ui_draw::fill_rounded_rect(dc, caret_r, 0.75f, theme_.text_primary.with_alpha(anim_t_));
+                ui_draw::fill_rounded_rect(dc, caret_r, 0.75f, theme_.text_primary.with_alpha(anim_t));
             }
         }
     }
@@ -1625,6 +1744,7 @@ LRESULT BoardNamePopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, b
         }
         case WM_LBUTTONDOWN: {
             handled = true;
+            if (closing_) return 0;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             if (btn_ok_.contains(mouse_dip_.x, mouse_dip_.y)) {
@@ -1652,8 +1772,17 @@ LRESULT BoardNamePopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, b
         }
         case WM_LBUTTONDBLCLK: {
             handled = true;
+            if (closing_) return 0;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+            if (btn_ok_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                confirm();
+                return 0;
+            }
+            if (btn_cancel_.contains(mouse_dip_.x, mouse_dip_.y)) {
+                close_dialog(true);
+                return 0;
+            }
             if (input_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
                 SetFocus(hwnd_);
                 focused_ = true;
@@ -1856,33 +1985,58 @@ void ContextMenuPopup::open(const MonitorInfo& mon, POINT screen_px, std::string
     if (ty < mon.bounds.top + pad) ty = mon.bounds.top + pad;
 
     set_bounds(tx, ty, pw, ph, mon.dpi_scale, HWND_TOPMOST);
-    anim_active_ = true;
-    anim_start_ = now_seconds();
-    anim_t_ = 0.0f;
+    bool was_visible = is_visible();
+    closing_ = false;
+    set_click_through(false);
+    if (!was_visible) {
+        anim_.snap(0.0f);
+    }
+    anim_.animate_to(1.0f, 30.0f, now_seconds());
     show(true);
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
     invalidate();
 }
 
-void ContextMenuPopup::close_menu() {
+void ContextMenuPopup::close_menu(bool immediate) {
     if (!is_visible() && items_.empty()) return;
-    anim_active_ = false;
-    anim_t_ = 0.0f;
-    hide();
-    owner_plugin_id_.clear();
-    items_.clear();
-    hits_.clear();
-    hovered_index_ = -1;
     auto closed_cb = std::move(on_closed_);
     on_select_ = nullptr;
     on_closed_ = nullptr;
+    if (immediate) {
+        anim_.snap(0.0f);
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        owner_plugin_id_.clear();
+        items_.clear();
+        hits_.clear();
+        hovered_index_ = -1;
+        if (closed_cb) closed_cb();
+        return;
+    }
+    if (!closing_) {
+        closing_ = true;
+        set_click_through(true);
+        anim_.animate_to(0.0f, 32.0f, now_seconds());
+        if (!anim_.active) {
+            closing_ = false;
+            set_click_through(false);
+            hide();
+            owner_plugin_id_.clear();
+            items_.clear();
+            hits_.clear();
+            hovered_index_ = -1;
+        } else {
+            invalidate();
+        }
+    }
     if (closed_cb) closed_cb();
 }
 
 void ContextMenuPopup::close_for_plugin(const std::string& plugin_id) {
     if (!owner_plugin_id_.empty() && owner_plugin_id_ == plugin_id) {
-        close_menu();
+        close_menu(true);
     }
 }
 
@@ -1894,28 +2048,32 @@ bool ContextMenuPopup::contains_screen_point(int sx, int sy) const {
 }
 
 bool ContextMenuPopup::tick(double now_sec) {
-    if (!anim_active_) return false;
-    float t = static_cast<float>((now_sec - anim_start_) / 0.14);
-    if (t >= 1.0f) {
-        anim_active_ = false;
-        anim_t_ = 1.0f;
-    } else {
-        anim_t_ = ease_out_quint(t);
+    if (!anim_.active) return false;
+    bool still = anim_.tick(now_sec);
+    if (!still && closing_) {
+        closing_ = false;
+        set_click_through(false);
+        hide();
+        owner_plugin_id_.clear();
+        items_.clear();
+        hits_.clear();
+        hovered_index_ = -1;
     }
     invalidate();
-    return anim_active_;
+    return still;
 }
 
 void ContextMenuPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
     hits_.clear();
-    if (items_.empty() || anim_t_ <= 0.01f) return;
+    float anim_t = anim_.value;
+    if (items_.empty() || anim_t <= 0.01f) return;
 
-    float sc = lerp(0.95f, 1.0f, anim_t_);
+    float sc = lerp(0.95f, 1.0f, anim_t);
     dc->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(0.0f, 0.0f)));
 
     RectF shell{ 1.5f, 1.5f, std::max(1.0f, W - 3.0f), std::max(1.0f, H - 3.0f) };
-    ui_draw::fill_rounded_rect(dc, shell, 12.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t_));
-    ui_draw::stroke_rounded_rect(dc, shell, 12.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t_));
+    ui_draw::fill_rounded_rect(dc, shell, 12.0f, theme_.surface_base.with_alpha(theme_.surface_base.a * anim_t));
+    ui_draw::stroke_rounded_rect(dc, shell, 12.0f, 1.0f, theme_.border_accent.with_alpha(theme_.border_accent.a * anim_t));
 
     bool any_lead = false;
     for (const auto& it : items_) {
@@ -1933,7 +2091,7 @@ void ContextMenuPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
         const auto& it = items_[i];
         if (it.is_separator) {
             ui_draw::fill_rounded_rect(dc, { 12.0f, y + 4.0f, W - 24.0f, 1.0f }, 0.5f,
-                                       theme_.border_subtle.with_alpha(0.65f * anim_t_));
+                                       theme_.border_subtle.with_alpha(0.65f * anim_t));
             y += kSepH;
             continue;
         }
@@ -1941,18 +2099,18 @@ void ContextMenuPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
         RectF row{ 6.0f, y, W - 12.0f, kItemH };
         bool hov = !it.is_disabled && row.contains(mouse_dip_.x, mouse_dip_.y);
         if (hov) {
-            ui_draw::fill_rounded_rect(dc, row, 7.0f, theme_.control_hover.with_alpha(anim_t_));
+            ui_draw::fill_rounded_rect(dc, row, 7.0f, theme_.control_hover.with_alpha(anim_t));
         }
 
         ColorF fg = it.is_disabled ? theme_.text_muted : theme_.text_primary;
-        fg = fg.with_alpha(fg.a * anim_t_);
+        fg = fg.with_alpha(fg.a * anim_t);
 
         float text_x = row.x + 10.0f;
         if (any_lead) {
             RectF lead_r{ row.x + 8.0f, row.y + 6.0f, 18.0f, 18.0f };
             if (it.is_checked) {
                 ui_draw::draw_icon(dc, ui_draw::IconId::Check, lead_r.inset(2.0f, 2.0f),
-                                   theme_.accent_glow.with_alpha(anim_t_), 2.0f);
+                                   theme_.accent_glow.with_alpha(anim_t), 2.0f);
             } else if (!it.icon.empty()) {
                 ui_draw::draw_text(dc, gpu_, it.icon, lead_r, 12.0f, fg, FontStyleKey::Regular,
                                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -1975,7 +2133,7 @@ void ContextMenuPopup::on_render(ID2D1DeviceContext* dc, float W, float H) {
 LRESULT ContextMenuPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) {
     switch (msg) {
         case WM_ACTIVATE: {
-            if (LOWORD(wparam) == WA_INACTIVE && is_visible()) {
+            if (LOWORD(wparam) == WA_INACTIVE && is_open()) {
                 close_menu();
             }
             break;
@@ -2015,6 +2173,7 @@ LRESULT ContextMenuPopup::handle_message(UINT msg, WPARAM wparam, LPARAM lparam,
         case WM_LBUTTONUP:
         case WM_RBUTTONUP: {
             handled = true;
+            if (closing_) return 0;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             int picked_id = 0;

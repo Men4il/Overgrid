@@ -81,8 +81,8 @@ public:
 
     // Advances open/close transition animation; returns true while still animating
     bool tick_animation(double now_sec);
-    bool is_animating() const { return anim_active_ || edge_ind_anim_; }
-    float transition_progress() const { return anim_value_; }
+    bool is_animating() const { return open_anim_.active || edge_ind_anim_; }
+    float transition_progress() const { return open_anim_.value; }
 
 protected:
     void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
@@ -104,12 +104,8 @@ private:
     std::string drag_tile_id_;
     bool drag_is_live_ = false;
 
-    // Open/close transition animation state
-    bool anim_active_ = false;
-    double anim_start_ = 0.0;
-    float anim_from_ = 1.0f;
-    float anim_to_ = 1.0f;
-    float anim_value_ = 1.0f;
+    // Open/close transition animation state (C1-continuous interruptible spring)
+    SpringAnim open_anim_{ 1.0f, 0.0f, 1.0f, 22.0f, 0.0, false };
     bool edge_ind_anim_ = false;
     float edge_ind_alpha_ = 0.0f;
     double last_tick_sec_ = 0.0;

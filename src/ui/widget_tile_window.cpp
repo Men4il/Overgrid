@@ -976,11 +976,13 @@ LRESULT WidgetTileWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam,
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             if (cb_.on_activated) cb_.on_activated(tile_id_);
-            dispatch_plugin_pointer(
-                OVERGRID_POINTER_DOUBLE_CLICK, OVERGRID_BTN_LEFT,
-                mouse_dip_.x - 0.5f, mouse_dip_.y - 0.5f,
-                buttons_mask_from_wparam(wparam) | (1u << OVERGRID_BTN_LEFT));
-            return 0;
+            if (dispatch_plugin_pointer(
+                    OVERGRID_POINTER_DOUBLE_CLICK, OVERGRID_BTN_LEFT,
+                    mouse_dip_.x - 0.5f, mouse_dip_.y - 0.5f,
+                    buttons_mask_from_wparam(wparam) | (1u << OVERGRID_BTN_LEFT))) {
+                return 0;
+            }
+            return handle_message(WM_LBUTTONDOWN, wparam, lparam, handled);
         }
         case WM_LBUTTONUP: {
             widgets_.handle_mouse_up();

@@ -54,6 +54,7 @@ protected:
     int phys_h_ = 0;
     float dpi_scale_ = 1.0f;
     bool dirty_ = true;
+    bool rendering_ = false;
 
 private:
     static LRESULT CALLBACK static_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);

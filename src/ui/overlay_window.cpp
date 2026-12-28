@@ -93,15 +93,9 @@ void OverlayWindow::set_overlay_open(bool open, bool immediate) {
     }
 
     if (immediate) {
-        anim_active_ = false;
-        anim_value_ = open ? 1.0f : 0.0f;
-        anim_from_ = anim_value_;
-        anim_to_ = anim_value_;
+        open_anim_.snap(open ? 1.0f : 0.0f);
     } else {
-        anim_active_ = true;
-        anim_start_ = now_seconds();
-        anim_from_ = anim_value_;
-        anim_to_ = open ? 1.0f : 0.0f;
+        open_anim_.animate_to(open ? 1.0f : 0.0f, open ? 22.0f : 26.0f, now_seconds());
     }
 
     if (open) {
@@ -110,7 +104,7 @@ void OverlayWindow::set_overlay_open(bool open, bool immediate) {
             SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-    } else if (immediate) {
+    } else if (immediate || !open_anim_.active) {
         // Widgets are hosted in dedicated WidgetTileWindow instances; OverlayWindow can always hide when closed
         hide();
     } else {
@@ -125,19 +119,12 @@ bool OverlayWindow::tick_animation(double now_sec) {
     double dt = last_tick_sec_ > 0.0 ? std::clamp(now_sec - last_tick_sec_, 0.001, 0.05) : 0.016;
     last_tick_sec_ = now_sec;
 
-    if (anim_active_) {
-        double dur = is_open_ ? 0.28 : 0.21;
-        float t = static_cast<float>((now_sec - anim_start_) / dur);
-        if (t >= 1.0f) {
-            anim_active_ = false;
-            anim_value_ = anim_to_;
-            if (!is_open_) {
-                hide();
-            }
-        } else {
-            float eased = is_open_ ? ease_out_quint(t) : ease_in_out_cubic(t);
-            anim_value_ = lerp(anim_from_, anim_to_, eased);
+    if (open_anim_.active) {
+        bool still = open_anim_.tick(now_sec);
+        if (still) {
             active = true;
+        } else if (!is_open_) {
+            hide();
         }
         invalidate();
     }
@@ -190,7 +177,7 @@ void OverlayWindow::sync_notes_editors() {
 
 void OverlayWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
     const auto& board = cfg_.active_board();
-    float open_alpha = anim_value_;
+    float open_alpha = open_anim_.value;
 
     // 1. Backdrop + Cached GPU Dot Pattern + 5px Caelestia Outer Rim (Open Mode / Transition)
     if (open_alpha > 0.01f) {
@@ -219,7 +206,7 @@ void OverlayWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
     }
 
     // Subtle smooth scale-in/out on the workspace during open/close transition
-    if (anim_active_ && open_alpha > 0.01f) {
+    if (open_anim_.active && open_alpha > 0.01f) {
         float sc = lerp(0.978f, 1.0f, open_alpha);
         dc->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(W * 0.5f, H * 0.5f)));
     }
@@ -579,14 +566,16 @@ LRESULT OverlayWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
         }
         case WM_LBUTTONDBLCLK: {
             if (!is_open_) break;
-            handled = true;
-            mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
-                           static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
             if (cfg_.active_board().is_board_mode && cb_.on_board_double_click) {
+                handled = true;
+                mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
+                               static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
                 RectF ws = workspace_rect_dip();
                 cb_.on_board_double_click(mouse_dip_.x - ws.x, mouse_dip_.y - ws.y);
+                return 0;
             }
-            return 0;
+            // In Grid mode, treat double-clicks as rapid clicks so empty cell / rebind clicks always register
+            return handle_message(WM_LBUTTONDOWN, wparam, lparam, handled);
         }
         case WM_LBUTTONUP:
         case WM_CAPTURECHANGED: {

@@ -35,9 +35,11 @@ public:
     void open_for_tile(BoardConfig& board, TileItem& tile, float cur_w, float cur_h,
                        int global_opacity, const MonitorInfo& mon, POINT anchor_px, Callbacks cb);
     void close_bubble(bool immediate = false);
+    bool is_open() const { return is_visible() && !closing_; }
+    bool is_open_for_tile(const std::string& tile_id) const { return is_visible() && !closing_ && tile_ && tile_->id == tile_id; }
     bool contains_screen_point(int sx, int sy) const;
     bool tick(double now_sec);
-    bool is_animating() const { return anim_active_; }
+    bool is_animating() const { return anim_.active; }
 
 protected:
     void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
@@ -60,12 +62,8 @@ private:
     bool dragging_slider_ = false;
     bool mouse_entered_ = false;
     double opened_sec_ = 0.0;
-    bool anim_active_ = false;
+    SpringAnim anim_;
     bool closing_ = false;
-    double anim_start_ = 0.0;
-    float anim_from_ = 0.0f;
-    float anim_to_ = 1.0f;
-    float anim_t_ = 1.0f;
     std::vector<ClickItem> clicks_;
 
     static constexpr UINT_PTR kHoverCheckTimer = 4201;
@@ -90,10 +88,11 @@ public:
     void open(const MonitorInfo& mon, const std::unordered_set<HWND>& exclude_handles,
               bool windows_only, const std::string& initial_search,
               std::function<void(std::optional<Result>)> on_done);
-    void close_picker(bool emit_cancel = true);
+    void close_picker(bool emit_cancel = true, bool immediate = false);
+    bool is_open() const { return is_visible() && !closing_; }
     bool contains_screen_point(int sx, int sy) const;
     bool tick(double now_sec);
-    bool is_animating() const { return anim_active_; }
+    bool is_animating() const { return anim_.active; }
 
 protected:
     void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
@@ -118,9 +117,8 @@ private:
     int selected_idx_ = -1;
     int scroll_offset_ = 0;
     PointF mouse_dip_{ -1000, -1000 };
-    bool anim_active_ = false;
-    double anim_start_ = 0.0;
-    float anim_t_ = 1.0f;
+    SpringAnim anim_;
+    bool closing_ = false;
     bool opening_ = false;
     std::function<void(std::optional<Result>)> on_done_;
 
@@ -159,9 +157,10 @@ public:
     void open(const MonitorInfo& mon, Callbacks cb, Tab initial_tab = Tab::Installed,
               const std::string& initial_search = {});
     void set_tab(Tab tab);
-    void close_dialog();
+    void close_dialog(bool immediate = false);
+    bool is_open() const { return is_visible() && !closing_; }
     bool tick(double now_sec);
-    bool is_animating() const { return anim_active_; }
+    bool is_animating() const { return anim_.active; }
 
 protected:
     void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
@@ -188,9 +187,8 @@ private:
     PointF mouse_dip_{ -1000, -1000 };
     int installed_scroll_ = 0;
     int catalog_scroll_ = 0;
-    bool anim_active_ = false;
-    double anim_start_ = 0.0;
-    float anim_t_ = 1.0f;
+    SpringAnim anim_;
+    bool closing_ = false;
 
     struct ClickItem { RectF r; std::function<void()> fn; };
     std::vector<ClickItem> clicks_;
@@ -206,9 +204,11 @@ public:
     void open(const MonitorInfo& mon, const std::string& title, const std::string& initial_value,
               std::function<void(std::optional<std::string>)> on_done,
               size_t max_len = 64, float width_dip = 360.0f);
-    void close_dialog(bool emit_cancel = true);
+    void close_dialog(bool emit_cancel = true, bool immediate = false);
+    bool is_open() const { return is_visible() && !closing_; }
+    const std::string& current_title() const { return title_; }
     bool tick(double now_sec);
-    bool is_animating() const { return anim_active_; }
+    bool is_animating() const { return anim_.active; }
 
 protected:
     void on_render(ID2D1DeviceContext* dc, float width_dip, float height_dip) override;
@@ -238,9 +238,8 @@ private:
     bool dragging_text_ = false;
     double caret_blink_start_ = 0.0;
     PointF mouse_dip_{ -1000, -1000 };
-    bool anim_active_ = false;
-    double anim_start_ = 0.0;
-    float anim_t_ = 1.0f;
+    SpringAnim anim_;
+    bool closing_ = false;
     RectF input_rect_{};
     RectF btn_ok_{};
     RectF btn_cancel_{};
@@ -257,11 +256,12 @@ public:
               std::vector<PluginMenuItem> items,
               std::function<void(int item_id)> on_select,
               std::function<void()> on_closed);
-    void close_menu();
+    void close_menu(bool immediate = false);
     void close_for_plugin(const std::string& plugin_id);
+    bool is_open() const { return is_visible() && !closing_; }
     bool contains_screen_point(int sx, int sy) const;
     bool tick(double now_sec);
-    bool is_animating() const { return anim_active_; }
+    bool is_animating() const { return anim_.active; }
     const std::string& owner_plugin_id() const { return owner_plugin_id_; }
 
 protected:
@@ -282,9 +282,8 @@ private:
     PointF mouse_dip_{ -10000.0f, -10000.0f };
     int hovered_index_ = -1;
     bool tracking_mouse_ = false;
-    bool anim_active_ = false;
-    double anim_start_ = 0.0;
-    float anim_t_ = 1.0f;
+    SpringAnim anim_;
+    bool closing_ = false;
     std::function<void(int item_id)> on_select_;
     std::function<void()> on_closed_;
 };

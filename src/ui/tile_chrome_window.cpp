@@ -525,7 +525,8 @@ LRESULT TileChromeWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam,
             }
             return 0;
         }
-        case WM_LBUTTONDOWN: {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
             handled = true;
             float dx = static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_;
             float dy = static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_;

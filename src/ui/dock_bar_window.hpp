@@ -46,7 +46,6 @@ public:
         std::function<void()> on_check_updates_now;
         std::function<void(TileControlsDisplayMode mode)> on_tile_controls_mode_changed;
         std::function<void(NotificationDisplayMode mode)> on_notification_mode_changed;
-        std::function<void()> on_test_notification;
         std::function<void()> on_open_plugin_manager;
         std::function<void()> on_open_plugin_catalog;
         std::function<void()> on_reset_all_plugins;
@@ -74,7 +73,7 @@ public:
     void on_autohide_toggled();
 
     bool tick(double now_sec);
-    bool is_animating() const { return reveal_anim_active_ || drawer_anim_active_ || tab_anim_active_ || plugin_drawer_anim_requested_; }
+    bool is_animating() const { return reveal_anim_.active || drawer_anim_.active || tab_anim_active_ || plugin_drawer_anim_requested_; }
     bool is_auto_revealed() const { return auto_revealed_; }
 
     void raise_above_all();
@@ -109,6 +108,8 @@ private:
     void start_drawer_anim(DockTab target_tab, bool immediate = false, const std::string& plugin_tab_id = "");
     void set_settings_page(SettingsPage page);
     void compute_window_rect(int& x, int& y, int& w, int& h);
+    void sync_cursor_dip();
+    void handle_left_button_down(WPARAM wparam, LPARAM lparam);
     float settings_drawer_height() const;
     void handle_hotkey_keydown(WPARAM vk);
     int hit_test_hover_key(PointF pt) const;
@@ -146,18 +147,11 @@ private:
     int hotkey_scroll_ = 0;
     std::string status_hint_;
 
-    // Smooth GPU animation states (0% CPU when idle)
-    bool reveal_anim_active_ = false;
-    double reveal_anim_start_ = 0.0;
-    float reveal_from_ = 1.0f;
-    float reveal_to_ = 1.0f;
-    float reveal_t_ = 1.0f;
-
-    bool drawer_anim_active_ = false;
-    double drawer_anim_start_ = 0.0;
-    float drawer_from_ = 0.0f;
-    float drawer_to_ = 0.0f;
-    float drawer_t_ = 0.0f;
+    // Smooth GPU spring animation states (0% CPU when idle, C1-smooth mid-flight reversals)
+    SpringAnim reveal_anim_;
+    SpringAnim drawer_anim_;
+    float last_slide_dx_ = 0.0f;
+    float last_slide_dy_ = 0.0f;
 
     bool tab_anim_active_ = false;
     double tab_anim_start_ = 0.0;

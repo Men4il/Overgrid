@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef OVERGRID_VERSION_STR
-#define OVERGRID_VERSION_STR "3.2.0"
+#define OVERGRID_VERSION_STR "3.2.1"
 #endif
 
 namespace overgrid {

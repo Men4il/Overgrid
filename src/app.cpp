@@ -336,9 +336,9 @@ bool AppController::initialize() {
         .can_intercept_space = [this]() {
             if (!is_open_ || shutting_down_) return false;
             if (dock_bar_ && (dock_bar_->is_recording_hotkey() || dock_bar_->is_typing_search())) return false;
-            if (picker_ && picker_->is_visible()) return false;
-            if (plugin_mgr_ui_ && plugin_mgr_ui_->is_visible()) return false;
-            if (board_name_ui_ && board_name_ui_->is_visible()) return false;
+            if (picker_ && picker_->is_open()) return false;
+            if (plugin_mgr_ui_ && plugin_mgr_ui_->is_open()) return false;
+            if (board_name_ui_ && board_name_ui_->is_open()) return false;
             return true;
         },
         .try_start_drag = [this](int sx, int sy) { return on_space_drag_start(sx, sy); },
@@ -354,11 +354,13 @@ bool AppController::initialize() {
             }
         },
         .on_mouse_down = [this](int sx, int sy) {
-            if (context_menu_ && context_menu_->is_visible() && !context_menu_->contains_screen_point(sx, sy)) {
+            if (context_menu_ && context_menu_->is_open() && !context_menu_->contains_screen_point(sx, sy)) {
                 context_menu_->close_menu();
+                update_animation_timer_state();
             }
-            if (picker_ && picker_->is_visible() && !picker_->contains_screen_point(sx, sy)) {
+            if (picker_ && picker_->is_open() && !picker_->contains_screen_point(sx, sy)) {
                 picker_->close_picker(true);
+                update_animation_timer_state();
                 return true;
             }
             return false;
@@ -372,12 +374,13 @@ bool AppController::initialize() {
         .on_empty_cell_click = [this](int r, int c) { open_picker_for_cell(r, c); },
         .on_board_double_click = [this](float fx, float fy) { open_picker_for_free(PointF{ fx, fy }); },
         .on_backdrop_click = [this] {
-            if (context_menu_ && context_menu_->is_visible()) context_menu_->close_menu();
-            if (picker_ && picker_->is_visible()) picker_->close_picker(true);
-            if (bubble_) bubble_->close_bubble(true);
+            if (context_menu_ && context_menu_->is_open()) context_menu_->close_menu();
+            if (picker_ && picker_->is_open()) picker_->close_picker(true);
+            if (bubble_ && bubble_->is_open()) bubble_->close_bubble(false);
             if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
             clear_widget_focus();
             raise_top_chrome();
+            update_animation_timer_state();
         },
         .on_overlay_activated = [this] {
             raise_top_chrome();
@@ -441,13 +444,14 @@ bool AppController::initialize() {
         },
         .on_key_down = [this](WPARAM vk) {
             if (vk == VK_ESCAPE) {
-                if (context_menu_ && context_menu_->is_visible()) context_menu_->close_menu();
+                if (context_menu_ && context_menu_->is_open()) context_menu_->close_menu();
                 else if (fullscreen_tile_id_) {
                     std::string fid = *fullscreen_tile_id_;
                     set_tile_fullscreen(fid, false);
                 }
-                else if (bubble_ && bubble_->is_visible()) bubble_->close_bubble();
+                else if (bubble_ && bubble_->is_open()) bubble_->close_bubble();
                 else if (dock_bar_ && dock_bar_->is_drawer_open()) dock_bar_->close_drawer();
+                update_animation_timer_state();
             }
         },
         .on_session_ending = [this] { shutdown_cleanly(); }
@@ -456,6 +460,11 @@ bool AppController::initialize() {
     chrome_ = std::make_unique<TileChromeWindow>(gpu_, theme_, TileChromeWindow::Callbacks{
         .on_gear_click = [this](const std::string& tid, POINT anchor_px) {
             if (!bubble_) return;
+            if (bubble_->is_open_for_tile(tid)) {
+                bubble_->close_bubble(false);
+                update_animation_timer_state();
+                return;
+            }
             auto& board = cfg_.active_board();
             auto* tile = board.find_tile(tid);
             if (!tile) return;
@@ -516,6 +525,7 @@ bool AppController::initialize() {
                 }
             });
             raise_top_chrome();
+            update_animation_timer_state();
         },
         .on_close_click = [this](const std::string& tid) { remove_tile(tid); },
         .on_resize_start = [this](const std::string& tid, uint32_t edges) { on_resize_start(tid, edges); },
@@ -536,6 +546,11 @@ bool AppController::initialize() {
         .on_exit_app = [this] { PostQuitMessage(0); },
         .on_switch_board = [this](const std::string& bid) { switch_board(bid); },
         .on_new_board = [this] {
+            if (board_name_ui_->is_open() && board_name_ui_->current_title() == "Новая чистая доска") {
+                board_name_ui_->close_dialog(true, false);
+                update_animation_timer_state();
+                return;
+            }
             board_name_ui_->open(monitors_.get(cfg_.monitor_index), "Новая чистая доска",
                                  "Доска " + std::to_string(cfg_.boards.size() + 1),
                                  [this](std::optional<std::string> name) {
@@ -554,6 +569,11 @@ bool AppController::initialize() {
             update_animation_timer_state();
         },
         .on_rename_board = [this] {
+            if (board_name_ui_->is_open() && board_name_ui_->current_title() == "Переименовать доску") {
+                board_name_ui_->close_dialog(true, false);
+                update_animation_timer_state();
+                return;
+            }
             board_name_ui_->open(monitors_.get(cfg_.monitor_index), "Переименовать доску",
                                  cfg_.active_board().name,
                                  [this](std::optional<std::string> name) {
@@ -710,9 +730,6 @@ bool AppController::initialize() {
             config_store_.save_async(cfg_);
             show_notification("Режим оповещений",
                               mode == NotificationDisplayMode::Always ? "Оповещения отображаются всегда" : "Только при открытом оверлее", "🔔");
-        },
-        .on_test_notification = [this] {
-            show_notification("Тестовое оповещение", "DirectComposition GPU уведомления активны (0% CPU в простое).", "🔔");
         },
         .on_open_plugin_manager = [this] {
             dock_bar_->close_drawer();
@@ -1362,11 +1379,11 @@ void AppController::set_overlay_open(bool open, bool immediate) {
             // foreground activation cleanly while Overgrid is still the foreground process.
             restore_foreground_window(restore_target);
         }
-        if (context_menu_) context_menu_->close_menu();
+        if (context_menu_) context_menu_->close_menu(true);
         if (bubble_) bubble_->close_bubble(true);
-        if (picker_) picker_->close_picker(true);
-        if (plugin_mgr_ui_) plugin_mgr_ui_->close_dialog();
-        if (board_name_ui_) board_name_ui_->close_dialog(true);
+        if (picker_) picker_->close_picker(true, true);
+        if (plugin_mgr_ui_) plugin_mgr_ui_->close_dialog(true);
+        if (board_name_ui_) board_name_ui_->close_dialog(true, true);
         clear_widget_focus();
     }
 
@@ -2076,6 +2093,7 @@ void AppController::open_picker_for_cell(int row, int col) {
         if (res) add_tile_from_picker(*res, std::make_pair(row, col), std::nullopt);
         raise_top_chrome();
     });
+    update_animation_timer_state();
 }
 
 void AppController::open_picker_for_free(std::optional<PointF> pos_dip) {
@@ -2090,6 +2108,7 @@ void AppController::open_picker_for_free(std::optional<PointF> pos_dip) {
         }
         raise_top_chrome();
     });
+    update_animation_timer_state();
 }
 
 void AppController::open_rebind_picker(const std::string& tile_id) {
@@ -2114,6 +2133,7 @@ void AppController::open_rebind_picker(const std::string& tile_id) {
         }
         raise_top_chrome();
     });
+    update_animation_timer_state();
 }
 
 bool AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
@@ -2187,8 +2207,8 @@ bool AppController::add_tile_from_picker(const TilePickerPopup::Result& res,
 }
 
 void AppController::remove_tile(const std::string& tile_id) {
-    if (context_menu_) context_menu_->close_menu();
-    if (bubble_) bubble_->close_bubble();
+    if (context_menu_) context_menu_->close_menu(true);
+    if (bubble_) bubble_->close_bubble(true);
     if (fullscreen_tile_id_ && *fullscreen_tile_id_ == tile_id) {
         fullscreen_tile_id_.reset();
     }

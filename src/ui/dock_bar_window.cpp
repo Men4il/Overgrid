@@ -165,9 +165,8 @@ DockBarWindow::DockBarWindow(GpuContext& gpu, OverlayConfig& cfg, MonitorCache& 
     pending_cols_ = cfg_.active_board().grid_columns;
     pending_rows_ = cfg_.active_board().grid_rows;
     auto_revealed_ = !cfg_.dock_bar_auto_hide;
-    reveal_t_ = auto_revealed_ ? 1.0f : 0.0f;
-    reveal_from_ = reveal_t_;
-    reveal_to_ = reveal_t_;
+    reveal_anim_.snap(auto_revealed_ ? 1.0f : 0.0f);
+    drawer_anim_.snap(0.0f);
 }
 
 DockBarWindow::~DockBarWindow() {
@@ -268,18 +267,26 @@ bool DockBarWindow::is_at_screen_edge(int sx, int sy) const {
     return false;
 }
 
+void DockBarWindow::sync_cursor_dip() {
+    if (!hwnd_ || !IsWindowVisible(hwnd_)) return;
+    POINT cur{};
+    if (GetCursorPos(&cur) && ScreenToClient(hwnd_, &cur)) {
+        mouse_dip_ = { static_cast<float>(cur.x) / dpi_scale_,
+                       static_cast<float>(cur.y) / dpi_scale_ };
+    }
+}
+
 void DockBarWindow::start_reveal_anim(bool target_visible, bool immediate) {
     float target = target_visible ? 1.0f : 0.0f;
     if (immediate) {
-        reveal_anim_active_ = false;
-        reveal_t_ = target;
-        reveal_from_ = target;
-        reveal_to_ = target;
+        reveal_anim_.snap(target);
     } else {
-        reveal_anim_active_ = true;
-        reveal_anim_start_ = now_seconds();
-        reveal_from_ = reveal_t_;
-        reveal_to_ = target;
+        reveal_anim_.animate_to(target, target_visible ? 22.0f : 26.0f, now_seconds());
+        if (!reveal_anim_.active && !auto_revealed_ && cfg_.dock_bar_auto_hide) {
+            hide();
+            update_edge_trigger_bounds();
+            if (cb_.on_visibility_changed) cb_.on_visibility_changed(false);
+        }
     }
     invalidate();
 }
@@ -312,10 +319,7 @@ void DockBarWindow::start_drawer_anim(DockTab target_tab, bool immediate, const 
     float target = opening_or_open ? 1.0f : 0.0f;
 
     if (immediate) {
-        drawer_anim_active_ = false;
-        drawer_t_ = target;
-        drawer_from_ = target;
-        drawer_to_ = target;
+        drawer_anim_.snap(target);
         tab_anim_active_ = false;
         tab_t_ = 1.0f;
         if (!opening_or_open) {
@@ -330,17 +334,23 @@ void DockBarWindow::start_drawer_anim(DockTab target_tab, bool immediate, const 
             tab_anim_start_ = now_seconds();
             tab_t_ = 0.0f;
         }
-        drawer_anim_active_ = true;
-        drawer_anim_start_ = now_seconds();
-        drawer_from_ = drawer_t_;
-        drawer_to_ = target;
+        drawer_anim_.animate_to(target, opening_or_open ? 23.0f : 26.0f, now_seconds());
+        if (!drawer_anim_.active && !opening_or_open) {
+            rendered_tab_ = DockTab::None;
+            rendered_plugin_tab_id_.clear();
+        }
     }
 
     // Ensure window bounds are large enough before expanding, or shrink when immediately closed
     int x, y, w, h;
     compute_window_rect(x, y, w, h);
     if (is_visible()) {
+        bool size_changed = (w != phys_w_ || h != phys_h_);
         set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+        if (size_changed && overlay_open_) {
+            sync_cursor_dip();
+            if (!rendering_) render_if_needed(true);
+        }
     }
     invalidate();
     if (cb_.on_visibility_changed) cb_.on_visibility_changed(auto_revealed_);
@@ -349,44 +359,36 @@ void DockBarWindow::start_drawer_anim(DockTab target_tab, bool immediate, const 
 bool DockBarWindow::tick(double now_sec) {
     bool any = false;
 
-    if (reveal_anim_active_) {
-        bool showing = reveal_to_ > reveal_from_;
-        double dur = showing ? 0.28 : 0.22;
-        float t = static_cast<float>((now_sec - reveal_anim_start_) / dur);
-        if (t >= 1.0f) {
-            reveal_anim_active_ = false;
-            reveal_t_ = reveal_to_;
-            if (!auto_revealed_ && cfg_.dock_bar_auto_hide) {
-                hide();
-                update_edge_trigger_bounds();
-                if (cb_.on_visibility_changed) cb_.on_visibility_changed(false);
-            }
-        } else {
-            float e = showing ? ease_out_quint(t) : ease_in_out_cubic(t);
-            reveal_t_ = lerp(reveal_from_, reveal_to_, e);
+    if (reveal_anim_.active) {
+        bool still = reveal_anim_.tick(now_sec);
+        if (still) {
             any = true;
+        } else if (!auto_revealed_ && cfg_.dock_bar_auto_hide) {
+            hide();
+            update_edge_trigger_bounds();
+            if (cb_.on_visibility_changed) cb_.on_visibility_changed(false);
         }
         invalidate();
     }
 
-    if (drawer_anim_active_) {
-        bool opening = drawer_to_ > drawer_from_;
-        double dur = opening ? 0.27 : 0.20;
-        float t = static_cast<float>((now_sec - drawer_anim_start_) / dur);
-        if (t >= 1.0f) {
-            drawer_anim_active_ = false;
-            drawer_t_ = drawer_to_;
-            if (active_tab_ == DockTab::None) {
-                rendered_tab_ = DockTab::None;
-                // Shrink window back tightly to pill size once drawer finishes collapsing
-                int x, y, w, h;
-                compute_window_rect(x, y, w, h);
-                if (is_visible()) set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
-            }
-        } else {
-            float e = opening ? ease_out_quint(t) : ease_in_out_cubic(t);
-            drawer_t_ = lerp(drawer_from_, drawer_to_, e);
+    if (drawer_anim_.active) {
+        bool still = drawer_anim_.tick(now_sec);
+        if (still) {
             any = true;
+        } else if (active_tab_ == DockTab::None) {
+            rendered_tab_ = DockTab::None;
+            rendered_plugin_tab_id_.clear();
+            // Shrink window back tightly to pill size once drawer finishes collapsing
+            int x, y, w, h;
+            compute_window_rect(x, y, w, h);
+            if (is_visible()) {
+                bool size_changed = (w != phys_w_ || h != phys_h_);
+                set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+                if (size_changed && overlay_open_) {
+                    sync_cursor_dip();
+                    if (!rendering_) render_if_needed(true);
+                }
+            }
         }
         invalidate();
     }
@@ -469,7 +471,12 @@ void DockBarWindow::set_settings_page(SettingsPage page) {
     int x, y, w, h;
     compute_window_rect(x, y, w, h);
     if (is_visible()) {
+        bool size_changed = (w != phys_w_ || h != phys_h_);
         set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
+        if (size_changed && overlay_open_) {
+            sync_cursor_dip();
+            if (!rendering_) render_if_needed(true);
+        }
     }
     invalidate();
 }
@@ -518,7 +525,7 @@ void DockBarWindow::compute_window_rect(int& x, int& y, int& w, int& h) {
     float pill_w = vertical ? 58.0f : (524.0f + extra_tabs * 45.0f + static_cast<float>(plugins_.dock_badges().size()) * 64.0f);
     float pill_h = vertical ? (356.0f + extra_tabs * 42.0f) : 56.0f;
 
-    bool has_drawer = (active_tab_ != DockTab::None || rendered_tab_ != DockTab::None || drawer_t_ > 0.01f);
+    bool has_drawer = (active_tab_ != DockTab::None || rendered_tab_ != DockTab::None || drawer_anim_.value > 0.01f);
     DockTab dt = active_tab_ != DockTab::None ? active_tab_ : rendered_tab_;
     float drawer_w = 0.0f, drawer_h = 0.0f;
     if (has_drawer && dt != DockTab::None) {
@@ -592,7 +599,7 @@ void DockBarWindow::update_placement(bool overlay_open) {
     compute_window_rect(x, y, w, h);
 
     if (cfg_.dock_bar_auto_hide && !auto_revealed_) {
-        if (!reveal_anim_active_) {
+        if (!reveal_anim_.active) {
             hide();
             update_edge_trigger_bounds();
         }
@@ -602,10 +609,10 @@ void DockBarWindow::update_placement(bool overlay_open) {
     set_bounds(x, y, w, h, cur_mon_.dpi_scale, HWND_TOPMOST);
     show(false);
     if (!was_open && !cfg_.dock_bar_auto_hide) {
-        reveal_t_ = 0.0f;
+        reveal_anim_.snap(0.0f);
         start_reveal_anim(true, false);
-    } else if (!reveal_anim_active_) {
-        reveal_t_ = 1.0f;
+    } else if (!reveal_anim_.active) {
+        reveal_anim_.snap(1.0f);
     }
     update_edge_trigger_bounds();
     invalidate();
@@ -659,7 +666,13 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
     click_regions_.clear();
     slider_regions_.clear();
 
-    if (reveal_t_ <= 0.005f) return;
+    float reveal_t = reveal_anim_.value;
+    float drawer_t = drawer_anim_.value;
+    if (reveal_t <= 0.005f) {
+        last_slide_dx_ = 0.0f;
+        last_slide_dy_ = 0.0f;
+        return;
+    }
 
     bool vertical = (cfg_.dock_bar_edge == DockEdge::Left || cfg_.dock_bar_edge == DockEdge::Right);
     constexpr float kEarR = 22.0f;
@@ -687,21 +700,24 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
     plugin_drawer_rect_ = {};
     plugin_drawer_anim_requested_ = false;
 
-    float cur_dw = target_dw * drawer_t_;
-    float cur_dh = target_dh * drawer_t_;
+    float cur_dw = target_dw * drawer_t;
+    float cur_dh = target_dh * drawer_t;
 
-    float shell_w = vertical ? (pill_w + cur_dw) : lerp(pill_w, std::max(pill_w, target_dw), drawer_t_);
-    float shell_h = vertical ? lerp(pill_h, std::max(pill_h, target_dh), drawer_t_) : (pill_h + cur_dh);
+    float shell_w = vertical ? (pill_w + cur_dw) : lerp(pill_w, std::max(pill_w, target_dw), drawer_t);
+    float shell_h = vertical ? lerp(pill_h, std::max(pill_h, target_dh), drawer_t) : (pill_h + cur_dh);
 
     // Organic slide-out directly from behind the screen bezel!
     float slide_dx = 0.0f, slide_dy = 0.0f;
-    float inv = 1.0f - reveal_t_;
+    float inv = 1.0f - reveal_t;
     switch (cfg_.dock_bar_edge) {
         case DockEdge::Top:    slide_dy = -(shell_h + 6.0f) * inv; break;
         case DockEdge::Bottom: slide_dy =  (shell_h + 6.0f) * inv; break;
         case DockEdge::Left:   slide_dx = -(shell_w + 6.0f) * inv; break;
         case DockEdge::Right:  slide_dx =  (shell_w + 6.0f) * inv; break;
     }
+    last_slide_dx_ = slide_dx;
+    last_slide_dy_ = slide_dy;
+    PointF local_mouse{ mouse_dip_.x - slide_dx, mouse_dip_.y - slide_dy };
 
     dc->SetTransform(D2D1::Matrix3x2F::Translation(slide_dx, slide_dy));
 
@@ -733,18 +749,21 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
     }
 
     // Draw ONE seamless edge-fused Caelestia silhouette with concave fillets merging into the screen bezel!
-    float vis_alpha = std::clamp(reveal_t_ * 1.15f, 0.0f, 1.0f);
+    float vis_alpha = std::clamp(reveal_t * 1.15f, 0.0f, 1.0f);
     ui_draw::draw_edge_fused_shell(
         dc, gpu_, shell_r, static_cast<int>(cfg_.dock_bar_edge),
         24.0f, kEarR,
         theme_.surface_base.with_alpha(theme_.surface_base.a * vis_alpha),
         theme_.border_subtle.with_alpha(theme_.border_subtle.a * vis_alpha));
 
+    bool register_clicks = true;
     auto add_btn = [&](RectF r, std::string_view label, ui_draw::IconId* icon, bool active, bool danger,
                        std::function<void()> fn, float radius = 10.0f, float fsz = 12.0f) {
-        bool hov = r.contains(mouse_dip_.x, mouse_dip_.y);
+        bool hov = register_clicks && r.contains(local_mouse.x, local_mouse.y);
         ui_draw::draw_button(dc, gpu_, theme_, r, label, icon, hov, active, danger, radius, fsz);
-        click_regions_.push_back({ r, std::move(fn), "" });
+        if (register_clicks) {
+            click_regions_.push_back({ r, std::move(fn), "" });
+        }
     };
 
     if (!vertical) {
@@ -795,8 +814,9 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 if (ibridge.anim_requested) plugin_drawer_anim_requested_ = true;
             }
             std::string tid = ptab.full_id;
-            click_regions_.push_back({ r, [this, tid, is_act] {
-                if (is_act) start_drawer_anim(DockTab::None, false);
+            click_regions_.push_back({ r, [this, tid] {
+                bool act_now = (active_tab_ == DockTab::PluginTab && active_plugin_tab_id_ == tid);
+                if (act_now) start_drawer_anim(DockTab::None, false);
                 else start_drawer_anim(DockTab::PluginTab, false, tid);
             }, "ptab_" + tid });
             x += 45.0f;
@@ -881,8 +901,9 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 if (ibridge.anim_requested) plugin_drawer_anim_requested_ = true;
             }
             std::string tid = ptab.full_id;
-            click_regions_.push_back({ r, [this, tid, is_act] {
-                if (is_act) start_drawer_anim(DockTab::None, false);
+            click_regions_.push_back({ r, [this, tid] {
+                bool act_now = (active_tab_ == DockTab::PluginTab && active_plugin_tab_id_ == tid);
+                if (act_now) start_drawer_anim(DockTab::None, false);
                 else start_drawer_anim(DockTab::PluginTab, false, tid);
             }, "ptab_" + tid });
             y += 42.0f;
@@ -899,20 +920,23 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
     }
 
     // --- 2. Seamlessly Fused Expandable Drawer inside the same organic shell ---
-    if (dt == DockTab::None || drawer_t_ <= 0.08f || drawer_r.empty()) {
+    if (dt == DockTab::None || drawer_t <= 0.08f || drawer_r.empty()) {
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         return;
     }
+
+    // Drawer interior controls are clickable while open or opening, but non-interactive while collapsing
+    register_clicks = (active_tab_ != DockTab::None);
 
     // Subtle hairline separator between pill bar and drawer section
     if (!vertical) {
         float sep_y = (cfg_.dock_bar_edge == DockEdge::Bottom) ? drawer_r.bottom() - 1.0f : drawer_r.y;
         ui_draw::fill_rounded_rect(dc, { shell_r.x + 18.0f, sep_y, shell_r.w - 36.0f, 1.0f }, 0.5f,
-                                   theme_.border_subtle.with_alpha(theme_.border_subtle.a * drawer_t_));
+                                   theme_.border_subtle.with_alpha(theme_.border_subtle.a * drawer_t));
     } else {
         float sep_x = (cfg_.dock_bar_edge == DockEdge::Right) ? drawer_r.right() - 1.0f : drawer_r.x;
         ui_draw::fill_rounded_rect(dc, { sep_x, shell_r.y + 18.0f, 1.0f, shell_r.h - 36.0f }, 0.5f,
-                                   theme_.border_subtle.with_alpha(theme_.border_subtle.a * drawer_t_));
+                                   theme_.border_subtle.with_alpha(theme_.border_subtle.a * drawer_t));
     }
 
     // Clip drawer contents cleanly to expanding drawer rect while animating!
@@ -1019,8 +1043,8 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
             // Global Hidden Opacity Slider
             ui_draw::draw_text(dc, gpu_, "Общая прозрачность в скрытом режиме:", { px, py, 270.0f, 24.0f }, 12.0f, theme_.text_secondary);
             RectF g_slider{ px + 275.0f, py, pw - 330.0f, 24.0f };
-            ui_draw::draw_slider(dc, theme_, g_slider, cfg_.hidden_opacity / 100.0f, g_slider.contains(mouse_dip_.x, mouse_dip_.y));
-            slider_regions_.push_back({ g_slider, "" });
+            ui_draw::draw_slider(dc, theme_, g_slider, cfg_.hidden_opacity / 100.0f, register_clicks && g_slider.contains(local_mouse.x, local_mouse.y));
+            if (register_clicks) slider_regions_.push_back({ g_slider, "" });
             ui_draw::draw_text(dc, gpu_, std::to_string(cfg_.hidden_opacity) + "%", { g_slider.right() + 6.0f, py, 46.0f, 24.0f },
                                12.0f, theme_.text_primary, FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
             py += 34.0f;
@@ -1043,18 +1067,20 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
                     RectF ckr{ row_r.x + 8.0f, row_r.y + 2.0f, 230.0f, 26.0f };
                     std::string label = t.title.empty() ? grid_layout::tile_kind_to_string(t.kind) : t.title;
-                    ui_draw::draw_checkbox(dc, gpu_, theme_, ckr, label, t.visible_when_hidden, ckr.contains(mouse_dip_.x, mouse_dip_.y));
+                    ui_draw::draw_checkbox(dc, gpu_, theme_, ckr, label, t.visible_when_hidden, register_clicks && ckr.contains(local_mouse.x, local_mouse.y));
                     std::string tid = t.id;
                     bool cur_vis = t.visible_when_hidden;
                     std::optional<int> cur_op = t.hidden_opacity_override;
-                    click_regions_.push_back({ ckr, [this, tid, cur_vis, cur_op] {
-                        if (cb_.on_tile_visibility_changed) cb_.on_tile_visibility_changed(tid, !cur_vis, cur_op);
-                    }, "tvis_" + tid });
+                    if (register_clicks) {
+                        click_regions_.push_back({ ckr, [this, tid, cur_vis, cur_op] {
+                            if (cb_.on_tile_visibility_changed) cb_.on_tile_visibility_changed(tid, !cur_vis, cur_op);
+                        }, "tvis_" + tid });
+                    }
 
                     int eff_op = t.hidden_opacity_override.value_or(cfg_.hidden_opacity);
                     RectF tsl{ row_r.x + 248.0f, row_r.y + 3.0f, row_r.w - 314.0f, 24.0f };
-                    ui_draw::draw_slider(dc, theme_, tsl, eff_op / 100.0f, tsl.contains(mouse_dip_.x, mouse_dip_.y), !t.visible_when_hidden);
-                    if (t.visible_when_hidden) slider_regions_.push_back({ tsl, tid });
+                    ui_draw::draw_slider(dc, theme_, tsl, eff_op / 100.0f, register_clicks && tsl.contains(local_mouse.x, local_mouse.y), !t.visible_when_hidden);
+                    if (register_clicks && t.visible_when_hidden) slider_regions_.push_back({ tsl, tid });
 
                     std::string val_s = !t.visible_when_hidden ? "Скрыто" : (std::to_string(eff_op) + "%");
                     ui_draw::draw_text(dc, gpu_, val_s, { tsl.right() + 6.0f, row_r.y, 54.0f, 30.0f },
@@ -1084,14 +1110,16 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                 ui_draw::draw_text(dc, gpu_, q_utf8, text_r, 12.0f, theme_.text_primary);
 
                 RectF clr_r{ search_input_rect_.right() - 26.0f, py + 4.0f, 22.0f, 24.0f };
-                bool clr_hov = clr_r.contains(mouse_dip_.x, mouse_dip_.y);
+                bool clr_hov = register_clicks && clr_r.contains(local_mouse.x, local_mouse.y);
                 ui_draw::draw_icon(dc, ui_draw::IconId::Close, clr_r.inset(5.0f, 6.0f),
                                    clr_hov ? theme_.text_primary : theme_.text_muted, 1.5f);
-                click_regions_.push_back({ clr_r, [this] {
-                    hotkey_search_.clear();
-                    hotkey_scroll_ = 0;
-                    invalidate();
-                }, "hk_search_clear" });
+                if (register_clicks) {
+                    click_regions_.push_back({ clr_r, [this] {
+                        hotkey_search_.clear();
+                        hotkey_scroll_ = 0;
+                        invalidate();
+                    }, "hk_search_clear" });
+                }
             }
             py += 42.0f;
 
@@ -1169,17 +1197,19 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                         float right_x = px + pw - 12.0f;
                         if (has_bind && !is_rec) {
                             RectF trash_r{ right_x - 26.0f, ry + (kRowH - 26.0f) * 0.5f, 26.0f, 26.0f };
-                            bool tr_hov = trash_r.contains(mouse_dip_.x, mouse_dip_.y);
+                            bool tr_hov = register_clicks && trash_r.contains(local_mouse.x, local_mouse.y);
                             if (tr_hov) {
                                 ui_draw::fill_rounded_rect(dc, trash_r, 7.0f, theme_.danger_base.with_alpha(0.22f));
                             }
                             ui_draw::draw_icon(dc, ui_draw::IconId::Trash, trash_r.inset(5.0f, 5.0f),
                                                tr_hov ? theme_.danger_hover : theme_.text_muted, 1.55f);
                             HotkeyRecordTarget tgt = item.target;
-                            click_regions_.push_back({ trash_r, [this, tgt] {
-                                cancel_hotkey_recording();
-                                if (cb_.on_hotkey_recorded) cb_.on_hotkey_recorded(tgt, 0, 0, "");
-                            }, "hk_del_" + std::to_string(static_cast<int>(tgt)) });
+                            if (register_clicks) {
+                                click_regions_.push_back({ trash_r, [this, tgt] {
+                                    cancel_hotkey_recording();
+                                    if (cb_.on_hotkey_recorded) cb_.on_hotkey_recorded(tgt, 0, 0, "");
+                                }, "hk_del_" + std::to_string(static_cast<int>(tgt)) });
+                            }
                             right_x = trash_r.x - 8.0f;
                         }
 
@@ -1188,7 +1218,7 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                             : (has_bind ? item.display : "+ Назначить");
                         float pill_w = std::clamp<float>(static_cast<float>(pill_text.size()) * 7.2f + 26.0f, 76.0f, 196.0f);
                         RectF pill_r{ right_x - pill_w, ry + (kRowH - 26.0f) * 0.5f, pill_w, 26.0f };
-                        bool p_hov = pill_r.contains(mouse_dip_.x, mouse_dip_.y);
+                        bool p_hov = register_clicks && pill_r.contains(local_mouse.x, local_mouse.y);
 
                         ColorF p_bg = is_rec
                             ? theme_.accent_primary
@@ -1207,16 +1237,18 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                                            FontStyleKey::SemiBold, DWRITE_TEXT_ALIGNMENT_CENTER);
 
                         HotkeyRecordTarget tgt = item.target;
-                        click_regions_.push_back({ pill_r, [this, tgt] {
-                            search_focused_ = false;
-                            record_target_ = (record_target_ == tgt) ? HotkeyRecordTarget::None : tgt;
-                            status_hint_.clear();
-                            if (record_target_ != HotkeyRecordTarget::None) {
-                                SetForegroundWindow(hwnd_);
-                                SetFocus(hwnd_);
-                            }
-                            invalidate();
-                        }, "hk_set_" + std::to_string(static_cast<int>(tgt)) });
+                        if (register_clicks) {
+                            click_regions_.push_back({ pill_r, [this, tgt] {
+                                search_focused_ = false;
+                                record_target_ = (record_target_ == tgt) ? HotkeyRecordTarget::None : tgt;
+                                status_hint_.clear();
+                                if (record_target_ != HotkeyRecordTarget::None) {
+                                    SetForegroundWindow(hwnd_);
+                                    SetFocus(hwnd_);
+                                }
+                                invalidate();
+                            }, "hk_set_" + std::to_string(static_cast<int>(tgt)) });
+                        }
                     }
                     py += card_h + 14.0f;
                 }
@@ -1304,8 +1336,6 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
                     [this] { if (cb_.on_notification_mode_changed) cb_.on_notification_mode_changed(NotificationDisplayMode::Always); }, 8.0f, 11.5f);
             add_btn({ cx + 258.0f, cy, 116.0f, 30.0f }, "В оверлее", nullptr, cfg_.notification_mode == NotificationDisplayMode::OverlayOnly, false,
                     [this] { if (cb_.on_notification_mode_changed) cb_.on_notification_mode_changed(NotificationDisplayMode::OverlayOnly); }, 8.0f, 11.5f);
-            add_btn({ cx + 382.0f, cy, 68.0f, 30.0f }, "Тест", nullptr, false, false,
-                    [this] { if (cb_.on_test_notification) cb_.on_test_notification(); }, 8.0f, 11.5f);
             cy += 42.0f;
 
             ui_draw::fill_rounded_rect(dc, { px + 1.0f, cy, pw - 2.0f, 1.0f }, 0.0f, theme_.border_subtle.with_alpha(0.55f));
@@ -1326,12 +1356,16 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
             // Row 4: Checkboxes (Точки фона & Автоскрытие панели)
             RectF chk_dots{ cx, cy, 180.0f, 28.0f };
-            ui_draw::draw_checkbox(dc, gpu_, theme_, chk_dots, "Точки фона", cfg_.show_backdrop_dots, chk_dots.contains(mouse_dip_.x, mouse_dip_.y));
-            click_regions_.push_back({ chk_dots, [this] { if (cb_.on_toggle_dots) cb_.on_toggle_dots(!cfg_.show_backdrop_dots); }, "chk_dots" });
+            ui_draw::draw_checkbox(dc, gpu_, theme_, chk_dots, "Точки фона", cfg_.show_backdrop_dots, register_clicks && chk_dots.contains(local_mouse.x, local_mouse.y));
+            if (register_clicks) {
+                click_regions_.push_back({ chk_dots, [this] { if (cb_.on_toggle_dots) cb_.on_toggle_dots(!cfg_.show_backdrop_dots); }, "chk_dots" });
+            }
 
             RectF chk_auto{ cx + 200.0f, cy, 220.0f, 28.0f };
-            ui_draw::draw_checkbox(dc, gpu_, theme_, chk_auto, "Автоскрытие панели", cfg_.dock_bar_auto_hide, chk_auto.contains(mouse_dip_.x, mouse_dip_.y));
-            click_regions_.push_back({ chk_auto, [this] { if (cb_.on_toggle_autohide) cb_.on_toggle_autohide(); }, "chk_autohide" });
+            ui_draw::draw_checkbox(dc, gpu_, theme_, chk_auto, "Автоскрытие панели", cfg_.dock_bar_auto_hide, register_clicks && chk_auto.contains(local_mouse.x, local_mouse.y));
+            if (register_clicks) {
+                click_regions_.push_back({ chk_auto, [this] { if (cb_.on_toggle_autohide) cb_.on_toggle_autohide(); }, "chk_autohide" });
+            }
         }
     } else if (dt == DockTab::Plugins) {
         int active_n = plugins_.active_count();
@@ -1392,12 +1426,13 @@ void DockBarWindow::on_render(ID2D1DeviceContext* dc, float W, float H) {
 
 int DockBarWindow::hit_test_hover_key(PointF pt) const {
     if (pt.x < -500.0f) return -1;
-    if (!search_input_rect_.empty() && search_input_rect_.contains(pt.x, pt.y)) return 20000;
+    PointF local{ pt.x - last_slide_dx_, pt.y - last_slide_dy_ };
+    if (!search_input_rect_.empty() && search_input_rect_.contains(local.x, local.y)) return 20000;
     for (size_t i = 0; i < slider_regions_.size(); ++i) {
-        if (slider_regions_[i].rect.contains(pt.x, pt.y)) return 10000 + static_cast<int>(i);
+        if (slider_regions_[i].rect.contains(local.x, local.y)) return 10000 + static_cast<int>(i);
     }
     for (size_t i = 0; i < click_regions_.size(); ++i) {
-        if (click_regions_[i].rect.contains(pt.x, pt.y)) return static_cast<int>(i);
+        if (click_regions_[i].rect.contains(local.x, local.y)) return static_cast<int>(i);
     }
     return -1;
 }
@@ -1540,6 +1575,94 @@ void DockBarWindow::handle_hotkey_keydown(WPARAM vk) {
     invalidate();
 }
 
+void DockBarWindow::handle_left_button_down(WPARAM wparam, LPARAM lparam) {
+    mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
+                   static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
+    PointF local{ mouse_dip_.x - last_slide_dx_, mouse_dip_.y - last_slide_dy_ };
+
+    for (const auto& sl : slider_regions_) {
+        if (sl.rect.contains(local.x, local.y)) {
+            dragging_slider_ = true;
+            dragging_slider_tile_ = sl.tile_id;
+            SetCapture(hwnd_);
+            float t = std::clamp((local.x - (sl.rect.x + 8.0f)) / std::max(4.0f, sl.rect.w - 16.0f), 0.0f, 1.0f);
+            int val = static_cast<int>(std::lround(t * 100.0f));
+            if (sl.tile_id.empty()) {
+                if (cb_.on_global_opacity_changed) cb_.on_global_opacity_changed(val);
+            } else if (cb_.on_tile_visibility_changed) {
+                cb_.on_tile_visibility_changed(sl.tile_id, true, val);
+            }
+            invalidate();
+            return;
+        }
+    }
+    // Forward clicks inside an open plugin drawer tab
+    if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(local.x, local.y)) {
+        if (const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_)) {
+            if (pt->on_key_event) {
+                plugin_drawer_focused_ = true;
+                SetForegroundWindow(hwnd_);
+                SetFocus(hwnd_);
+            }
+            if (pt->on_pointer_event) {
+                dispatch_plugin_tab_pointer(
+                    OVERGRID_POINTER_DOWN, OVERGRID_BTN_LEFT,
+                    local.x - plugin_drawer_rect_.x, local.y - plugin_drawer_rect_.y,
+                    dock_buttons_mask(wparam) | (1u << OVERGRID_BTN_LEFT));
+                return;
+            }
+            if (pt->on_click_drawer) {
+                std::string fault_pid = pt->plugin_id;
+                int clicked = 0;
+                DWORD exc_code = 0;
+                bool ok = true;
+                {
+                    crash_guard::PluginCallScope scope(fault_pid.c_str());
+                    ok = call_dock_click_seh(pt->on_click_drawer,
+                                             local.x - plugin_drawer_rect_.x,
+                                             local.y - plugin_drawer_rect_.y,
+                                             plugin_drawer_rect_.w, plugin_drawer_rect_.h,
+                                             pt->user_data, &clicked, &exc_code);
+                }
+                if (!ok) {
+                    close_drawer();
+                    plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("клике во вкладке панели", exc_code));
+                    return;
+                }
+                if (clicked) {
+                    invalidate();
+                    return;
+                }
+            }
+        }
+    } else {
+        plugin_drawer_focused_ = false;
+    }
+    // Copy regions before invoking since click can trigger re-render
+    auto regions = click_regions_;
+    for (const auto& r : regions) {
+        if (r.rect.contains(local.x, local.y)) {
+            if (r.on_click) r.on_click();
+            invalidate();
+            return;
+        }
+    }
+    // Focus / unfocus hotkey search box
+    if (active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Hotkeys &&
+        !search_input_rect_.empty() && search_input_rect_.contains(local.x, local.y)) {
+        cancel_hotkey_recording();
+        search_focused_ = true;
+        SetForegroundWindow(hwnd_);
+        SetFocus(hwnd_);
+        invalidate();
+        return;
+    }
+    if (search_focused_) {
+        search_focused_ = false;
+        invalidate();
+    }
+}
+
 LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bool& handled) {
     switch (msg) {
         case kMsgEdgeReveal: {
@@ -1655,103 +1778,25 @@ LRESULT DockBarWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam, bo
         }
         case WM_LBUTTONDOWN: {
             handled = true;
-            mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
-                           static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
-            for (const auto& sl : slider_regions_) {
-                if (sl.rect.contains(mouse_dip_.x, mouse_dip_.y)) {
-                    dragging_slider_ = true;
-                    dragging_slider_tile_ = sl.tile_id;
-                    SetCapture(hwnd_);
-                    float t = std::clamp((mouse_dip_.x - (sl.rect.x + 8.0f)) / std::max(4.0f, sl.rect.w - 16.0f), 0.0f, 1.0f);
-                    int val = static_cast<int>(std::lround(t * 100.0f));
-                    if (sl.tile_id.empty()) {
-                        if (cb_.on_global_opacity_changed) cb_.on_global_opacity_changed(val);
-                    } else if (cb_.on_tile_visibility_changed) {
-                        cb_.on_tile_visibility_changed(sl.tile_id, true, val);
-                    }
-                    invalidate();
-                    return 0;
-                }
-            }
-            // Forward clicks inside an open plugin drawer tab
-            if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
-                if (const auto* pt = plugins_.find_dock_tab(active_plugin_tab_id_)) {
-                    if (pt->on_key_event) {
-                        plugin_drawer_focused_ = true;
-                        SetForegroundWindow(hwnd_);
-                        SetFocus(hwnd_);
-                    }
-                    if (pt->on_pointer_event) {
-                        dispatch_plugin_tab_pointer(
-                            OVERGRID_POINTER_DOWN, OVERGRID_BTN_LEFT,
-                            mouse_dip_.x - plugin_drawer_rect_.x, mouse_dip_.y - plugin_drawer_rect_.y,
-                            dock_buttons_mask(wparam) | (1u << OVERGRID_BTN_LEFT));
-                        return 0;
-                    }
-                    if (pt->on_click_drawer) {
-                        std::string fault_pid = pt->plugin_id;
-                        int clicked = 0;
-                        DWORD exc_code = 0;
-                        bool ok = true;
-                        {
-                            crash_guard::PluginCallScope scope(fault_pid.c_str());
-                            ok = call_dock_click_seh(pt->on_click_drawer,
-                                                     mouse_dip_.x - plugin_drawer_rect_.x,
-                                                     mouse_dip_.y - plugin_drawer_rect_.y,
-                                                     plugin_drawer_rect_.w, plugin_drawer_rect_.h,
-                                                     pt->user_data, &clicked, &exc_code);
-                        }
-                        if (!ok) {
-                            close_drawer();
-                            plugins_.report_runtime_fault(fault_pid, format_dock_seh_reason("клике во вкладке панели", exc_code));
-                            return 0;
-                        }
-                        if (clicked) {
-                            invalidate();
-                            return 0;
-                        }
-                    }
-                }
-            } else {
-                plugin_drawer_focused_ = false;
-            }
-            // Copy regions before invoking since click can trigger re-render
-            auto regions = click_regions_;
-            for (const auto& r : regions) {
-                if (r.rect.contains(mouse_dip_.x, mouse_dip_.y)) {
-                    if (r.on_click) r.on_click();
-                    invalidate();
-                    return 0;
-                }
-            }
-            // Focus / unfocus hotkey search box
-            if (active_tab_ == DockTab::Settings && settings_page_ == SettingsPage::Hotkeys &&
-                !search_input_rect_.empty() && search_input_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
-                cancel_hotkey_recording();
-                search_focused_ = true;
-                SetForegroundWindow(hwnd_);
-                SetFocus(hwnd_);
-                invalidate();
-                return 0;
-            }
-            if (search_focused_) {
-                search_focused_ = false;
-                invalidate();
-            }
+            handle_left_button_down(wparam, lparam);
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
+            handled = true;
             mouse_dip_ = { static_cast<float>(GET_X_LPARAM(lparam)) / dpi_scale_,
                            static_cast<float>(GET_Y_LPARAM(lparam)) / dpi_scale_ };
-            if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(mouse_dip_.x, mouse_dip_.y)) {
+            PointF local{ mouse_dip_.x - last_slide_dx_, mouse_dip_.y - last_slide_dy_ };
+            if (active_tab_ == DockTab::PluginTab && plugin_drawer_rect_.contains(local.x, local.y)) {
                 if (dispatch_plugin_tab_pointer(OVERGRID_POINTER_DOUBLE_CLICK, OVERGRID_BTN_LEFT,
-                                                mouse_dip_.x - plugin_drawer_rect_.x, mouse_dip_.y - plugin_drawer_rect_.y,
+                                                local.x - plugin_drawer_rect_.x, local.y - plugin_drawer_rect_.y,
                                                 dock_buttons_mask(wparam) | (1u << OVERGRID_BTN_LEFT))) {
-                    handled = true;
                     return 0;
                 }
             }
-            break;
+            // Treat double-clicks on DockBar buttons as normal rapid clicks so every press registers
+            // even during opening/closing animations!
+            handle_left_button_down(wparam, lparam);
+            return 0;
         }
         case WM_LBUTTONUP:
         case WM_CAPTURECHANGED: {

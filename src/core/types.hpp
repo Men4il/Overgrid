@@ -104,6 +104,73 @@ inline float ease_in_out_cubic(float t) {
 
 inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
+/// Critically-damped analytical spring for C1-continuous interruptible animations
+/// (smoothly reverses direction mid-flight with zero position or velocity snap).
+struct SpringAnim {
+    float value = 0.0f;
+    float velocity = 0.0f;
+    float target = 0.0f;
+    float omega = 24.0f;
+    double last_sec = 0.0;
+    bool active = false;
+
+    void snap(float v) {
+        value = std::clamp(v, 0.0f, 1.0f);
+        target = value;
+        velocity = 0.0f;
+        active = false;
+        last_sec = 0.0;
+    }
+
+    void animate_to(float dst, float stiffness, double now_sec) {
+        if (active && last_sec > 0.0 && now_sec > last_sec) {
+            step_dt(static_cast<float>(std::clamp(now_sec - last_sec, 0.0, 0.05)));
+        }
+        target = std::clamp(dst, 0.0f, 1.0f);
+        omega = std::max(1.0f, stiffness);
+        last_sec = now_sec;
+        if (std::fabs(value - target) < 0.0015f && std::fabs(velocity) < 0.02f) {
+            value = target;
+            velocity = 0.0f;
+            active = false;
+        } else {
+            active = true;
+        }
+    }
+
+    bool tick(double now_sec) {
+        if (!active) return false;
+        double raw_dt = (last_sec > 0.0) ? (now_sec - last_sec) : 0.016;
+        last_sec = now_sec;
+        float dt = static_cast<float>(std::clamp(raw_dt, 0.0005, 0.05));
+        step_dt(dt);
+        if (std::fabs(value - target) < 0.002f && std::fabs(velocity) < 0.02f) {
+            value = target;
+            velocity = 0.0f;
+            active = false;
+        }
+        return active;
+    }
+
+private:
+    void step_dt(float dt) {
+        if (dt <= 0.0f) return;
+        float x0 = value - target;
+        float e = std::exp(-omega * dt);
+        float c1 = x0;
+        float c2 = velocity + omega * x0;
+        value = target + (c1 + c2 * dt) * e;
+        velocity = (c2 - omega * (c1 + c2 * dt)) * e;
+        if (value < 0.0f) {
+            value = 0.0f;
+            if (velocity < 0.0f) velocity = 0.0f;
+        } else if (value > 1.0f) {
+            value = 1.0f;
+            if (velocity > 0.0f) velocity = 0.0f;
+        }
+    }
+};
+
 inline double now_seconds() {
     using clock = std::chrono::steady_clock;
     static const auto start = clock::now();
