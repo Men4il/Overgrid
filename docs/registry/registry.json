@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "Overgrid Official Open Registry",
-  "updatedAt": "2026-12-28T19:20:53Z",
+  "updatedAt": "2026-12-28T20:09:54Z",
   "submitEndpoint": "https://overgrid-plugin-submit.men4ilchannel.workers.dev/api/submit",
   "revokedIds": [],
   "plugins": [
@@ -56,7 +56,7 @@
     {
       "id": "overgrid.discord",
       "name": "Discord Voice & Stream",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "apiVersion": "4.0",
       "minHostVersion": "3.0.0",
       "author": "DiscordOverlay",
@@ -69,11 +69,11 @@
       ],
       "trustLevel": "community",
       "repository": "https://github.com/Men4il/overgrid-discord-plugin",
-      "downloadUrl": "https://github.com/Men4il/overgrid-discord-plugin/releases/download/v1.0.0/overgrid-discord-1.0.0.goplugin",
-      "sha256": "7682780368eca80e835e01b9ce09241a0f19f5da5b7bdd26f7dce2b4e6f87371",
-      "sizeBytes": 381932,
+      "downloadUrl": "https://github.com/Men4il/overgrid-discord-plugin/releases/download/v1.1.0/overgrid-discord-1.1.0.goplugin",
+      "sha256": "330cd92c665ff5599bbbd28dea234712d4276dac8b241f083f3546f5b22162e5",
+      "sizeBytes": 388822,
       "updatedAt": "2026-12-28",
-      "releaseTag": "v1.0.0"
+      "releaseTag": "v1.1.0"
     },
     {
       "id": "ytmusic.player",
